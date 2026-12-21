@@ -171,8 +171,9 @@ def effect_patches(settings, env=os.environ):
         if hot and key in HOT_EFFECTS: continue
         name=on if settings[key]=='1' else off
         if name: names.append(name)
+    hot_lod=hot and env.get('BB_HOT_LOD','0')=='1'
     lod=MODEL_LOD.get(settings.get('model_lod','0'))
-    if lod: names.append(lod)
+    if lod and not hot_lod: names.append(lod)
     return names
 SCENE_WIDTH=0x02196A6B-EBOOT_BASE
 SCENE_HEIGHT=0x02196A7A-EBOOT_BASE

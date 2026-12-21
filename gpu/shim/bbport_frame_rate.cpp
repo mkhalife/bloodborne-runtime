@@ -358,6 +358,17 @@ bool HookClothStiffness() {
     constexpr u8 code[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     std::memcpy(&cloth_exponent, reinterpret_cast<const void*>(image_base + 0x48d7bbc), sizeof(float));
     if (!(cloth_exponent < 0.0f && cloth_exponent > -4.0f)) return false;
+#ifdef BB_HAVE_BBCPU
+    const bool use_native = !(std::getenv("BB_NATIVE_CLOTH") && std::getenv("BB_NATIVE_CLOTH")[0] == '0');
+    if (use_native && bbcpu_enabled()) {
+        if (std::memcmp(reinterpret_cast<const void*>(image_base + site), code, sizeof(code)) != 0) {
+            return false;
+        }
+        bbcpu_set_native(image_base + site, reinterpret_cast<const void*>(&ClothStiffnessFactor));
+        bbcpu_recomp_exclude(image_base + site, sizeof(code));
+        return true;
+    }
+#endif
     Emitter e;
     e.JmpAbs(reinterpret_cast<u64>(&ClothStiffnessFactor));
     return Detour(site, code, sizeof(code), e);

@@ -808,10 +808,13 @@ int bb_patches_build(const BbPatchOptions *o, uint8_t **blob, size_t *blob_size,
         const char *name = !strcmp(value, "1") ? EFFECTS[e].on : EFFECTS[e].off;
         if (name && !names_has(&names, name)) names_add(&names, name, strlen(name));
     }
+    const int hot_lod = hot && !strcmp(env_or("BB_HOT_LOD", "0"), "1");
     const char *lod = setting(&settings, "model_lod");
-    for (size_t l = 0; l < COUNT(MODEL_LOD); ++l)
-        if (!strcmp(lod ? lod : "0", MODEL_LOD[l].value) && !names_has(&names, MODEL_LOD[l].name))
-            names_add(&names, MODEL_LOD[l].name, strlen(MODEL_LOD[l].name));
+    if (!hot_lod) {
+        for (size_t l = 0; l < COUNT(MODEL_LOD); ++l)
+            if (!strcmp(lod ? lod : "0", MODEL_LOD[l].value) && !names_has(&names, MODEL_LOD[l].name))
+                names_add(&names, MODEL_LOD[l].name, strlen(MODEL_LOD[l].name));
+    }
     const char *forced = getenv("BB_INTEL_TONEMAP_FIX");
     const int tonemap = forced && (!strcmp(forced, "0") || !strcmp(forced, "1")) ? !strcmp(forced, "1") : intel_cpu();
     if (tonemap && !names_has(&names, INTEL_TONEMAP)) names_add(&names, INTEL_TONEMAP, strlen(INTEL_TONEMAP));

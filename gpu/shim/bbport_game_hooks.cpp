@@ -286,7 +286,7 @@ void PS4_SYSV_ABI EffectsConstructed(u64, const Core::GuestRegisterSnapshot* r) 
 }
 
 bool InstallHotEffects() {
-    if (const char* env = std::getenv("BB_HOT_EFFECTS"); env && env[0] == '0') {
+    if (const char* env = std::getenv("BB_HOT_EFFECTS"); env && std::strcmp(env, "0") == 0) {
         return false;
     }
     // mov qword [rbx + 0x2977], 0
@@ -315,6 +315,37 @@ bool InstallHotEffects() {
     }
     ApplyHotEffects(true); // the code effects before the game runs
     hot_effects = true;
+    return true;
+}
+
+// ---- Model LOD bias via 0x1d41dde -> 0x5587d20 (mid-function hook; opt-in via BB_HOT_LOD=1) ----
+void PS4_SYSV_ABI ModelLodHook(u64, const Core::GuestRegisterSnapshot*) {
+    const int want = BbSettings::Get().model_lod.load(std::memory_order_relaxed);
+    if (want != 0) {
+        __atomic_store_n(reinterpret_cast<std::int32_t*>(image_base + 0x5587d20), std::int32_t(want),
+                         __ATOMIC_RELAXED);
+        static std::atomic<int> logged_lod{0};
+        if (logged_lod.exchange(want, std::memory_order_relaxed) != want) {
+            std::printf("Game hooks: model LOD bias %d applied via 0x1d41dde (0x5587d20)\n", want);
+        }
+    }
+}
+
+bool InstallModelLodHook() {
+    if (const char* env = std::getenv("BB_HOT_EFFECTS"); env && std::strcmp(env, "0") == 0) {
+        return false;
+    }
+    const char* hot_lod = std::getenv("BB_HOT_LOD");
+    if (!hot_lod || std::strcmp(hot_lod, "1") != 0) {
+        return false;
+    }
+    // 0x1d41dde: mov rax, [rbx + 0x10]; test rax, rax (7 non-RIP-relative bytes right after
+    // 0x1d41da6 writes B + 0x5587d20).
+    static constexpr std::array<u8, 7> site = {0x48, 0x8b, 0x43, 0x10, 0x48, 0x85, 0xc0};
+    if (!Hook(0x1d41dde, site, 0, ModelLodHook)) {
+        std::printf("Game hooks: warning: model LOD hook failed to install at 0x1d41dde\n");
+        return false;
+    }
     return true;
 }
 // ---- The output's aspect ratio (bbport 0.6) ----
@@ -773,11 +804,12 @@ void PatchImage(unsigned char* image, std::uint64_t) {
     image_base = reinterpret_cast<u64>(image);
     near_data = static_cast<NearData*>(bb_low_map(sizeof(NearData), PROT_READ | PROT_WRITE));
     if (near_data) new (near_data) NearData{};
-    std::printf("Game hooks: render job slots %s; render resource cache %s; effects %s; blur-kernel "
+    std::printf("Game hooks: render job slots %s; render resource cache %s; effects %s; model LOD %s; blur-kernel "
                 "clamp %s\n",
                 InstallJobSlotFix() ? "given back" : "not installed",
                 InstallResourceCacheSize() ? "in the port's memory" : "not installed",
                 InstallHotEffects() ? "switched live" : "at start (patches)",
+                InstallModelLodHook() ? "via 0x1d41dde (0x5587d20)" : "at start (patches)",
                 InstallKernelSampleClamp() ? "on" : "not installed");
     const int camera = InstallCameraAspectHooks(), markers = InstallMarkerHooks();
     InstallMouseHooks();
