@@ -10,6 +10,7 @@ prefix=$PWD/deps/ios-arm64
 export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=
 cmake -S gpu -B out/ios/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+    -DCMAKE_C_FLAGS="-march=armv8.4-a" -DCMAKE_CXX_FLAGS="-march=armv8.4-a" \
     -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_FIND_ROOT_PATH="$prefix" -DBB_LTO=OFF -DBB_NET=OFF \
     -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER >/dev/null
 ninja -C out/ios/gpu bbgpu > out/ios/gpu-build.log 2>&1 ||
