@@ -17,6 +17,9 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
 #define MAX_MOUNTS 16
@@ -90,6 +93,255 @@ void runtime_file_unmount(const char *guest) {
 }
 static char user_root[512]="user";
 const char *runtime_file_user_dir(void) { return user_root; }
+static int fix_case(char *path);
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define MAX_IOS_MODS 64
+#define MAX_IOS_MOD_NAMES 128
+typedef struct { char root[512]; int strip_dvdroot; } IosMod;
+static IosMod ios_mods[MAX_IOS_MODS];
+static size_t ios_mod_count;
+
+static const char *const ios_game_folders[] = {
+    "action", "adhoc", "chr", "event", "facegen", "font", "map", "menu", "movie", "msg", "mtd",
+    "obj", "other", "param", "paramdef", "parts", "remo", "script", "sfx", "shader", "sound",
+};
+static const char *const ios_serials[] = {
+    "CUSA03173", "CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363",
+    "CUSA03179", "CUSA03014", "CUSA03023",
+};
+
+static int ios_is_game_folder(const char *name) {
+    for (size_t i = 0; i < sizeof(ios_game_folders) / sizeof(ios_game_folders[0]); ++i)
+        if (!strcasecmp(name, ios_game_folders[i])) return 1;
+    return 0;
+}
+
+static int ios_is_meta_file(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return 0;
+    return !strcasecmp(dot, ".txt") || !strcasecmp(dot, ".md") ||
+           !strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".png") || !strcasecmp(dot, ".ini");
+}
+
+static int ios_find_dir_ci(const char *parent, const char *target, char *out, size_t size) {
+    DIR *d = opendir(parent);
+    if (!d) return 0;
+    int found = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strcasecmp(e->d_name, target)) continue;
+        char cand[768];
+        struct stat st;
+        if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", parent, e->d_name) < sizeof(cand) &&
+            !stat(cand, &st) && S_ISDIR(st.st_mode)) {
+            if ((size_t)snprintf(out, size, "%s", cand) < size) found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int ios_resolve_mod_layout(const char *folder, int depth, char *root_out, size_t root_size, int *strip_out) {
+    if (depth > 4) return 0;
+    char tmp[768], dvd[768];
+    if (ios_find_dir_ci(folder, "dvdroot_ps4", dvd, sizeof(dvd))) {
+        if ((size_t)snprintf(root_out, root_size, "%s", folder) >= root_size) return 0;
+        *strip_out = 0;
+        return 1;
+    }
+    if (ios_find_dir_ci(folder, "app0", tmp, sizeof(tmp)) &&
+        ios_find_dir_ci(tmp, "dvdroot_ps4", dvd, sizeof(dvd))) {
+        if ((size_t)snprintf(root_out, root_size, "%s", tmp) >= root_size) return 0;
+        *strip_out = 0;
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(ios_serials) / sizeof(ios_serials[0]); ++i) {
+        if (ios_find_dir_ci(folder, ios_serials[i], tmp, sizeof(tmp)) &&
+            ios_find_dir_ci(tmp, "dvdroot_ps4", dvd, sizeof(dvd))) {
+            if ((size_t)snprintf(root_out, root_size, "%s", tmp) >= root_size) return 0;
+            *strip_out = 0;
+            return 1;
+        }
+    }
+    DIR *d = opendir(folder);
+    if (!d) return 0;
+    int dir_count = 0, all_game = 1, blocking_file = 0;
+    char only_dir[768] = "";
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        char cand[768];
+        struct stat st;
+        if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", folder, e->d_name) >= sizeof(cand)) continue;
+        if (stat(cand, &st)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            ++dir_count;
+            if (!ios_is_game_folder(e->d_name)) all_game = 0;
+            if (dir_count == 1) snprintf(only_dir, sizeof(only_dir), "%s", cand);
+        } else if (S_ISREG(st.st_mode) && !ios_is_meta_file(e->d_name)) {
+            blocking_file = 1;
+        }
+    }
+    closedir(d);
+    if (dir_count > 0 && all_game) {
+        if ((size_t)snprintf(root_out, root_size, "%s", folder) >= root_size) return 0;
+        *strip_out = 1;
+        return 1;
+    }
+    if (dir_count == 1 && !blocking_file && only_dir[0])
+        return ios_resolve_mod_layout(only_dir, depth + 1, root_out, root_size, strip_out);
+    return 0;
+}
+
+static size_t ios_parse_json_string_array(const char *json, const char *key,
+                                          char out[][256], size_t max_items) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p != ':') return 0;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p != '[') return 0;
+    ++p;
+    size_t count = 0;
+    while (*p && *p != ']' && count < max_items) {
+        while (*p && *p != '"' && *p != ']') ++p;
+        if (*p != '"') break;
+        ++p;
+        size_t len = 0;
+        while (*p && *p != '"' && len + 1 < 256) {
+            if (*p == '\\' && p[1]) { ++p; }
+            out[count][len++] = *p++;
+        }
+        out[count][len] = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) ++p;
+            ++p;
+        }
+        if (*p == '"') ++p;
+        ++count;
+    }
+    return count;
+}
+
+static int ios_name_cmp(const void *a, const void *b) {
+    const char *sa = (const char *)a, *sb = (const char *)b;
+    int r = strcasecmp(sa, sb);
+    return r ? r : strcmp(sa, sb);
+}
+
+static int ios_name_in(const char *name, char list[][256], size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(name, list[i])) return 1;
+    return 0;
+}
+
+static void ios_mods_init(void) {
+    ios_mod_count = 0;
+    const char *enabled = getenv("BB_MODS_ENABLED");
+    if (enabled && (!strcmp(enabled, "0") || !strcasecmp(enabled, "false"))) return;
+    const char *mods_dir = getenv("BB_MODS_DIR");
+    if (!mods_dir || !*mods_dir) return;
+
+    DIR *d = opendir(mods_dir);
+    if (!d) return;
+    static char avail[MAX_IOS_MOD_NAMES][256];
+    static char avail_roots[MAX_IOS_MOD_NAMES][512];
+    static int avail_strip[MAX_IOS_MOD_NAMES];
+    size_t avail_count = 0;
+    for (struct dirent *e; (e = readdir(d)) && avail_count < MAX_IOS_MOD_NAMES;) {
+        if (e->d_name[0] == '.') continue;
+        char full[768], root[512];
+        int strip = 0;
+        struct stat st;
+        if ((size_t)snprintf(full, sizeof(full), "%s/%s", mods_dir, e->d_name) >= sizeof(full)) continue;
+        if (stat(full, &st) || !S_ISDIR(st.st_mode)) continue;
+        if (!ios_resolve_mod_layout(full, 0, root, sizeof(root), &strip)) continue;
+        if (strlen(e->d_name) >= 256) continue;
+        snprintf(avail[avail_count], 256, "%s", e->d_name);
+        snprintf(avail_roots[avail_count], 512, "%s", root);
+        avail_strip[avail_count] = strip;
+        ++avail_count;
+    }
+    closedir(d);
+    if (!avail_count) return;
+
+    static char sorted[MAX_IOS_MOD_NAMES][256];
+    for (size_t i = 0; i < avail_count; ++i) snprintf(sorted[i], 256, "%s", avail[i]);
+    qsort(sorted, avail_count, sizeof(sorted[0]), ios_name_cmp);
+
+    static char order[MAX_IOS_MOD_NAMES][256];
+    static char disabled[MAX_IOS_MOD_NAMES][256];
+    size_t order_count = 0, disabled_count = 0;
+    const char *cfg = getenv("BB_MODS_CONFIG");
+    if (cfg && *cfg) {
+        FILE *f = fopen(cfg, "r");
+        if (f) {
+            char buf[32768];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            order_count = ios_parse_json_string_array(buf, "order", order, MAX_IOS_MOD_NAMES);
+            disabled_count = ios_parse_json_string_array(buf, "disabled", disabled, MAX_IOS_MOD_NAMES);
+        }
+    }
+
+    static char chosen[MAX_IOS_MODS][256];
+    size_t chosen_count = 0;
+    for (size_t i = 0; i < order_count && chosen_count < MAX_IOS_MODS; ++i) {
+        if (ios_name_in(order[i], avail, avail_count) &&
+            !ios_name_in(order[i], disabled, disabled_count) &&
+            !ios_name_in(order[i], chosen, chosen_count)) {
+            snprintf(chosen[chosen_count++], 256, "%s", order[i]);
+        }
+    }
+    for (size_t i = 0; i < avail_count && chosen_count < MAX_IOS_MODS; ++i) {
+        if (!ios_name_in(sorted[i], disabled, disabled_count) &&
+            !ios_name_in(sorted[i], chosen, chosen_count)) {
+            snprintf(chosen[chosen_count++], 256, "%s", sorted[i]);
+        }
+    }
+    for (size_t i = 0; i < chosen_count; ++i) {
+        for (size_t j = 0; j < avail_count; ++j) {
+            if (!strcmp(chosen[i], avail[j])) {
+                snprintf(ios_mods[ios_mod_count].root, sizeof(ios_mods[ios_mod_count].root),
+                         "%s", avail_roots[j]);
+                ios_mods[ios_mod_count].strip_dvdroot = avail_strip[j];
+                ++ios_mod_count;
+                break;
+            }
+        }
+    }
+    if (ios_mod_count)
+        printf("Mods: iOS overlay active (%zu mod(s) from %s)\n", ios_mod_count, mods_dir);
+}
+
+static int ios_mod_override(const char *rel, char *out, size_t size) {
+    if (!ios_mod_count || strncasecmp(rel, "/dvdroot_ps4/", 13)) return 0;
+    for (size_t i = ios_mod_count; i > 0; --i) {
+        const IosMod *mod = &ios_mods[i - 1];
+        const char *sub = mod->strip_dvdroot ? rel + 12 : rel;
+        char cand[1024];
+        if ((size_t)snprintf(cand, sizeof(cand), "%s%s", mod->root, sub) >= sizeof(cand)) continue;
+        struct stat st;
+        if ((!stat(cand, &st) && S_ISREG(st.st_mode)) ||
+            (fix_case(cand) && !stat(cand, &st) && S_ISREG(st.st_mode))) {
+            if ((size_t)snprintf(out, size, "%s", cand) < size) {
+                static unsigned traced;
+                const char *t = getenv("BB_MOD_TRACE");
+                if (t && t[0] == '1' && __atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 32)
+                    printf("Mods: iOS %s -> %s\n", rel, out);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 void runtime_file_configure(const char *app0,const char *user) {
     char path[600];
     snprintf(user_root,sizeof(user_root),"%s",user);
@@ -103,6 +355,9 @@ void runtime_file_configure(const char *app0,const char *user) {
         char guest[32]; snprintf(guest,sizeof(guest),"/%s",writable[i]);
         runtime_file_mount(guest,path);
     }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    ios_mods_init();
+#endif
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
@@ -119,9 +374,20 @@ static int translate(const char *guest,char *out,size_t size) {
         if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
     }
     int result=0;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    int is_app0=0;
+#endif
     if (!m) result=ENOENT;
-    else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+    else {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        is_app0=!strcmp(m->guest,"/app0") || !strcmp(m->guest,"/hostapp");
+#endif
+        if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+    }
     pthread_mutex_unlock(&lock);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (!result && is_app0) ios_mod_override(buffer+best,out,size);
+#endif
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     /* BB_FILE_TRACE=1: every guest path the game opens, stats or checks (mods, missing files). */
     static int trace=-1;
