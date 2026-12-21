@@ -241,6 +241,12 @@ bool RedirectOperand(const Redirect& r) {
     if (to != std::int32_t(to)) return false;
     const std::int32_t to32 = std::int32_t(to);
     Writable(reinterpret_cast<u64>(code + disp_at), 4);
+#ifdef BB_HAVE_BBCPU
+    const bool redirect_recomp = !(std::getenv("BB_REDIRECT_RECOMP") && std::getenv("BB_REDIRECT_RECOMP")[0] == '0');
+    if (redirect_recomp) {
+        bbcpu_recomp_allow_patch(image_base + r.site + disp_at, code + disp_at, 4);
+    }
+#endif
     std::memcpy(code + disp_at, &to32, 4);
     return true;
 }

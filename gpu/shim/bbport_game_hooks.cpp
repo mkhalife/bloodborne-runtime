@@ -308,8 +308,13 @@ bool InstallHotEffects() {
         if (code.ready) {
             effects_applied[code.effect].store(-1);
 #ifdef BB_HAVE_BBCPU
-            // Rewritten while the game runs: never taken from the recompiled library.
-            bbcpu_recomp_exclude(image_base + code.offset, code.size);
+            const bool hot_recomp = !(std::getenv("BB_HOT_RECOMP") && std::getenv("BB_HOT_RECOMP")[0] == '0');
+            if (hot_recomp) {
+                bbcpu_recomp_allow_patch(image_base + code.offset, code.original.data(), code.size);
+            } else {
+                // Rewritten while the game runs: never taken from the recompiled library.
+                bbcpu_recomp_exclude(image_base + code.offset, code.size);
+            }
 #endif
         }
     }
