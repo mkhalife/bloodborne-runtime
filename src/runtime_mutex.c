@@ -8,9 +8,62 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
-typedef struct { int type; } GuestAttr;
-typedef struct { pthread_mutex_t native; } GuestMutex;
+typedef struct { int unused; } GuestAttr; /* Handle stores type (1..4) tagged as pointer. */
+typedef struct GuestMutex { pthread_mutex_t native; struct GuestMutex *next_free; } GuestMutex;
 static size_t created, locks, unlocks;
+static pthread_once_t mutex_attr_once = PTHREAD_ONCE_INIT;
+static pthread_mutexattr_t attr_errorcheck, attr_recursive, attr_normal;
+static pthread_key_t mutex_pool_key;
+static int fast_normal_mutex;
+static int mutex_stats_enabled;
+static __thread GuestMutex *tls_mutex_free;
+static __thread unsigned tls_mutex_free_n;
+enum { MUTEX_POOL_CAP = 64 };
+static void mutex_pool_dtor(void *p) {
+    tls_mutex_free = NULL;
+    tls_mutex_free_n = 0;
+    GuestMutex *m = p;
+    while (m) {
+        GuestMutex *next = m->next_free;
+        free(m);
+        m = next;
+    }
+}
+static void init_mutex_attrs(void) {
+    pthread_mutexattr_init(&attr_errorcheck);
+    pthread_mutexattr_settype(&attr_errorcheck, PTHREAD_MUTEX_ERRORCHECK);
+    pthread_mutexattr_init(&attr_recursive);
+    pthread_mutexattr_settype(&attr_recursive, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutexattr_init(&attr_normal);
+    pthread_mutexattr_settype(&attr_normal, PTHREAD_MUTEX_NORMAL);
+    pthread_key_create(&mutex_pool_key, mutex_pool_dtor);
+    const char *fn = getenv("BB_MUTEX_FAST_NORMAL");
+    fast_normal_mutex = (fn && fn[0] == '1');
+    const char *st = getenv("BB_MUTEX_STATS");
+    mutex_stats_enabled = (st && st[0] == '1');
+}
+/* Keep mutex_pool_key mirroring tls_mutex_free so thread exit never frees a live mutex. */
+static GuestMutex *alloc_mutex(void) {
+    GuestMutex *m = tls_mutex_free;
+    if (m) {
+        tls_mutex_free = m->next_free;
+        m->next_free = NULL;
+        --tls_mutex_free_n;
+        pthread_setspecific(mutex_pool_key, tls_mutex_free);
+        return m;
+    }
+    return malloc(sizeof(*m));
+}
+static void release_mutex(GuestMutex *m) {
+    if (tls_mutex_free_n < MUTEX_POOL_CAP) {
+        m->next_free = tls_mutex_free;
+        tls_mutex_free = m;
+        ++tls_mutex_free_n;
+        pthread_setspecific(mutex_pool_key, m);
+    } else {
+        free(m);
+    }
+}
 /* Error-only diagnostics: no handle values or guest memory are recorded. */
 static int32_t orbis_error_at(int e, const char *operation, const char *reason) {
     if (!e) return 0;
@@ -36,41 +89,48 @@ static int32_t orbis_error_at(int e, const char *operation, const char *reason) 
     return (int32_t)(UINT32_C(0x80020000) | code);
 }
 #define orbis_error(e) orbis_error_at((e), __func__, NULL)
+static int valid_attr(GuestAttr **attr) {
+    if (!attr) return 0;
+    uintptr_t v = (uintptr_t)*attr;
+    return v >= 1 && v <= 4;
+}
 static ABI int32_t attr_init(GuestAttr **out) {
     if (!out) return orbis_error(EINVAL);
-    GuestAttr *attr = malloc(sizeof(*attr));
-    if (!attr) return orbis_error(ENOMEM);
-    attr->type = 1; *out = attr; return 0;
+    *out = (GuestAttr *)(uintptr_t)1;
+    return 0;
 }
 static ABI int32_t attr_type(GuestAttr **attr, int type) {
-    if (!attr || !*attr || type < 1 || type > 4) return orbis_error(EINVAL);
-    (*attr)->type = type; return 0;
+    if (!valid_attr(attr) || type < 1 || type > 4) return orbis_error(EINVAL);
+    *attr = (GuestAttr *)(uintptr_t)type;
+    return 0;
 }
 /* Priority protocols need a PS4 scheduler; the value is validated and recorded only. */
 static ABI int32_t attr_protocol(GuestAttr **attr, int protocol) {
-    if (!attr || !*attr || protocol < 0 || protocol > 2) return orbis_error(EINVAL);
+    if (!valid_attr(attr) || protocol < 0 || protocol > 2) return orbis_error(EINVAL);
     return 0;
 }
 static ABI int32_t attr_destroy(GuestAttr **attr) {
-    if (!attr || !*attr) return orbis_error(EINVAL);
-    free(*attr); *attr = NULL; return 0;
+    if (!valid_attr(attr)) return orbis_error(EINVAL);
+    *attr = NULL;
+    return 0;
 }
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
     (void)name;
-    if (!out || (attr && !*attr)) return orbis_error(EINVAL);
-    int type = attr ? (*attr)->type : 1;
-    if (type < 1 || type > 4) return orbis_error(EINVAL);
-    GuestMutex *mutex = malloc(sizeof(*mutex));
+    if (!out || (attr && !valid_attr(attr))) return orbis_error(EINVAL);
+    pthread_once(&mutex_attr_once, init_mutex_attrs);
+    int type = attr ? (int)(uintptr_t)*attr : 1;
+    GuestMutex *mutex = alloc_mutex();
     if (!mutex) return orbis_error(ENOMEM);
-    pthread_mutexattr_t native_attr;
-    int e = pthread_mutexattr_init(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
-    int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
-    e = pthread_mutexattr_settype(&native_attr, native_type);
-    if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
-    pthread_mutexattr_destroy(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
-    *out = mutex; ++created; return 0;
+    const pthread_mutexattr_t *native_attr =
+        type == 2 ? &attr_recursive
+        : (type == 3 || fast_normal_mutex) ? &attr_normal
+        : &attr_errorcheck;
+    int e = pthread_mutex_init(&mutex->native, native_attr);
+    if (e) { release_mutex(mutex); return orbis_error(e); }
+    mutex->next_free = NULL;
+    *out = mutex;
+    if (__builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&created, 1, __ATOMIC_RELAXED);
+    return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Bounded diagnostic history, independent of native mutex lifetime. */
@@ -128,28 +188,29 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
         runtime_wait_note(1, runtime_wait_clock() - start);
     }
     e = orbis_error(r);
-    if (!e) ++locks;
+    if (!e && __builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&locks, 1, __ATOMIC_RELAXED);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex, __func__);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e && __builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&locks, 1, __ATOMIC_RELAXED);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
+    if (!e && __builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&unlocks, 1, __ATOMIC_RELAXED);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
+    pthread_once(&mutex_attr_once, init_mutex_attrs);
     int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { probe_destruction(mutex, 1); free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
+    if (!e) { probe_destruction(mutex, 1); release_mutex(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {
@@ -166,7 +227,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(bb_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    if (!e && __builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&locks, 1, __ATOMIC_RELAXED);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
@@ -248,13 +309,15 @@ static ABI int32_t cond_signal(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&c->native));
+    if (__builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&wakeups, 1, __ATOMIC_RELAXED);
+    return orbis_error(pthread_cond_signal(&c->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&c->native));
+    if (__builtin_expect(mutex_stats_enabled, 0)) __atomic_fetch_add(&wakeups, 1, __ATOMIC_RELAXED);
+    return orbis_error(pthread_cond_broadcast(&c->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
