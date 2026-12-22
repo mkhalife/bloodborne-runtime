@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "bbport_metal_residency.h"
 #include <map>
 #include <unordered_set>
@@ -533,10 +536,19 @@ void Rasterizer::SubmitForSignalsNow() {
         idle_flush &&
         (!draw_pipe || !DrawPipe::OnStageB() || draw_pipe->Backlog() < idle_backlog) &&
         device.IsComplete(device.CurrentTick() - 1);
+    static const auto idle_min_interval = std::chrono::microseconds([] {
+        const char* env = std::getenv("BB_HONEST_IDLE_MIN_US");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 500ll;
+#else
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 0ll;
+#endif
+        return us > 0 ? us : 0ll;
+    }());
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
-    if (!gpu_idle && since_flush < interval) {
+    if (since_flush < (gpu_idle ? idle_min_interval : interval)) {
         return;
     }
     if (gpu_idle) {
@@ -1148,11 +1160,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-    for (size_t block = 0; block < dirty.blocks.size(); ++block) { // portable _Find_next
-        if (dirty.blocks.test(block)) {
-            blocks[num_blocks++] = static_cast<u16>(block);
-        }
-    }
+    dirty.ForEachBlock([&](u32 block) {
+        blocks[num_blocks++] = static_cast<u16>(block);
+    });
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.

@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <boost/container/small_vector.hpp>
 #include "video_core/renderer_vulkan/vk_common.h"
 // Metal export types (this directory builds without VK_USE_PLATFORM_METAL_EXT).
 #include <vulkan/vulkan_metal.h>
@@ -46,6 +47,46 @@ struct Bound {
 
 struct Binding {
     std::vector<Bound> elements; ///< array elements
+};
+
+/// Flat small-buffer map for descriptor bindings by (set << 16 | binding).
+struct BindingMap {
+    using Entry = std::pair<u32, Binding>;
+    using Storage = boost::container::small_vector<Entry, 32>;
+    Storage entries;
+
+    Binding& operator[](u32 key) {
+        for (auto& [k, v] : entries) {
+            if (k == key) {
+                return v;
+            }
+        }
+        entries.emplace_back(key, Binding{});
+        return entries.back().second;
+    }
+    Storage::iterator find(u32 key) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->first == key) {
+                return it;
+            }
+        }
+        return entries.end();
+    }
+    Storage::const_iterator find(u32 key) const {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->first == key) {
+                return it;
+            }
+        }
+        return entries.end();
+    }
+    Storage::iterator begin() { return entries.begin(); }
+    Storage::iterator end() { return entries.end(); }
+    Storage::const_iterator begin() const { return entries.begin(); }
+    Storage::const_iterator end() const { return entries.end(); }
+    void clear() { entries.clear(); }
+    bool empty() const { return entries.empty(); }
+    size_t size() const { return entries.size(); }
 };
 
 struct PendingPatch;
@@ -79,6 +120,8 @@ struct Owned {
     EncoderCache cache; ///< of `render`
     id<MTLComputeCommandEncoder> compute;
     id<MTLBlitCommandEncoder> blit;
+    u32 render_address_gen{0};  ///< address_generation last declared on `render`
+    u32 compute_address_gen{0}; ///< address_generation last declared on `compute`
     unsigned commands{};
 
     // Render pass (vkCmdBeginRendering .. vkCmdEndRendering). `pass` reopens it (loading, not
@@ -110,7 +153,7 @@ struct Owned {
     bool graphics_bound{}; ///< a graphics pipeline was bound (even one without a Metal pipeline)
     std::array<u8, 256> push{};
     /// Push descriptors by (set << 16 | binding), per bind point.
-    std::unordered_map<u32, Binding> graphics_bindings, compute_bindings;
+    BindingMap graphics_bindings, compute_bindings;
 
     struct VertexBuffer {
         id<MTLBuffer> buffer;
@@ -145,7 +188,7 @@ struct Owned {
 struct DrawSnap {
     std::shared_ptr<const MetalShadow::GraphicsEntry> graphics;
     std::array<u8, 256> push{};
-    std::unordered_map<u32, Binding> bindings;
+    BindingMap bindings;
     std::vector<VkViewport> viewports;
     std::vector<VkRect2D> scissors;
     VkCullModeFlags cull_mode{};

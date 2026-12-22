@@ -467,7 +467,7 @@ void SetSampler(Owned& o, Stage stage, id<MTLSamplerState> sampler, u32 index) {
 /// Binds a stage's resources from the push descriptors (by the shader's binding map) and its
 /// push constants.
 void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
-               const std::unordered_map<u32, Binding>& bindings) {
+               const BindingMap& bindings) {
     if (!shader) {
         return;
     }
@@ -1380,7 +1380,7 @@ namespace {
 /// The Metal objects of one descriptor write, into `elements` (grown as needed).
 void DecodeWrite(const VkWriteDescriptorSet& write, std::vector<Bound>& elements);
 std::mutex sets_mutex;
-std::unordered_map<VkDescriptorSet, std::unordered_map<u32, Binding>> descriptor_sets;
+std::unordered_map<VkDescriptorSet, BindingMap> descriptor_sets;
 } // namespace
 
 void DescriptorSetsUpdated(u32 count, const VkWriteDescriptorSet* writes) {
