@@ -3,6 +3,7 @@
 // bbport: from Huax-1839/bloodborne-macos (0f0cf54, GPL-2.0-or-later), renderer_metal/.
 
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
 
 #include <algorithm>
 #include <chrono>
@@ -165,6 +166,7 @@ struct PsoCache::Impl {
     u64 unwritten{};              ///< pipelines compiled since the last successful write
     /// The last write attempt (or the cache's creation): the writer waits kWriteInterval after it.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_compile = std::chrono::steady_clock::now();
     bool stop{};                  ///< the writer thread ends
     std::condition_variable writer_cv;
     std::thread writer;           ///< PsoCache::WriterLoop
@@ -172,7 +174,15 @@ struct PsoCache::Impl {
     std::string last_error;       ///< guarded by flush_mutex: logged once per distinct error
 };
 
+#if TARGET_OS_IOS
+constexpr auto kWriteInterval = std::chrono::seconds{60};
+constexpr auto kQuietDebounce = std::chrono::seconds{10};
+constexpr u64 kForceWriteBatch = 64;
+#else
 constexpr auto kWriteInterval = std::chrono::seconds{10};
+constexpr auto kQuietDebounce = std::chrono::seconds{0};
+constexpr u64 kForceWriteBatch = 1;
+#endif
 
 RenderPipeline::~RenderPipeline() {
     // Balance the +1 of __bridge_retained; ARC releases at the end of the scope.
@@ -293,18 +303,31 @@ PsoCache::~PsoCache() {
 
 void PsoCache::WriterLoop() {
     pthread_setname_np("bb:PsoArchive");
+#if TARGET_OS_IOS
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#else
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     std::unique_lock lock{impl->archive_mutex};
     while (true) {
+        // Flush after kWriteInterval and kQuietDebounce once any pipeline is unwritten.
         impl->writer_cv.wait(lock, [&] { return impl->stop || impl->unwritten > 0; });
         if (impl->stop) {
             return;
         }
         // Everything compiled until then goes into one write (the destructor or, in the GPU host,
         // bbgpu_flush_caches writes the rest).
-        const auto due = impl->last_write + kWriteInterval;
-        if (impl->writer_cv.wait_until(lock, due, [&] { return impl->stop; })) {
-            return;
+        for (;;) {
+            const auto due = std::max(
+                impl->last_write + kWriteInterval,
+                impl->unwritten >= kForceWriteBatch ? impl->last_write + kWriteInterval
+                                                    : impl->last_compile + kQuietDebounce);
+            if (Clock::now() >= due) {
+                break;
+            }
+            if (impl->writer_cv.wait_until(lock, due, [&] { return impl->stop; })) {
+                return;
+            }
         }
         lock.unlock();
         {
@@ -453,6 +476,9 @@ void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled) {
     {
         std::scoped_lock lock{impl.archive_mutex};
         [impl.recorded addObjectsFromArray:descriptors];
+        if (compiled) {
+            impl.last_compile = Clock::now();
+        }
         impl.unwritten += compiled;
     }
     if (compiled) {
@@ -811,6 +837,12 @@ const ComputePipeline* PsoCache::GetComputePipeline(const Vulkan::ComputePipelin
             }
             pipeline->state = (__bridge_retained void*)state;
         } while (false);
+    }
+
+    if (warming) {
+        warm_error = pipeline->state ? std::string{} : error;
+        static const ComputePipeline built{};
+        return pipeline->state ? &built : nullptr;
     }
 
     if (!pipeline->state) {
