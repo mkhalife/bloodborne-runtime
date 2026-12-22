@@ -96,68 +96,34 @@ struct StageSpecialization {
     StageSpecialization() = default;
     StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
                         Backend::Bindings start_)
-        : info{&info_}, runtime_info{runtime_info_}, start{start_} {
-        fetch_shader_data = Gcn::ParseFetchShader(info_);
+        : StageSpecialization(info_, runtime_info_, profile_, start_, Gcn::ParseFetchShader(info_)) {}
+    StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
+                        Backend::Bindings start_, std::optional<Gcn::FetchShaderData> fetch_)
+        : info{&info_}, runtime_info{runtime_info_}, fetch_shader_data{std::move(fetch_)},
+          start{start_} {
         if (info_.sw_stage == SwStage::Vertex && fetch_shader_data) {
             // Specialize shader on VS input number types to follow spec.
             ForEachSharp(vs_attribs, fetch_shader_data->attributes,
                          [this, &profile_](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
-                             using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
-                             if (const auto step_rate = desc.GetStepRate();
-                                 step_rate != InstanceIdType::None) {
-                                 spec.divisor = step_rate == InstanceIdType::OverStepRate0
-                                                    ? runtime_info.sw.vs.step_rate_0
-                                                    : (step_rate == InstanceIdType::OverStepRate1
-                                                           ? runtime_info.sw.vs.step_rate_1
-                                                           : 1);
-                             }
-                             spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
-                             spec.dst_select = profile_.free_attributes && Gcn::HostFillsAttribute(sharp)
-                                                   ? AmdGpu::IdentityMapping
-                                                   : sharp.DstSelect();
+                             spec = MakeVsAttribSpec(desc, sharp, runtime_info, profile_);
                          });
         }
         u32 binding{};
         ForEachSharp(binding, buffers, info->buffers,
                      [&profile_](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
-                         spec.stride = desc.runtime_stride ? 0 : sharp.GetStride();
-                         spec.paged = IsPagedBuffer(profile_.paged_buffers, sharp);
-                         spec.is_formatted = desc.is_formatted;
-                         spec.swizzle_enable = sharp.swizzle_enable;
-                         if (spec.is_formatted) {
-                             spec.data_format = static_cast<u32>(sharp.GetDataFmt());
-                             spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
-                             spec.dst_select = sharp.DstSelect();
-                             spec.num_conversion = sharp.GetNumberConversion();
-                         }
-                         if (spec.swizzle_enable) {
-                             spec.index_stride = sharp.index_stride;
-                             spec.element_size = sharp.element_size;
-                         }
+                         spec = MakeBufferSpec(desc, sharp, profile_);
                      });
         ForEachSharp(binding, images, info->images,
-                     [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
-                         spec.type = sharp.GetViewType(desc.is_array);
-                         spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
-                         spec.is_storage = desc.is_written;
-                         spec.is_cube = sharp.IsCube();
-                         if (spec.is_storage) {
-                             spec.dst_select = sharp.DstSelect();
-                         } else {
-                             spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
-                         }
-                         spec.num_conversion = sharp.GetNumberConversion();
-                         spec.num_bindings = desc.NumBindings(*info);
+                     [this](auto& spec, const auto& desc, AmdGpu::Image sharp) {
+                         spec = MakeImageSpec(desc, sharp, *info);
                      });
         ForEachSharp(binding, fmasks, info->fmasks,
                      [](auto& spec, const auto& desc, AmdGpu::Image sharp) {
-                         spec.width = sharp.width;
-                         spec.height = sharp.height;
+                         spec = MakeFMaskSpec(sharp);
                      });
         ForEachSharp(samplers, info->samplers,
                      [](auto& spec, const auto& desc, AmdGpu::Sampler sharp) {
-                         spec.force_unnormalized = sharp.force_unnormalized;
-                         spec.force_degamma = sharp.force_degamma;
+                         spec = MakeSamplerSpec(sharp);
                      });
 
         // Initialize runtime_info fields that rely on analysis in tessellation passes
@@ -167,6 +133,165 @@ struct StageSpecialization {
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
         }
+    }
+
+    static VsAttribSpecialization MakeVsAttribSpec(const Gcn::VertexAttribute& desc,
+                                                   AmdGpu::Buffer sharp,
+                                                   const RuntimeInfo& runtime_info_,
+                                                   const Profile& profile_) {
+        VsAttribSpecialization spec{};
+        using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+        if (const auto step_rate = desc.GetStepRate(); step_rate != InstanceIdType::None) {
+            spec.divisor = step_rate == InstanceIdType::OverStepRate0
+                               ? runtime_info_.sw.vs.step_rate_0
+                               : (step_rate == InstanceIdType::OverStepRate1
+                                      ? runtime_info_.sw.vs.step_rate_1
+                                      : 1);
+        }
+        spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
+        spec.dst_select = profile_.free_attributes && Gcn::HostFillsAttribute(sharp)
+                              ? AmdGpu::IdentityMapping
+                              : sharp.DstSelect();
+        return spec;
+    }
+
+    static BufferSpecialization MakeBufferSpec(const BufferResource& desc, AmdGpu::Buffer sharp,
+                                                 const Profile& profile_) {
+        BufferSpecialization spec{};
+        spec.stride = desc.runtime_stride ? 0 : sharp.GetStride();
+        spec.paged = IsPagedBuffer(profile_.paged_buffers, sharp);
+        spec.is_formatted = desc.is_formatted;
+        spec.swizzle_enable = sharp.swizzle_enable;
+        if (spec.is_formatted) {
+            spec.data_format = static_cast<u32>(sharp.GetDataFmt());
+            spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
+            spec.dst_select = sharp.DstSelect();
+            spec.num_conversion = sharp.GetNumberConversion();
+        }
+        if (spec.swizzle_enable) {
+            spec.index_stride = sharp.index_stride;
+            spec.element_size = sharp.element_size;
+        }
+        return spec;
+    }
+
+    static ImageSpecialization MakeImageSpec(const ImageResource& desc, AmdGpu::Image sharp,
+                                               const Info& info_) {
+        ImageSpecialization spec{};
+        spec.type = sharp.GetViewType(desc.is_array);
+        spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+        spec.is_storage = desc.is_written;
+        spec.is_cube = sharp.IsCube();
+        if (spec.is_storage) {
+            spec.dst_select = sharp.DstSelect();
+        } else {
+            spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
+        }
+        spec.num_conversion = sharp.GetNumberConversion();
+        spec.num_bindings = desc.NumBindings(info_);
+        return spec;
+    }
+
+    static FMaskSpecialization MakeFMaskSpec(AmdGpu::Image sharp) {
+        return FMaskSpecialization{.width = sharp.width, .height = sharp.height};
+    }
+
+    static SamplerSpecialization MakeSamplerSpec(AmdGpu::Sampler sharp) {
+        return SamplerSpecialization{
+            .force_unnormalized = static_cast<u8>(sharp.force_unnormalized),
+            .force_degamma = static_cast<u8>(sharp.force_degamma),
+        };
+    }
+
+    [[nodiscard]] bool Matches(const Info& info_, RuntimeInfo runtime_info_,
+                               const Profile& profile_, const Backend::Bindings& start_,
+                               const std::optional<Gcn::FetchShaderData>& fetch_) const {
+        if (!Valid()) {
+            return false;
+        }
+        if (info_.sw_stage == SwStage::TessellationControl ||
+            info_.sw_stage == SwStage::TessellationEval) {
+            TessellationDataConstantBuffer tess_constants{};
+            info_.ReadTessConstantBuffer(tess_constants);
+            runtime_info_.InitFromTessConstants(tess_constants);
+        }
+        if (runtime_info != runtime_info_) {
+            return false;
+        }
+        if (fetch_shader_data != fetch_) {
+            return false;
+        }
+        if (info_.sw_stage == SwStage::Vertex && fetch_) {
+            const auto& attrs = fetch_->attributes;
+            if (vs_attribs.size() != attrs.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < attrs.size(); ++i) {
+                const auto sharp = attrs[i].GetSharp(info_);
+                const VsAttribSpecialization spec =
+                    sharp ? MakeVsAttribSpec(attrs[i], sharp, runtime_info_, profile_)
+                          : VsAttribSpecialization{};
+                if (vs_attribs[i] != spec) {
+                    return false;
+                }
+            }
+        } else if (!vs_attribs.empty()) {
+            return false;
+        }
+        if (fmasks.size() != info_.fmasks.size()) {
+            return false;
+        }
+        bool any_bound = false;
+        for (size_t i = 0; i < info_.fmasks.size(); ++i) {
+            const auto sharp = info_.fmasks[i].GetSharp(info_);
+            FMaskSpecialization spec{};
+            if (sharp) {
+                any_bound = true;
+                spec = MakeFMaskSpec(sharp);
+            }
+            if (fmasks[i] != spec) {
+                return false;
+            }
+        }
+        if (buffers.size() != info_.buffers.size() || images.size() != info_.images.size() ||
+            samplers.size() != info_.samplers.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < info_.buffers.size(); ++i) {
+            const auto& desc = info_.buffers[i];
+            const auto sharp = desc.GetSharp(info_);
+            if (sharp) {
+                any_bound = true;
+                if (buffers[i] != MakeBufferSpec(desc, sharp, profile_)) {
+                    return false;
+                }
+            }
+        }
+        for (size_t i = 0; i < info_.images.size(); ++i) {
+            const auto& desc = info_.images[i];
+            const auto sharp = desc.GetSharp(info_);
+            if (sharp) {
+                any_bound = true;
+                if (images[i] != MakeImageSpec(desc, sharp, info_)) {
+                    return false;
+                }
+            }
+        }
+        if (!any_bound && bitset.none()) {
+            return true;
+        }
+        if (start != start_) {
+            return false;
+        }
+        for (size_t i = 0; i < samplers.size(); ++i) {
+            const auto sharp = info_.samplers[i].GetSharp(info_);
+            const SamplerSpecialization spec = sharp ? MakeSamplerSpec(sharp)
+                                                     : SamplerSpecialization{};
+            if (samplers[i] != spec) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void ForEachSharp(auto& spec_list, auto& desc_list, auto&& func) {

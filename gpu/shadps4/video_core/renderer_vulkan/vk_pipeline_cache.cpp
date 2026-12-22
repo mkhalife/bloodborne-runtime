@@ -12,6 +12,7 @@
 #include <mutex>
 #include <pthread.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/sysctl.h>
 #endif
 #include <ranges>
@@ -23,6 +24,7 @@
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -370,6 +372,7 @@ public:
 
 private:
     void Run() {
+        Common::SetCurrentThreadName("bb:PsoWorker");
         for (;;) {
             std::function<void()> job;
             {
@@ -1759,7 +1762,8 @@ __attribute__((noinline)) int PipelineCache::TranslateForCompile(HwStage hw, SwS
 void PipelineCache::CompileAhead() {
     static bool started = false;
     // Metal only: the step depends on shaders independent of their draw.
-    if (started || !std::getenv("BB_SHADER_COMPILE") || !device.GetCapabilities().free_colour) {
+    static const bool enabled = std::getenv("BB_SHADER_COMPILE") != nullptr;
+    if (started || !enabled || !device.GetCapabilities().free_colour) {
         return;
     }
     started = true;
@@ -2156,8 +2160,14 @@ void PipelineCache::CompileAheadWork() {
         CheckPlan(scan, ReadNotedPipelines(check));
         std::_Exit(0);
     }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    std::vector<AheadPipeline> planned = seen;
+    std::printf("Pipeline compile: %zu seen, %zu planned (iOS: warming seen pipelines only)\n",
+                seen.size(), planned.size());
+#else
     auto planned = PlanPipelines(scan, seen);
     std::printf("Pipeline compile: %zu seen, %zu planned\n", seen.size(), planned.size());
+#endif
     std::fflush(stdout);
     // Pipelines need every shader's module; Metal's cache makes the compiled ones quick.
     const bool need_modules = !planned.empty();
@@ -2191,9 +2201,7 @@ void PipelineCache::CompileAheadWork() {
         }
         modules.push_back(MakeShader(shader.spirv, GetShaderName(shader.stage, shader.program, 0)));
         if (shader.stage == HwStage::Compute) {
-            static u64 fake = 0x8000000;
-            MetalShadow::Compute(ComputePipelineKey{size_t(fake)}, NativeModule(modules.back()),
-                                 vk::Pipeline{reinterpret_cast<VkPipeline>(fake += 16)});
+            MetalShadow::WarmCompute(NativeModule(modules.back()));
         }
         submitted += !known;
         native_modules[shader.spirv_hash] = NativeModule(modules.back());
@@ -2417,9 +2425,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             info.RefreshFlatBuf();
             BbRenderBoundary::WorkerCheckFlat(program, info, hw_stage);
         }
-        auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+        const auto fetch = Shader::Gcn::ParseFetchShader(info);
+        const auto it = std::ranges::find_if(program->modules, [&](const Program::Module& m) {
+            return m.spec.Matches(info, runtime_info, profile, binding, fetch);
+        });
         runtime_fault_recover = nullptr;
-        const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
         if (it == program->modules.end()) {
             worker.failed = true;
             lk.unlock();
@@ -2482,7 +2492,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         info.RefreshFlatBuf();
         BbRenderBoundary::LearnCompute(program.get(), info, hw_stage);
     }
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    auto fetch = Shader::Gcn::ParseFetchShader(info);
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash{};
@@ -2491,13 +2501,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
     // bbport: consecutive draws of a program almost always use the same permutation.
     auto it = program->last_used < program->modules.size() &&
-                      program->modules[program->last_used].spec == spec
+                      program->modules[program->last_used].spec.Matches(
+                          info, runtime_info, profile, binding, fetch)
                   ? program->modules.begin() + program->last_used
-                  : std::ranges::find(program->modules, spec, &Program::Module::spec);
+                  : std::ranges::find_if(program->modules, [&](const Program::Module& m) {
+                        return m.spec.Matches(info, runtime_info, profile, binding, fetch);
+                    });
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
     }
     if (it == program->modules.end()) {
+        auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding,
+                                                std::move(fetch));
         perm_idx = NewPermutationIndex(params.hash, perm_idx, cached);
         perm_hash = HashCombine(params.hash, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
