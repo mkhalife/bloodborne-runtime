@@ -258,9 +258,11 @@ static void EmitUiEdgeStretch(EmitContext& ctx) {
     const Id towards_bottom = ctx.OpSelect(f32, y_down, y, ctx.OpFNegate(f32, y));
     const Id lower = ctx.OpFOrdGreaterThan(b1, towards_bottom, ctx.OpFMul(f32, w, ctx.Constant(f32, 0.4f)));
     const Id corner = ctx.OpLogicalAnd(b1, out(x, ex), out(y, ey));
+    const Id tall = ctx.OpFOrdLessThan(b1, ey, ctx.Constant(f32, 0.999f));
+    const Id bottom_edge = ctx.OpLogicalAnd(b1, ctx.OpLogicalAnd(b1, tall, lower), at(y, ey));
     const Id snap_x = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner,
                                                                ctx.OpLogicalAnd(b1, lower, at(x, ex))));
-    const Id snap_y = ctx.OpLogicalAnd(b1, on, corner);
+    const Id snap_y = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner, bottom_edge));
     // v * |w| / |v|: the output's edge on v's side.
     const auto snap = [&](Id v, Id when) {
         return ctx.OpSelect(f32, when, ctx.OpFDiv(f32, ctx.OpFMul(f32, v, w), ctx.OpFAbs(f32, v)), v);
