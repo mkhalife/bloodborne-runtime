@@ -110,6 +110,8 @@ void *runtime_low_map(size_t size, int prot);
 void runtime_native_load(uint64_t image_base);
 /* iOS: the game's spinning mutex as host code (runtime_game_lock.c). */
 void runtime_game_lock_load(uint64_t image_base);
+/* Native DL::Crc64::update (runtime_crc64.c). */
+void runtime_crc64_load(uint64_t image_base);
 /* The game's command buffers: one writer at a time, BB_CB_PROBE=1 reports (runtime_cmdbuf.c). */
 void runtime_cmdbuf_load(uint64_t image_base);
 void runtime_cmdbuf_fault_report(void);
