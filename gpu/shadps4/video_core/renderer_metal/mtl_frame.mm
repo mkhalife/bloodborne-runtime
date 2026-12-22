@@ -2,6 +2,7 @@
 // From Wooloomooloo2/bloodborne_mac_port (78b59f5, GPL-2.0-or-later), adapted to bloodborne-runtime.
 
 #include <dlfcn.h>
+#include <TargetConditionals.h>
 #include <xxhash.h>
 #include <mach-o/dyld.h>
 #include <algorithm>
@@ -252,7 +253,13 @@ bool Fenced() {
     static const bool on = [] {
         const char* env = std::getenv("BB_METAL_FENCED_ORDERING");
         const char* writes = std::getenv("BB_METAL_RENDER_WRITES");
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+        // On iOS A20 Pro, fenced ordering (skipping render-encoder useResources:) draws a giant
+        // flat grey trapezoid across the screen; default off unless explicitly enabled (=1).
+        return (env && env[0] == '1') && !(writes && writes[0] == '1');
+#else
         return !(env && env[0] == '0') && !(writes && writes[0] == '1');
+#endif
     }();
     return on && residency;
 }
