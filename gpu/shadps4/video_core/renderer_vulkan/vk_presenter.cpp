@@ -609,6 +609,9 @@ void DumpColorImage(const Instance& instance, Scheduler& scheduler, vk::CommandB
     char path[512];
     std::snprintf(path, sizeof(path), "%s/f%03d_%s_%ux%u_%s.raw", dir.c_str(), index++, tag,
                   width, height, bgra ? "bgra" : "rgba");
+    if (std::strcmp(tag, "present") == 0) {
+        std::printf("Dump: frame %d -> %s\n", index - 1, dir.c_str());
+    }
     scheduler.DeferPriorityOperation([finish = std::move(finish), file = std::string{path}] {
         finish(file);
     });
