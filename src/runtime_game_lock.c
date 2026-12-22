@@ -18,8 +18,7 @@
 enum {
     LOCK = 0x20368c0, LOCK_SIZE = 0xe8,     /* lock(mutex) -> 0 */
     UNLOCK = 0x2036a40, UNLOCK_SIZE = 0x94, /* unlock(mutex) -> 0 */
-    THREAD_ID = 0x2bbfe78,                  /* the import stubs the game's versions call */
-    SEMA_WAIT = 0x2bbec78, SEMA_SIGNAL = 0x2bbec88,
+    THREAD_ID = 0x2bbfe78,                  /* the import stub the game's version calls */
     SPINS = 128,
 };
 #define OWNER 0xffffffffffull
@@ -49,7 +48,7 @@ static ABI int32_t game_lock(uint64_t mutex) {
             __builtin_arm_yield();
         } else if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             /* Woken by unlock, which hands the mutex over (owner all ones). */
-            if ((int32_t)game(SEMA_WAIT, 3, *(uint64_t *)(uintptr_t)(mutex + 0x10), 1))
+            if (runtime_sema_wait_host((uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10), 1, NULL))
                 fprintf(stderr, "Game lock: semaphore wait failed\n");
             return 0;
         }
@@ -61,7 +60,7 @@ static ABI int32_t game_unlock(uint64_t mutex) {
     uint64_t w = __atomic_load_n(word, __ATOMIC_RELAXED), next;
     do next = w >> 40 ? (w - WAITER) | OWNER : w & ~OWNER;
     while (!__atomic_compare_exchange_n(word, &w, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
-    if (next & OWNER) game(SEMA_SIGNAL, 2, *(uint64_t *)(uintptr_t)(mutex + 0x10), 1);
+    if (next & OWNER) runtime_sema_signal_host((uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10), 1);
     return 0;
 }
 
