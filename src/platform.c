@@ -90,6 +90,8 @@ int bb_random(void *buffer, size_t size) { return getrandom(buffer,size,0)<0 ? -
 void bb_latency_critical(void) {}
 void bb_thread_qos(pthread_attr_t *attributes) { (void)attributes; }
 unsigned bb_thread_qos_self(void) { return 0; }
+void bb_guest_thread_qos_attr(pthread_attr_t *attributes, const char *name) { (void)attributes; (void)name; }
+void bb_guest_thread_qos_self(const char *name) { (void)name; }
 uintptr_t bb_thread_stack_top(void) {
     pthread_attr_t attr; void *base=NULL; size_t size=0;
     if (!pthread_getattr_np(pthread_self(),&attr)) { pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr); }
@@ -382,6 +384,37 @@ int bb_random(void *buffer, size_t size) { arc4random_buf(buffer,size); return 0
  * NSActivityUserInitiated | NSActivityLatencyCritical turns off timer coalescing and App Nap,
  * which delay the game's short sleeps and the GPU threads' wakeups. The activity is kept for the
  * whole process. Resolved at run time: programs without Foundation (the tests) skip it. */
+static qos_class_t parse_qos_env(const char *env_name, qos_class_t fallback) {
+    const char *env=getenv(env_name);
+    if (!env || !*env) return fallback;
+    if (!strcmp(env,"interactive")) return QOS_CLASS_USER_INTERACTIVE;
+    if (!strcmp(env,"initiated")) return QOS_CLASS_USER_INITIATED;
+    if (!strcmp(env,"default")) return QOS_CLASS_DEFAULT;
+    if (!strcmp(env,"utility")) return QOS_CLASS_UTILITY;
+    if (!strcmp(env,"background")) return QOS_CLASS_BACKGROUND;
+    return fallback;
+}
+static int selective_qos_enabled(void) {
+    const char *env=getenv("BB_SELECTIVE_QOS");
+    if (env && *env) return env[0] != '0';
+#if TARGET_OS_IPHONE
+    return 1;
+#else
+    return 0;
+#endif
+}
+static qos_class_t guest_thread_qos_class(const char *name) {
+    if (!selective_qos_enabled()) return QOS_CLASS_USER_INTERACTIVE;
+    if (name && strncmp(name,"GXRender",8)==0) return QOS_CLASS_USER_INTERACTIVE;
+    if (name && strncmp(name,"HavokWorker",11)==0) {
+        return parse_qos_env("BB_HAVOK_QOS",parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT));
+    }
+    if (name && (strncmp(name,"GXWorker",8)==0 || strncmp(name,"SpCloth",7)==0 ||
+                 strncmp(name,"CSCloth",7)==0 || strncmp(name,"CSChrThread",11)==0)) {
+        return parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT);
+    }
+    return parse_qos_env("BB_BG_QOS",QOS_CLASS_UTILITY);
+}
 void bb_thread_qos(pthread_attr_t *attributes) {
     static int qos=-1;
     if (qos < 0) {
@@ -391,8 +424,20 @@ void bb_thread_qos(pthread_attr_t *attributes) {
     }
     if (qos) pthread_attr_set_qos_class_np(attributes,(qos_class_t)qos,0);
 }
+void bb_guest_thread_qos_attr(pthread_attr_t *attributes, const char *name) {
+    if (selective_qos_enabled()) {
+        pthread_attr_set_qos_class_np(attributes,guest_thread_qos_class(name),0);
+    } else {
+        bb_thread_qos(attributes);
+    }
+}
+void bb_guest_thread_qos_self(const char *name) {
+    pthread_set_qos_class_self_np(guest_thread_qos_class(name),0);
+}
 unsigned bb_thread_qos_self(void) { return (unsigned)qos_class_self(); }
 void bb_latency_critical(void) {
+    const char *lc=getenv("BB_LATENCY_CRITICAL");
+    if (lc && lc[0]=='0') return;
     typedef void *(*GetClass)(const char *);
     typedef SEL (*RegisterName)(const char *);
     typedef void *(*Send0)(void *, SEL);
