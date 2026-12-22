@@ -453,6 +453,7 @@ static __attribute__((noreturn)) void run_game(void) {
 #ifdef __APPLE__
 static void *game_thread(void *unused) {
     (void)unused;
+    bb_set_thread_name("bb:GameMain");
     bb_game_thread_priority();
     run_game();
 }
