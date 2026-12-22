@@ -11,7 +11,7 @@ typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
 static ABI int guest_gettimeofday(GuestTimeval *value,GuestTimezone *zone) {
     struct timeval t;
     struct timezone z;
-    if (gettimeofday(&t,&z)) {
+    if (gettimeofday(&t,zone ? &z : NULL)) {
         /* Guest errno/TLS failure path is not implemented yet. */
         perror("STOP: host gettimeofday failed"); exit(21);
     }

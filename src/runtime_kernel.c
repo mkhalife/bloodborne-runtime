@@ -60,8 +60,21 @@ static int host_clock(uint32_t id,clockid_t *out) {
     }
 }
 static int clock_read(uint32_t id,GuestTimespec *ts) {
+    if (!ts) return EINVAL;
+#ifdef __APPLE__
+    switch (id) {
+    case 4: case 11: case 12: case 5: case 7: case 8:
+    case 16: case 17: case 18: case 19: {
+        uint64_t ns=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        ts->sec=(int64_t)(ns/1000000000u);
+        ts->nsec=(int64_t)(ns%1000000000u);
+        return 0;
+    }
+    default: break;
+    }
+#endif
     clockid_t host;
-    if (!ts || !host_clock(id,&host)) return EINVAL;
+    if (!host_clock(id,&host)) return EINVAL;
     struct timespec t;
     if (clock_gettime(host,&t)) return errno;
     if (id==13) t.tv_nsec=0;
@@ -81,12 +94,23 @@ static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
     return 0;
 }
 static ABI uint64_t process_time(void) {
+#ifdef __APPLE__
+    uint64_t start=(uint64_t)process_start.tv_sec*1000000000u+(uint64_t)process_start.tv_nsec;
+    uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    return (now-start)/1000u;
+#else
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
+#endif
 }
 static ABI uint64_t process_time_counter(void) {
+#ifdef __APPLE__
+    uint64_t start=(uint64_t)process_start.tv_sec*1000000000u+(uint64_t)process_start.tv_nsec;
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC)-start;
+#else
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000000+(uint64_t)(t.tv_nsec-process_start.tv_nsec);
+#endif
 }
 static ABI uint64_t process_time_frequency(void) { return 1000000000; }
 /* The game's TSC: the CPU's own on x86-64 when its code runs natively, else bbcpu's clock (the
@@ -221,11 +245,14 @@ static ABI uintptr_t guest_signal(int sig,uintptr_t handler) {
 static ABI int32_t guest_sigprocmask(int how,const GuestSigset *set,GuestSigset *old) {
     if (old) *old=signal_mask;
     if (!set) return 0;
-    for (int i=0;i<4;++i) {
-        if (how==1) signal_mask.bits[i]|=set->bits[i];        /* SIG_BLOCK */
-        else if (how==2) signal_mask.bits[i]&=~set->bits[i];  /* SIG_UNBLOCK */
-        else if (how==3) signal_mask.bits[i]=set->bits[i];    /* SIG_SETMASK */
-        else return fail_posix(EINVAL);
+    if (how==1) {
+        for (int i=0;i<4;++i) signal_mask.bits[i]|=set->bits[i];   /* SIG_BLOCK */
+    } else if (how==2) {
+        for (int i=0;i<4;++i) signal_mask.bits[i]&=~set->bits[i];  /* SIG_UNBLOCK */
+    } else if (how==3) {
+        signal_mask=*set;                                          /* SIG_SETMASK */
+    } else {
+        return fail_posix(EINVAL);
     }
     return 0;
 }
@@ -242,6 +269,18 @@ static ABI int32_t guest_getrusage(int who,GuestRusage *out) {
     out->stime=(GuestTimeval){r.ru_stime.tv_sec,r.ru_stime.tv_usec};
     return 0;
 }
+static int guest_ncpu(void) {
+    static int cached=-1;
+    if (cached<0) {
+        const char *env=getenv("BB_GUEST_NCPU");
+        int n=(env && *env) ? atoi(env) : 7;
+        if (n<1) n=1;
+        if (n>16) n=16;
+        cached=n;
+        printf("Runtime: hw.ncpu=%d\n",cached);
+    }
+    return cached;
+}
 static ABI int32_t guest_sysctl(const int32_t *name,uint32_t namelen,void *old,uint64_t *oldlen,const void *new_value,uint64_t newlen) {
     (void)newlen;
     if (!name || namelen<2 || new_value) return fail_posix(EINVAL);
@@ -252,7 +291,7 @@ static ABI int32_t guest_sysctl(const int32_t *name,uint32_t namelen,void *old,u
     }
     if (name[0]==6 && (name[1]==7 || name[1]==3)) { /* hw.pagesize / hw.ncpu */
         if (!oldlen) return fail_posix(EINVAL);
-        int32_t value=name[1]==7 ? PAGE : 7;
+        int32_t value=name[1]==7 ? PAGE : guest_ncpu();
         if (old) { if (*oldlen<4) return fail_posix(ENOMEM); memcpy(old,&value,4); }
         *oldlen=4; return 0;
     }
