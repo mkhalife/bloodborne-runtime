@@ -283,6 +283,10 @@ void WindowSDL::TakeMouse(double& dx, double& dy, int& up, int& down) {
 // Mouse look: relative mode while the window holds the mouse (runtime_pad.c turns its motion into
 // the right stick). Motion from before is dropped, so taking the mouse does not turn the camera.
 void WindowSDL::CaptureMouse(bool capture) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    (void)capture;
+    return;
+#endif
     if (capture == mouse_captured.load(std::memory_order_relaxed)) {
         return;
     }
