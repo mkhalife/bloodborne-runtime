@@ -406,6 +406,9 @@ static int selective_qos_enabled(void) {
 static qos_class_t guest_thread_qos_class(const char *name) {
     if (!selective_qos_enabled()) return QOS_CLASS_USER_INTERACTIVE;
     if (name && strncmp(name,"GXRender",8)==0) return QOS_CLASS_USER_INTERACTIVE;
+    if (name && strncmp(name,"FMOD",4)==0) {
+        return parse_qos_env("BB_FMOD_QOS",QOS_CLASS_USER_INTERACTIVE);
+    }
     if (name && strncmp(name,"HavokWorker",11)==0) {
         return parse_qos_env("BB_HAVOK_QOS",parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT));
     }
