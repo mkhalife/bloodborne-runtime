@@ -18,7 +18,7 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderMetaVersion = 10u; // fixed quad local output map in InfoPersistent
+static constexpr u32 ShaderMetaVersion = 11u; // OpCopyRange in serialized SRT walker programs
 static constexpr u32 PipelineKeyVersion = 6u; // fixed quad vertex pipeline key
 } // namespace Serialization
 
@@ -560,8 +560,10 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
         // a cut-short file must not have bytes past its end run as the walker.
         const auto code = ar.CurrPtr();
         ar.Advance(walker_func_size);
-        walker_func = RegisterWalkerCode(code, walker_func_size);
+        size_t registered_size = walker_func_size;
+        walker_func = RegisterWalkerCode(code, walker_func_size, &registered_size);
         if (!walker_func) return false;
+        walker_func_size = registered_size;
     }
 
     return true;

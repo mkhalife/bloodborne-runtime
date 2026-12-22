@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <queue>
 #include <unordered_map>
 #include <vector>
@@ -52,7 +53,7 @@ static const u8* g_srt_codegen_start = nullptr;
 namespace Shader {
 
 #ifdef ARCH_X86_64
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, size_t* registered_size) {
     // bbport: an SRT program written by an arm64 build ("SRTB") is not x86-64 code: never run it.
     u32 magic = 0;
     if (size >= 4 && (std::memcpy(&magic, ptr, 4), magic == 0x42545253u)) {
@@ -62,6 +63,7 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
+    if (registered_size) *registered_size = size;
     return func_addr;
 }
 #endif
@@ -168,7 +170,15 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 
 #ifndef ARCH_X86_64
 
+extern "C" const u64* runtime_memory_generation(void); // runtime_memory.c
+
 namespace {
+/// The guest memory table's generation: odd while it changes, new after every map or unmap.
+u64 MemoryGeneration() {
+    static const u64* const generation = runtime_memory_generation();
+    return __atomic_load_n(generation, __ATOMIC_ACQUIRE);
+}
+
 // ARM_bloodborne_pc 3d56243 wrote this SrtOp walker; Bloodborne-Android bf1e6cf
 // adapted its program and shader-cache format to bbport 0.51.
 /// Expression ops push a value; PushDyn and CopyDyn take one (a dword offset).
@@ -194,16 +204,50 @@ enum SrtOp : u32 {
     OpUMin,
     OpUMax,
     OpBitFieldUExtract,
+    OpCopyRange, ///< source, destination, count: flat[dst..dst+count) = pointer[src..src+count)
 };
-/// A load that faulted reads zero from then on (the x86-64 walker patches it to a xor).
+/// A single load that faulted reads zero from then on (the x86-64 walker patches it to a xor).
+/// A range op that faulted only gets OpRangeSlow; its faults are remembered per source address.
 constexpr u32 OpZeroed = 0x80000000u;
+constexpr u32 OpRangeSlow = 0x40000000u;
+constexpr u32 OpFlags = OpZeroed | OpRangeSlow;
 constexpr u32 SrtMagic = 0x42545253u; // "SRTB"
 constexpr u32 MaxDepth = 64, MaxValues = 32;
+
+/// The dwords of an OpRangeSlow op that faulted, one bit each, keyed by the op's word and the
+/// source address: one walker runs for many tables, so a fault at one address says nothing about
+/// another. A mask holds only while the guest memory table is at the generation it was recorded
+/// at (MemoryGeneration), so dwords are loaded again after any map or unmap; every
+/// RangeRetryUses-th use loads them again too, for protection changes outside the table.
+struct RangeFaultKey {
+    const u32* op;
+    const u8* source;
+    bool operator==(const RangeFaultKey&) const = default;
+};
+struct RangeFaultKeyHash {
+    size_t operator()(const RangeFaultKey& key) const {
+        const auto op = reinterpret_cast<uintptr_t>(key.op);
+        const auto source = reinterpret_cast<uintptr_t>(key.source);
+        return std::hash<uintptr_t>{}(op ^ (source * 0x9E3779B97F4A7C15ull));
+    }
+};
+struct RangeFaults {
+    std::vector<u64> mask;
+    u64 generation = 0;
+    u32 uses = 0;
+};
+constexpr u32 RangeRetryUses = 256;
+constexpr size_t MaxRangeFaultEntries = 4096;
+/// A fault means the whole aligned block around it is unreadable: no host page is smaller.
+constexpr uintptr_t FaultBlock = 4096;
+// Never destroyed: walker threads may still run while exit() runs static destructors.
+std::mutex& g_range_fault_mutex = *new std::mutex;
+auto& g_range_faults = *new std::unordered_map<RangeFaultKey, RangeFaults, RangeFaultKeyHash>;
 } // namespace
 
 namespace Shader {
 
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, size_t* registered_size) {
     u32 magic = 0;
     if (size >= 4) std::memcpy(&magic, ptr, 4);
     if ((magic == SrtMagic) != UsePortableSrtWalker()) {
@@ -217,6 +261,7 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
         const auto code = g_srt_codegen.getCurr();
         g_srt_codegen.db(ptr, size);
         g_srt_codegen.ready();
+        if (registered_size) *registered_size = size;
         return {code, false};
 #else
         LOG_ERROR(Render_Recompiler, "SRT walker in the shader cache is not an SRT program");
@@ -227,9 +272,70 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
         LOG_ERROR(Render_Recompiler, "Invalid SRT program in the shader cache");
         return {};
     }
+    // Coalesce consecutive OpCopyImm runs in cached SRTB programs into OpCopyRange.
+    // The serialized format is versioned by ShaderMetaVersion.
+    const u32 count = static_cast<u32>(size / 4);
+    std::vector<u32> words(count);
+    std::memcpy(words.data(), ptr, size);
+    std::vector<u32> opt;
+    opt.reserve(count);
+    opt.push_back(words[0]);
+    u32 run_src = 0, run_dst = 0, run_len = 0;
+    const auto flush_run = [&] {
+        if (run_len == 1) {
+            opt.insert(opt.end(), {OpCopyImm, run_src, run_dst});
+        } else if (run_len >= 2) {
+            opt.insert(opt.end(), {OpCopyRange, run_src, run_dst, run_len});
+        }
+        run_len = 0;
+    };
+    for (u32 pc = 1; pc < count;) {
+        const u32 word = words[pc++];
+        const u32 op = word & ~OpFlags;
+        if (word == OpCopyImm && pc + 2 <= count) {
+            const u32 src = words[pc++];
+            const u32 dst = words[pc++];
+            if (run_len > 0 && src == run_src + run_len && dst == run_dst + run_len) {
+                ++run_len;
+            } else {
+                flush_run();
+                run_src = src;
+                run_dst = dst;
+                run_len = 1;
+            }
+            continue;
+        }
+        flush_run();
+        // A range keeps its faults per op and source address (RangeFaults): cached flags go.
+        opt.push_back(op == OpCopyRange ? OpCopyRange : word);
+        u32 nops = 0;
+        switch (op) {
+        case OpPushImm:
+        case OpCopyDyn:
+        case OpUserData:
+        case OpFlat:
+        case OpImm:
+            nops = 1;
+            break;
+        case OpCopyImm:
+            nops = 2;
+            break;
+        case OpCopyRange:
+            nops = 3;
+            break;
+        default:
+            break;
+        }
+        for (u32 i = 0; i < nops && pc < count; ++i) {
+            opt.push_back(words[pc++]);
+        }
+    }
+    flush_run();
     // Kept for the process: pipelines refer to their walker for as long as they exist.
-    auto* program = new u32[size / 4];
-    std::memcpy(program, ptr, size);
+    const size_t opt_bytes = opt.size() * sizeof(u32);
+    auto* program = new u32[opt.size()];
+    std::memcpy(program, opt.data(), opt_bytes);
+    if (registered_size) *registered_size = opt_bytes;
     return {reinterpret_cast<const u8*>(program), true};
 }
 
@@ -262,14 +368,34 @@ void CallSrtWalker(PFN_SrtWalker walker, const u32* user_data, u32* flat_dst) {
 
 void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
     u32* const code = const_cast<u32*>(program);
-    sigjmp_buf* const previous = runtime_fault_recover;
+    struct FaultGuard {
+        sigjmp_buf* prev;
+        ~FaultGuard() { runtime_fault_recover = prev; }
+    } guard{runtime_fault_recover};
     sigjmp_buf recover;
     u32* volatile faulted = nullptr;
+    u32* volatile faulted_range = nullptr;
     if (sigsetjmp(recover, 0)) {
-        // Writes go to flat only, so the walk can start over with that load zeroed.
-        __atomic_fetch_or(faulted, OpZeroed, __ATOMIC_RELAXED);
-        LOG_WARNING(Render_Recompiler, "SRT walker load faulted, it reads zero from now on");
+        if (faulted_range) {
+            // Switch a faulting OpCopyRange op to dword-by-dword copying so valid dwords are kept.
+            __atomic_fetch_or(faulted_range, OpRangeSlow, __ATOMIC_RELAXED);
+            faulted_range = nullptr;
+            LOG_WARNING(Render_Recompiler,
+                        "SRT walker range load faulted, switching range op to dword fallback");
+        } else if (faulted) {
+            // Writes go to flat only, so the walk can start over with that load zeroed.
+            __atomic_fetch_or(faulted, OpZeroed, __ATOMIC_RELAXED);
+            faulted = nullptr;
+            LOG_WARNING(Render_Recompiler, "SRT walker load faulted, it reads zero from now on");
+        } else {
+            runtime_fault_recover = nullptr;
+            if (guard.prev) {
+                siglongjmp(*guard.prev, 1);
+            }
+            std::abort();
+        }
     }
+    runtime_fault_recover = &recover;
     const u8* stack[MaxDepth];
     u32 values[MaxValues];
     u32 depth = 0, count = 0;
@@ -278,18 +404,18 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
         u32* const at = &code[pc++];
         const u32 word = __atomic_load_n(at, __ATOMIC_RELAXED);
         const bool zeroed = (word & OpZeroed) != 0;
-        switch (word & ~OpZeroed) {
+        const bool range_slow = (word & OpRangeSlow) != 0;
+        switch (word & ~OpFlags) {
         case OpEnd:
             return;
         case OpPushImm:
         case OpPushDyn: {
-            const u32 offset = ((word & ~OpZeroed) == OpPushImm ? code[pc++] : values[--count]) << 2;
+            const u32 offset = ((word & ~OpFlags) == OpPushImm ? code[pc++] : values[--count]) << 2;
             u64 next = 0;
             if (!zeroed) {
                 faulted = at;
-                runtime_fault_recover = &recover;
                 std::memcpy(&next, pointer + offset, sizeof(next));
-                runtime_fault_recover = previous;
+                faulted = nullptr;
             }
             stack[depth++] = pointer;
             pointer = reinterpret_cast<const u8*>(next & 0xFFFFFFFFFFFFull);
@@ -300,16 +426,96 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             break;
         case OpCopyImm:
         case OpCopyDyn: {
-            const bool imm = (word & ~OpZeroed) == OpCopyImm;
+            const bool imm = (word & ~OpFlags) == OpCopyImm;
             const u32 offset = (imm ? code[pc++] : values[--count]) << 2;
             u32 value = 0;
             if (!zeroed) {
                 faulted = at;
-                runtime_fault_recover = &recover;
                 std::memcpy(&value, pointer + offset, sizeof(value));
-                runtime_fault_recover = previous;
+                faulted = nullptr;
             }
             flat[code[pc++]] = value;
+            break;
+        }
+        case OpCopyRange: {
+            const u32 src_off = code[pc++] << 2;
+            const u32 dst = code[pc++];
+            const u32 run = code[pc++];
+            if (!range_slow) {
+                faulted_range = at;
+                std::memcpy(&flat[dst], pointer + src_off, run * sizeof(u32));
+                faulted_range = nullptr;
+            } else {
+                // Dwords known to fault at this source address are zeroed without a load.
+                const u8* const source = pointer + src_off;
+                const RangeFaultKey key{at, source};
+                const u64 generation = MemoryGeneration();
+                std::vector<u64> mask((run + 63) / 64);
+                {
+                    std::scoped_lock lock{g_range_fault_mutex};
+                    if (const auto it = g_range_faults.find(key); it != g_range_faults.end()) {
+                        if (it->second.generation == generation && (generation & 1) == 0 &&
+                            ++it->second.uses % RangeRetryUses != 0) {
+                            mask = it->second.mask;
+                        } else {
+                            g_range_faults.erase(it); // load every dword again this time
+                        }
+                    }
+                }
+                sigjmp_buf dword_recover;
+                volatile u32 idx = 0;
+                volatile bool new_fault = false;
+                if (sigsetjmp(dword_recover, 0)) {
+                    // The rest of the faulting block is unreadable too: zero it without loads.
+                    const uintptr_t fault_addr = reinterpret_cast<uintptr_t>(source) + idx * 4u;
+                    const uintptr_t block_end = (fault_addr | (FaultBlock - 1)) + 1;
+                    u32 end = idx + static_cast<u32>((block_end - fault_addr + 3) / 4);
+                    if (end > run || end <= idx) {
+                        end = run;
+                    }
+                    for (u32 i = idx; i < end; ++i) {
+                        mask[i / 64] |= u64{1} << (i % 64);
+                        flat[dst + i] = 0;
+                    }
+                    idx = end;
+                    new_fault = true;
+                }
+                runtime_fault_recover = &dword_recover;
+                for (; idx < run; idx = idx + 1) {
+                    u32 v = 0;
+                    if (((mask[idx / 64] >> (idx % 64)) & 1) == 0) {
+                        std::memcpy(&v, source + idx * sizeof(u32), sizeof(v));
+                    }
+                    flat[dst + idx] = v;
+                }
+                runtime_fault_recover = &recover;
+                // Kept only if the memory table did not change during the walk.
+                if (new_fault && (generation & 1) == 0 &&
+                    MemoryGeneration() == generation) {
+                    std::scoped_lock lock{g_range_fault_mutex};
+                    auto it = g_range_faults.find(key);
+                    if (it == g_range_faults.end()) {
+                        if (g_range_faults.size() >= MaxRangeFaultEntries) {
+                            // Bounded: masks from older generations go first.
+                            std::erase_if(g_range_faults, [generation](const auto& entry) {
+                                return entry.second.generation != generation;
+                            });
+                            if (g_range_faults.size() >= MaxRangeFaultEntries) {
+                                g_range_faults.clear();
+                            }
+                        }
+                        it = g_range_faults.emplace(key, RangeFaults{}).first;
+                    }
+                    RangeFaults& stored = it->second;
+                    if (stored.generation != generation) {
+                        stored = RangeFaults{{}, generation, 0};
+                    }
+                    stored.mask.resize(mask.size());
+                    for (size_t i = 0; i < mask.size(); ++i) {
+                        stored.mask[i] |= mask[i];
+                    }
+                }
+            }
             break;
         }
         case OpUserData:
@@ -331,7 +537,7 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
         default: {
             const u32 b = values[--count];
             u32& a = values[count - 1];
-            switch (word & ~OpZeroed) {
+            switch (word & ~OpFlags) {
             case OpAdd: a += b; break;
             case OpSub: a -= b; break;
             case OpMul: a *= b; break;
@@ -1006,10 +1212,29 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
     ASSERT(use_list);
 
+    u32 run_src = 0, run_dst = 0, run_len = 0;
+    const auto flush_run = [&] {
+        if (run_len == 1) {
+            p.insert(p.end(), {OpCopyImm, run_src, run_dst});
+        } else if (run_len >= 2) {
+            p.insert(p.end(), {OpCopyRange, run_src, run_dst, run_len});
+        }
+        run_len = 0;
+    };
     for (auto [src_off_dw, use] : *use_list) {
         if (src_off_dw.IsImmediate()) {
-            p.insert(p.end(), {OpCopyImm, src_off_dw.U32(), pass_info.dst_off_dw});
+            const u32 src = src_off_dw.U32();
+            if (run_len > 0 && src == run_src + run_len &&
+                pass_info.dst_off_dw == run_dst + run_len) {
+                ++run_len;
+            } else {
+                flush_run();
+                run_src = src;
+                run_dst = pass_info.dst_off_dw;
+                run_len = 1;
+            }
         } else {
+            flush_run();
             SrtProgram offset;
             if (!ComputeOffset(offset, pass_info, src_off_dw)) {
                 LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
@@ -1021,6 +1246,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         SetFlatbufOffset(use, pass_info.dst_off_dw);
         pass_info.dst_off_dw++;
     }
+    flush_run();
 
     for (const auto [src_off_dw, use] : *use_list) {
         if (pass_info.GetUsesAsPointer(use)) {
@@ -1045,8 +1271,10 @@ static void GeneratePortableSrtProgram(Info& info, PassInfo& pass_info) {
     p.push_back(OpEnd);
 
     const size_t size = p.size() * sizeof(u32);
-    info.srt_info.walker_func = RegisterWalkerCode(reinterpret_cast<const u8*>(p.data()), size);
-    info.srt_info.walker_func_size = size;
+    size_t registered_size = size;
+    info.srt_info.walker_func =
+        RegisterWalkerCode(reinterpret_cast<const u8*>(p.data()), size, &registered_size);
+    info.srt_info.walker_func_size = registered_size;
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
 }
 

@@ -32,7 +32,7 @@ inline const void* SrtWalkerCode(PFN_SrtWalker walker) { return walker.code; }
 void RunSrtProgram(const u32* program, const u32* user_data, u32* flat_dst);
 #endif
 bool UsePortableSrtWalker();
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, size_t* registered_size = nullptr);
 
 /// Run x86 code natively, translated x86 code on arm64, or a portable SRT program.
 void CallSrtWalker(PFN_SrtWalker walker, const u32* user_data, u32* flat_dst);
