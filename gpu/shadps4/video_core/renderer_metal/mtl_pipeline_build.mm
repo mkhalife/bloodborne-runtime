@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_metal/mtl_geometry.h"
 #include "video_core/renderer_metal/mtl_pipeline_build.h"
@@ -69,6 +70,7 @@ struct PipelineFactory::ShaderThreads {
         cv.notify_one();
     }
     void Run(PipelineFactory& factory) {
+        Common::SetCurrentThreadName("bb:ShaderPre");
         for (;;) {
             std::shared_ptr<const ShaderModule> module;
             {

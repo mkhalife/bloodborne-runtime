@@ -48,6 +48,7 @@ void Compute(const Vulkan::ComputePipelineKey& key, vk::ShaderModule module, vk:
 bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModule> modules,
           std::span<const bool> has_stage, std::span<const VertexInput> inputs,
           std::string* why = nullptr);
+bool WarmCompute(vk::ShaderModule module);
 /// Around the game pipelines' vkCreate*Pipelines: the layer's generic translation skips them.
 struct GameBuildScope {
     GameBuildScope();
@@ -65,6 +66,9 @@ inline void Graphics(const Vulkan::GraphicsPipelineKey&, std::span<const vk::Sha
 inline void Compute(const Vulkan::ComputePipelineKey&, vk::ShaderModule, vk::Pipeline) {}
 inline bool Warm(const Vulkan::GraphicsPipelineKey&, std::span<const vk::ShaderModule>,
                  std::span<const bool>, std::span<const VertexInput>, std::string* = nullptr) {
+    return false;
+}
+inline bool WarmCompute(vk::ShaderModule) {
     return false;
 }
 #endif

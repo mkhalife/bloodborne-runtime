@@ -260,6 +260,21 @@ bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModu
     }
 }
 
+bool WarmCompute(vk::ShaderModule module) {
+    @autoreleasepool {
+        auto& s = Get();
+        const Metal::ShaderModule* metal = s.Module(module);
+        if (!metal) {
+            return false;
+        }
+        std::string why;
+        Metal::PsoCache::warming = true;
+        const Metal::ComputePipeline* pipeline = s.factory.BuildCompute(Vulkan::ComputePipelineKey{0}, *metal, why);
+        Metal::PsoCache::warming = false;
+        return pipeline != nullptr;
+    }
+}
+
 void Compute(const Vulkan::ComputePipelineKey& key, vk::ShaderModule module,
              vk::Pipeline vk_pipeline) {
     @autoreleasepool { // pipeline-creation threads drain no pool of their own
