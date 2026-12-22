@@ -82,9 +82,27 @@ id ExportTexture(State& s, VkImage image) {
 }
 
 std::atomic<std::uint64_t> commits{0};
+std::atomic<bool> dirty{false};
 void Commit(State& s) {
     Send(s.set, "commit");
     commits.fetch_add(1, std::memory_order_relaxed);
+}
+bool Batching() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_RESIDENCY_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    return on && MetalLayer::NativeBoot();
+}
+void MarkDirtyOrCommit(State& s) {
+    // Defer commits only once SetTicks() is active so Remove* always retains removed
+    // objects until the open tick completes (after Flush() commits the removal).
+    if (Batching() && s.current_tick) {
+        dirty.store(true, std::memory_order_release);
+        return;
+    }
+    Commit(s);
+    dirty.store(false, std::memory_order_release);
 }
 
 /// Keeps a removed object alive past the command buffers already committed (see SetTicks).
@@ -162,7 +180,8 @@ void Init(const Vulkan::Instance& instance) {
     }
     SendObject(queue, "addResidencySet:", s.set);
     Send(s.set, "requestResidency");
-    std::printf("GPU: GPU memory kept resident (Metal residency set; BB_RESIDENCY_SET=0: off)\n");
+    std::printf("GPU: GPU memory kept resident (Metal residency set; BB_RESIDENCY_SET=0: off, batch=%d)\n",
+                Batching() ? 1 : 0);
 }
 
 bool Active() {
@@ -185,7 +204,7 @@ bool AddMemory(VkDeviceMemory memory) {
     }
     s.memories.emplace(memory, std::pair{buffer, 1u});
     SendObject(s.set, "addAllocation:", buffer);
-    Commit(s);
+    MarkDirtyOrCommit(s);
     return true;
 }
 
@@ -200,7 +219,7 @@ void RemoveMemory(VkDeviceMemory memory) {
         return;
     }
     SendObject(s.set, "removeAllocation:", it->second.first);
-    Commit(s);
+    MarkDirtyOrCommit(s);
     Retire(s, it->second.first);
     s.memories.erase(it);
     ReleaseCompleted(s);
@@ -221,7 +240,7 @@ void AddImage(VkImage image) {
     }
     s.images.emplace(image, texture);
     SendObject(s.set, "addAllocation:", texture);
-    Commit(s);
+    MarkDirtyOrCommit(s);
 }
 
 void AddImageTexture(VkImage image, void* texture) {
@@ -236,7 +255,7 @@ void AddImageTexture(VkImage image, void* texture) {
     const id object = static_cast<id>(texture);
     s.images.emplace(image, object);
     SendObject(s.set, "addAllocation:", object);
-    Commit(s);
+    MarkDirtyOrCommit(s);
 }
 
 void AddMetalBuffer(VkBuffer key, void* buffer) {
@@ -247,7 +266,7 @@ void AddMetalBuffer(VkBuffer key, void* buffer) {
     std::scoped_lock lock{s.mutex};
     if (s.metal_buffers.emplace(key, static_cast<id>(buffer)).second) {
         SendObject(s.set, "addAllocation:", static_cast<id>(buffer));
-        Commit(s);
+        MarkDirtyOrCommit(s);
     }
 }
 
@@ -262,7 +281,7 @@ void RemoveMetalBuffer(VkBuffer key) {
         return;
     }
     SendObject(s.set, "removeAllocation:", it->second);
-    Commit(s);
+    MarkDirtyOrCommit(s);
     Retire(s, it->second);
     s.metal_buffers.erase(it);
     ReleaseCompleted(s);
@@ -279,7 +298,7 @@ void RemoveImage(VkImage image) {
         return;
     }
     SendObject(s.set, "removeAllocation:", it->second);
-    Commit(s);
+    MarkDirtyOrCommit(s);
     Retire(s, it->second);
     s.images.erase(it);
     ReleaseCompleted(s);
@@ -295,6 +314,24 @@ void SetTicks(std::uint64_t (*current)(void*), std::uint64_t (*completed)(void*)
 
 std::uint64_t Commits() {
     return commits.load(std::memory_order_relaxed);
+}
+
+void Flush() {
+    if (!dirty.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto& s = Get();
+    if (!s.set) {
+        return;
+    }
+    std::scoped_lock lock{s.mutex};
+    if (!dirty.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Commit BEFORE clearing dirty (under s.mutex) so concurrent Flush() callers
+    // block on s.mutex until [s.set commit] finishes rather than racing past the fast path.
+    Commit(s);
+    dirty.store(false, std::memory_order_release);
 }
 
 void ReleaseRetired() {
@@ -336,6 +373,7 @@ void RemoveMetalBuffer(VkBuffer) {}
 void RemoveImage(VkImage) {}
 void SetTicks(std::uint64_t (*)(void*), std::uint64_t (*)(void*), void*) {}
 void ReleaseRetired() {}
+void Flush() {}
 std::uint64_t Commits() {
     return 0;
 }

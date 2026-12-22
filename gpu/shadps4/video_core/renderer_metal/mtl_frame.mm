@@ -27,6 +27,10 @@
 #include "video_core/renderer_metal/mtl_geometry.h"
 #include "video_core/renderer_metal/vk_to_mtl.h"
 
+namespace BbMetalResidency {
+void Flush();
+}
+
 namespace MetalFrame {
 namespace {
 
@@ -920,6 +924,7 @@ void CommitChunk(Owned& o) {
           MetalFrame::TimedRelease("temporary buffers", keep);
         }];
     }
+    BbMetalResidency::Flush();
     [o.cmd commit];
     o.cmd = [queue commandBufferWithUnretainedReferences];
     o.cmd.label = @"bbport Metal path";

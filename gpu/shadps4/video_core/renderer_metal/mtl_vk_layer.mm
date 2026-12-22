@@ -29,6 +29,10 @@
 #include "video_core/renderer_metal/mtl_shadow.h"
 #include "video_core/renderer_vulkan/vk_metal_shadow.h"
 
+namespace BbMetalResidency {
+void Flush();
+}
+
 namespace MetalLayer {
 namespace {
 
@@ -408,6 +412,7 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
                     }
                 }
                 CompleteFence(cmd, fence);
+                BbMetalResidency::Flush();
                 [cmd commit];
             }
             return;
@@ -444,6 +449,7 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
               MetalFrame::TimedRelease("temporary buffers", keep);
             }];
         }
+        BbMetalResidency::Flush();
         [o->cmd commit];
         }
         static std::atomic<unsigned long long> committed{0};

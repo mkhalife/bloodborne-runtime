@@ -13,6 +13,10 @@
 #include "video_core/renderer_metal/mtl_present.h"
 #include "video_core/renderer_metal/mtl_vk_layer.h"
 
+namespace BbMetalResidency {
+void Flush();
+}
+
 namespace MetalPresent {
 
 void Configure(void* layer_ptr, const LayerConfig& config) {
@@ -197,6 +201,7 @@ bool Present(void* layer_ptr, PresentInfo info) {
               on_done();
           }
         }];
+        BbMetalResidency::Flush();
         [cmd commit];
         return true;
     }

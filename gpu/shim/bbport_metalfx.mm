@@ -13,6 +13,10 @@
 #include <dlfcn.h>
 #include <mutex>
 
+namespace BbMetalResidency {
+void Flush();
+}
+
 namespace BbMetalFx {
 
 namespace {
@@ -417,9 +421,11 @@ bool Scaler::Encode(const Frame& frame, std::string& error) {
               }
             }];
             m.last = cmd;
+            BbMetalResidency::Flush();
             [cmd commit];
             return true;
         }
+        BbMetalResidency::Flush();
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted) {

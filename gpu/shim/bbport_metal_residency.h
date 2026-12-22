@@ -42,6 +42,8 @@ void RemoveImage(VkImage image);
 void SetTicks(std::uint64_t (*current)(void*), std::uint64_t (*completed)(void*), void* context);
 /// Releases the removed objects whose submission has completed (each submission calls it).
 void ReleaseRetired();
+/// Commits pending residency-set additions/removals before a Metal command buffer commit.
+void Flush();
 /// How many times the set was committed (BB_LONG_FRAMES).
 std::uint64_t Commits();
 

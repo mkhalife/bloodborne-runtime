@@ -15,6 +15,10 @@
 #include "common/logging/log.h"
 #include "video_core/renderer_metal/mtl_device_impl.h"
 
+namespace BbMetalResidency {
+void Flush();
+}
+
 namespace Metal {
 
 namespace {
@@ -165,6 +169,7 @@ void Device::Finish() {
 
 void Device::CommitUntracked(void* command_buffer) {
     TrackGpuTime(command_buffer);
+    BbMetalResidency::Flush();
     [(__bridge id<MTLCommandBuffer>)command_buffer commit];
 }
 
@@ -257,6 +262,7 @@ u64 Device::Commit(void* command_buffer) {
         RaiseTo(shared->gpu_tick, tick);
         shared->gpu_tick.notify_all();
     }];
+    BbMetalResidency::Flush();
     [cmd commit];
     return tick;
 }
