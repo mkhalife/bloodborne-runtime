@@ -204,7 +204,22 @@ static int pool(void) {
         if (tail<USER_MAX && !munmap((void *)tail,USER_MAX-tail))
             printf("Runtime: %" PRIu64 " MiB past the guest pool given back to the system\n",(uint64_t)(USER_MAX-tail)>>20);
     }
-    backing_base=NULL;
+    {
+        const char *bv=getenv("BB_IOS_BACKING_VIEW");
+        if (!(bv && bv[0]=='0')) {
+            void *view=bb_map_shared_high(pool_fd,POOL_SIZE+FLEX_SPAN);
+            if (view) {
+                backing_base=(unsigned char *)view;
+                printf("Runtime: iOS backing view mapped at %p (%" PRIu64 " MiB, clean RW alias)\n",
+                       view,(uint64_t)(POOL_SIZE+FLEX_SPAN)>>20);
+            } else {
+                backing_base=NULL;
+                printf("Runtime: iOS backing view unavailable; falling back to USER_MIN\n");
+            }
+        } else {
+            backing_base=NULL;
+        }
+    }
 #else
     void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
     if (view==MAP_FAILED) return -1;
@@ -1039,7 +1054,7 @@ int runtime_memory_pool_phys(uintptr_t address, uint64_t *phys, uintptr_t *end) 
 int runtime_memory_pool_view(void **base, uint64_t *size) {
     write_lock();
     const int ok=!pool();
-    if (ok) { *base=BB_IOS_IDENTITY ? (void *)USER_MIN : backing_base; *size=POOL_SIZE+FLEX_SPAN; }
+    if (ok) { *base=backing_base ? (void *)backing_base : (void *)USER_MIN; *size=POOL_SIZE+FLEX_SPAN; }
     write_unlock();
     return ok;
 }

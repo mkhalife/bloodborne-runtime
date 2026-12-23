@@ -53,6 +53,7 @@ void bb_shared_memory_zero(int fd, unsigned char *view, uint64_t offset, uint64_
     (void)view;
     fallocate(fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)offset,(off_t)size);
 }
+void *bb_map_shared_high(int fd, uint64_t size) { (void)fd; (void)size; return NULL; }
 void *bb_low_map(size_t size, int prot) {
     size=low_align(size);
     pthread_mutex_lock(&low_lock);
@@ -254,21 +255,40 @@ int bb_shared_memory(const char *name, uint64_t size) {
 /* No hole punching in shared memory objects: the pages are cleared through the host view. The
  * memory compressor keeps zero pages almost free. */
 void bb_shared_memory_zero(int fd, unsigned char *view, uint64_t offset, uint64_t size) {
-    if (view) { memset(view+offset,0,size); return; }
 #if TARGET_OS_IPHONE
-    /* iOS (proof of concept): the pool is a file with no host view (runtime_memory.c pool()):
-     * the range becomes a hole, which reads as zeros. */
+    /* iOS: punch holes BEFORE considering view memset, so a clean backing_base alias
+     * never turns released/zeroed pages into dirty resident RAM. */
     struct fpunchhole hole={.fp_flags=0,.reserved=0,.fp_offset=(off_t)offset,.fp_length=(off_t)size};
-    if (fcntl(fd,F_PUNCHHOLE,&hole)) {
-        static const unsigned char zeros[65536];
-        for (uint64_t done=0;done<size;) {
-            const uint64_t n=size-done<sizeof(zeros) ? size-done : sizeof(zeros);
-            if (pwrite(fd,zeros,n,(off_t)(offset+done))!=(ssize_t)n) break;
-            done+=n;
-        }
+    if (!fcntl(fd,F_PUNCHHOLE,&hole)) return;
+    if (view) { memset(view+offset,0,size); return; }
+    static const unsigned char zeros[65536];
+    for (uint64_t done=0;done<size;) {
+        const uint64_t n=size-done<sizeof(zeros) ? size-done : sizeof(zeros);
+        if (pwrite(fd,zeros,n,(off_t)(offset+done))!=(ssize_t)n) break;
+        done+=n;
     }
 #else
+    if (view) { memset(view+offset,0,size); return; }
     (void)fd;
+#endif
+}
+void *bb_map_shared_high(int fd, uint64_t size) {
+#if TARGET_OS_IPHONE
+    for (uint64_t cand = UINT64_C(0x7200000000); cand <= UINT64_C(0x7c00000000); cand += UINT64_C(0x100000000)) {
+        vm_address_t at = (vm_address_t)cand;
+        if (vm_allocate(mach_task_self(), &at, (vm_size_t)size, VM_FLAGS_FIXED) != KERN_SUCCESS) {
+            continue;
+        }
+        void *p = mmap((void *)at, (size_t)size, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, fd, 0);
+        if (p != MAP_FAILED) {
+            return p;
+        }
+        vm_deallocate(mach_task_self(), at, (vm_size_t)size);
+    }
+    return NULL;
+#else
+    (void)fd; (void)size;
+    return NULL;
 #endif
 }
 /* The guest ranges are reserved (PROT_NONE) before any library starts: macOS hands out

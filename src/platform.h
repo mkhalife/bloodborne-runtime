@@ -170,6 +170,9 @@ int bb_describe_mapping(uintptr_t address, char *out, size_t size);
 int bb_shared_memory(const char *name, uint64_t size);
 /* Returns [offset, offset+size) of a bb_shared_memory object to zero; `view` maps all of it. */
 void bb_shared_memory_zero(int fd, unsigned char *view, uint64_t offset, uint64_t size);
+/* iOS (extended-virtual-addressing): maps a clean RW alias of fd above 0x7200000000 so
+ * Metal never imports pages shredded by guest mprotect write-tracking; NULL if unavailable. */
+void *bb_map_shared_high(int fd, uint64_t size);
 /* Host memory in [BB_LOW_MIN, BB_LOW_MAX), never reused; an unmapped page follows each block
  * to catch overruns. NULL when the range is full. */
 void *bb_low_map(size_t size, int prot);
