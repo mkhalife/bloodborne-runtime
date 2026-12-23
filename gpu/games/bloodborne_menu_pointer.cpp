@@ -43,6 +43,7 @@
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
 #include "bbport_toggles.h"
+#include "bbport_touch_controls.h"
 #include "common/types.h"
 
 #if defined(__APPLE__)
@@ -605,6 +606,12 @@ int PointerWanted() {
 /// The window's events (window thread): the pointer, and in a game menu its clicks and wheel.
 int OnEvent(const void* sdl_event, void* sdl_window) {
     const auto& event = *static_cast<const SDL_Event*>(sdl_event);
+    if (BbTouch::Shown() &&
+        ((event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which == SDL_TOUCH_MOUSEID) ||
+         ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+          event.button.which == SDL_TOUCH_MOUSEID))) {
+        return 0;
+    }
     auto* window = static_cast<SDL_Window*>(sdl_window);
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:

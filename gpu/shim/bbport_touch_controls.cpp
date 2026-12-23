@@ -114,10 +114,7 @@ bool OnDpad(float x, float y) {
 uint32_t DpadBits(float x, float y) {
     const float dx = x - DpadCentreX(), dy = y - DpadY, length = std::hypot(dx, dy);
     if (length < DpadRadius * 0.18f) return 0;
-    uint32_t bits = 0;
-    if (std::abs(dx) > length * 0.38f) bits |= dx < 0 ? Left : Right; // diagonals: both
-    if (std::abs(dy) > length * 0.38f) bits |= dy < 0 ? Up : Down;
-    return bits;
+    return std::abs(dx) >= std::abs(dy) ? (dx < 0 ? Left : Right) : (dy < 0 ? Up : Down);
 }
 uint8_t Axis(float offset, float range) {
     return uint8_t(std::clamp(std::lround(128.0f + offset / range * 127.0f), 0L, 255L));

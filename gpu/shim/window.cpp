@@ -379,12 +379,13 @@ bool WindowSDL::PollEvents() {
     const bool pointer = bbgpu_pointer_wanted() != 0;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        if (FilteredByModule(&event, window)) {
+        // The touch controls (bbport_touch_controls.cpp): fingers on them, and the mouse events SDL
+        // makes from touches while they are shown (a tap does not take the mouse or hit the menu
+        // pointer).
+        if (BbTouch::HandleEvent(event)) {
             continue;
         }
-        // The touch controls (bbport_touch_controls.cpp): fingers on them, and the mouse events SDL
-        // makes from touches while they are shown (a tap does not take the mouse).
-        if (BbTouch::HandleEvent(event)) {
+        if (FilteredByModule(&event, window)) {
             continue;
         }
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
