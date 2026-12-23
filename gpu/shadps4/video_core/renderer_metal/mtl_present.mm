@@ -5,7 +5,11 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -127,13 +131,75 @@ id<MTLRenderPipelineState> Pipeline(Passes& passes, id<MTLDevice> device, MTLPix
     return pipeline;
 }
 
+#if TARGET_OS_IPHONE
+double IosPresentMinDuration() {
+    static const double min_duration = [] {
+        const char* enabled = std::getenv("BB_PROMOTION_PACING");
+        if (enabled && enabled[0] == '0') {
+            std::printf("Metal present: ProMotion pacing disabled\n");
+            return 0.0;
+        }
+        if (const char* override_ms = std::getenv("BB_PRESENT_MIN_MS"); override_ms && *override_ms) {
+            char* end = nullptr;
+            const double raw_ms = std::strtod(override_ms, &end);
+            if (end == override_ms || *end != '\0' || !std::isfinite(raw_ms) || raw_ms < 0.0) {
+                std::printf("Metal present: ignoring invalid BB_PRESENT_MIN_MS='%s'\n",
+                            override_ms);
+            } else if (raw_ms == 0.0) {
+                std::printf("Metal present: ProMotion pacing disabled (override)\n");
+                return 0.0;
+            } else {
+                const double ms = std::min(raw_ms, 100.0);
+                if (raw_ms > 100.0) {
+                    std::printf("Metal present: clamping BB_PRESENT_MIN_MS=%.1f ms to 100.0 ms\n",
+                                raw_ms);
+                } else if (ms > 15.0) {
+                    std::printf(
+                        "Metal present: warning: BB_PRESENT_MIN_MS=%.1f ms exceeds 15.0 ms "
+                        "(may stall nextDrawable)\n",
+                        ms);
+                }
+                std::printf("Metal present: ProMotion pacing min_duration=%.1f ms (override)\n", ms);
+                return ms / 1000.0;
+            }
+        }
+        const char* fps_env = std::getenv("BB_FPS");
+        const char* fps_lim = std::getenv("BB_FPS_LIMIT");
+        const int mode_fps = (!fps_env || !*fps_env || !std::strcmp(fps_env, "uncap"))
+                                 ? 480
+                                 : std::atoi(fps_env);
+        const int lim_fps = (fps_lim && *fps_lim) ? std::atoi(fps_lim) : 0;
+        const int target_fps = (lim_fps > 0 && lim_fps < mode_fps) ? lim_fps : mode_fps;
+        if (target_fps > 0 && target_fps <= 60) {
+            // Cap afterMinimumDuration at <= 15.0 ms (60 Hz ProMotion ceiling): 30.0 ms stalled
+            // nextDrawable for 29.7 ms every frame on iOS and starved the swapchain.
+            const double dur = std::min((1.0 / double(target_fps)) * 0.50, 0.015);
+            std::printf("Metal present: ProMotion pacing min_duration=%.1f ms (target_fps=%d)\n",
+                        dur * 1000.0, target_fps);
+            return dur;
+        }
+        std::printf("Metal present: ProMotion pacing off (target_fps=%d)\n", target_fps);
+        return 0.0;
+    }();
+    return min_duration;
+}
+#endif
+
 } // namespace
 
 bool Present(void* layer_ptr, PresentInfo info) {
     @autoreleasepool {
         CAMetalLayer* layer = (__bridge CAMetalLayer*)layer_ptr;
         id<MTLDevice> device = layer.device;
+        const auto next_t0 = std::chrono::steady_clock::now();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        const double next_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - next_t0)
+                .count();
+        if (!drawable || next_ms >= 20.0) {
+            std::printf("Metal present: nextDrawable took %.1f ms (nil=%d)\n", next_ms,
+                        drawable ? 0 : 1);
+        }
         id<MTLTexture> frame = MetalFrame::ImageTexture(static_cast<VkImage>(info.frame));
         auto& passes = GetPasses(device);
         id<MTLRenderPipelineState> pipeline =
@@ -187,7 +253,15 @@ bool Present(void* layer_ptr, PresentInfo info) {
             destinationBytesPerImage:w * h * 4];
             [blit endEncoding];
         }
+#if TARGET_OS_IPHONE
+        if (const double min_duration = IosPresentMinDuration(); min_duration > 0.0) {
+            [cmd presentDrawable:drawable afterMinimumDuration:min_duration];
+        } else {
+            [cmd presentDrawable:drawable];
+        }
+#else
         [cmd presentDrawable:drawable];
+#endif
         __block std::function<void()> on_done = std::move(info.done);
         __block std::string path = std::move(info.dump_path);
         [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
