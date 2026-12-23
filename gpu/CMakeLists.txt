@@ -416,6 +416,10 @@ add_executable(range-set-test EXCLUDE_FROM_ALL ../tests/test_range_set.cpp)
 target_include_directories(range-set-test PRIVATE shadps4)
 target_link_libraries(range-set-test PRIVATE Boost::headers)
 target_compile_options(range-set-test PRIVATE -UNDEBUG)
+add_executable(barrier-tracker-test EXCLUDE_FROM_ALL ../tests/test_barrier_tracker.cpp
+    shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp)
+target_include_directories(barrier-tracker-test PRIVATE shadps4)
+target_compile_options(barrier-tracker-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_executable(stage-specialization-test EXCLUDE_FROM_ALL ../tests/test_stage_specialization.cpp
     shadps4/video_core/amdgpu/pixel_format.cpp)
 target_include_directories(stage-specialization-test PRIVATE shim shadps4)
@@ -521,7 +525,7 @@ target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 # Vulkan::UniqueImage now), translation-memory-test (BufferCopyShaderHash is gone). Their targets
 # stay, so a repair has somewhere to start.
 if (BUILD_TESTING)
-    set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test range-set-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
+    set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
         cp-decoder-test settings-test trophy-queue-test upscaler-support-test)
     if (BB_NET)
