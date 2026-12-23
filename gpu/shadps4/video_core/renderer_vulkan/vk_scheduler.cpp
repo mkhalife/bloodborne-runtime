@@ -13,6 +13,9 @@
 #include <execinfo.h>
 #include <unistd.h>
 #include "platform.h"
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <functional>
 
 #include "bbport_copy.h"
@@ -545,10 +548,19 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    RecordOrdered([signal = std::move(signal), done = deferred_signals_done]() mutable {
-        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
+    RecordOrdered([signal = std::move(signal), state = deferred_signals_state]() mutable {
+        BbCopy::AfterCopies([signal = std::move(signal), state = std::move(state)] {
+            struct DoneGuard {
+                std::shared_ptr<DeferredSignalState> state;
+                ~DoneGuard() {
+                    state->done.fetch_add(1, std::memory_order_seq_cst);
+                    if (state->waiters.load(std::memory_order_seq_cst) != 0) {
+                        std::scoped_lock lk{state->mutex};
+                        state->cv.notify_all();
+                    }
+                }
+            } done_guard{state};
             signal();
-            done->fetch_add(1, std::memory_order_release);
         });
     });
     KickRecording(true);
@@ -556,17 +568,23 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
 
 void Scheduler::WaitDeferredSignals() {
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
-    if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
+    if (deferred_signals_state->done.load(std::memory_order_acquire) >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
     }
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
     KickRecording(true);
-    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        // Helps the copy threads the signals wait for.
-        BbCopy::WaitAsync();
-        std::this_thread::yield();
+    // Helps the copy threads the signals wait for.
+    BbCopy::WaitAsync();
+    if (deferred_signals_state->done.load(std::memory_order_acquire) >= issued) {
+        return;
     }
+    std::unique_lock lk{deferred_signals_state->mutex};
+    deferred_signals_state->waiters.fetch_add(1, std::memory_order_seq_cst);
+    deferred_signals_state->cv.wait(lk, [&] {
+        return deferred_signals_state->done.load(std::memory_order_seq_cst) >= issued;
+    });
+    deferred_signals_state->waiters.fetch_sub(1, std::memory_order_relaxed);
 }
 
 namespace {
@@ -646,9 +664,12 @@ void Scheduler::WaitHostCopies() {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
-        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-            std::this_thread::yield();
-        }
+        std::unique_lock lk{host_copies_cv_mutex};
+        host_copies_waiters.fetch_add(1, std::memory_order_seq_cst);
+        host_copies_cv.wait(lk, [&] {
+            return host_copies_done.load(std::memory_order_seq_cst) >= host_copies_issued;
+        });
+        host_copies_waiters.fetch_sub(1, std::memory_order_relaxed);
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
     BbCopy::WaitAsync();
@@ -913,7 +934,32 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         std::snprintf(name, sizeof(name), "bb:VkRecorder%u", index);
         Common::SetCurrentThreadName(name);
     }
+#ifdef __APPLE__
+    {
+        const char* thread_qos = std::getenv("BB_THREAD_QOS");
+        const char* rec_qos = std::getenv("BB_RECORDER_QOS");
+        if (thread_qos && thread_qos[0] == '0') {
+            std::printf("RecorderThread: QoS disabled (BB_THREAD_QOS=0)\n");
+        } else if (!rec_qos || !*rec_qos || std::strcmp(rec_qos, "interactive") == 0) {
+            BbThreads::MakeCritical();
+        } else if (std::strcmp(rec_qos, "initiated") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+            std::printf("RecorderThread: QoS=initiated\n");
+        } else if (std::strcmp(rec_qos, "default") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+            std::printf("RecorderThread: QoS=default\n");
+        } else if (std::strcmp(rec_qos, "utility") == 0) {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            std::printf("RecorderThread: QoS=utility\n");
+        } else {
+            std::printf("RecorderThread: unknown BB_RECORDER_QOS='%s'; using interactive\n",
+                        rec_qos);
+            BbThreads::MakeCritical();
+        }
+    }
+#else
     BbThreads::MakeCritical();
+#endif
     Worker& worker = *workers[index];
     std::vector<std::unique_ptr<RecordChunk>> ordered;
     const auto has_work = [&] {

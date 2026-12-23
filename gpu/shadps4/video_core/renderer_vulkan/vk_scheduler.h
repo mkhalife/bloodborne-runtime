@@ -666,8 +666,18 @@ public:
     template <typename Func>
     void RecordHostCopy(Func&& copy) {
         RecordOrdered([copy = std::forward<Func>(copy), this, seq = ++host_copies_issued] {
+            struct DoneGuard {
+                Scheduler* self;
+                u64 seq;
+                ~DoneGuard() {
+                    self->host_copies_done.store(seq, std::memory_order_seq_cst);
+                    if (self->host_copies_waiters.load(std::memory_order_seq_cst) != 0) {
+                        std::scoped_lock lk{self->host_copies_cv_mutex};
+                        self->host_copies_cv.notify_all();
+                    }
+                }
+            } done_guard{this, seq};
             copy();
-            host_copies_done.store(seq, std::memory_order_release);
         });
     }
 
@@ -1016,6 +1026,9 @@ private:
     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
     u64 host_copies_issued = 0;
     std::atomic<u64> host_copies_done{0};
+    std::atomic<u32> host_copies_waiters{0};
+    std::mutex host_copies_cv_mutex;
+    std::condition_variable host_copies_cv;
     /// Host copy sources by 64 KiB granule in a direct-mapped table: a slot is pending while its
     /// note is newer than the last completed WaitHostCopies; a slot two granules share is a
     /// wildcard (any granule mapping there counts as pending).
@@ -1033,8 +1046,14 @@ private:
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
-    std::shared_ptr<std::atomic<u64>> deferred_signals_done =
-        std::make_shared<std::atomic<u64>>(0);
+    struct DeferredSignalState {
+        std::atomic<u64> done{0};
+        std::atomic<u32> waiters{0};
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
+    std::shared_ptr<DeferredSignalState> deferred_signals_state =
+        std::make_shared<DeferredSignalState>();
     tracy::VkCtxScope* profiler_scope{};
 };
 
