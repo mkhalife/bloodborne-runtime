@@ -342,6 +342,12 @@ if (BUILD_TESTING)
     add_executable(guest-tls-test EXCLUDE_FROM_ALL tests/test_guest_tls.c src/platform.c)
     target_link_libraries(guest-tls-test PRIVATE bb-c)
     list(APPEND BB_TESTS pad-test file-mods-test content-test guest-tls-test)
+    if (APPLE AND BB_ARCH STREQUAL "arm64")
+        add_executable(libc-wide-test EXCLUDE_FROM_ALL tests/test_libc_wide.c)
+        target_compile_options(libc-wide-test PRIVATE -std=c11 ${BB_WARNINGS})
+        target_include_directories(libc-wide-test PRIVATE src)
+        list(APPEND BB_TESTS libc-wide-test)
+    endif()
 
     foreach(test IN LISTS BB_TESTS)
         target_compile_options(${test} PRIVATE -UNDEBUG) # the tests are asserts
