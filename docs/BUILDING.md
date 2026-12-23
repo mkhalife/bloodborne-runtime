@@ -107,6 +107,15 @@ BB_GAME_DIR=/path/to/your/game bash run.sh
 | `BB_WAIT_STATS=1` | With the frame statistics, where the game's threads wait (mutexes, condition variables, semaphores, sleeps, event queues, the previous frame) by call site; off by default (it costs the waiting threads 3–10%); also on with `BB_WAIT_LOG=FILE` |
 | `BB_LONG_FRAMES=MS` | With the frame statistics, a record of every frame longer than MS ms (`1`: 80): each thread's CPU time (dispatch threads named by their queue), its waits by kind with the call sites of its longest one, and the rest (runnable but not running, or a wait the runtime does not see); the process's faults and involuntary switches, the system's memory compressions and swaps, and residency set commits. Also logs Metal completion handlers that take 2 ms or more and completions that run 10 ms or more after the GPU finished. Off by default |
 | `BB_THREAD_QOS=0` | The GPU command processor and the recorders at the default QoS class, as before (default: user-interactive, so Apple platforms keep them on the performance cores) |
+| `BB_SELECTIVE_QOS=0/1` | On Apple platforms, classify guest threads by role (`GXRender` always interactive, `FMOD` interactive, `GXWorker`/`HavokWorker`/`SpCloth`/`CSCloth`/`CSChrThread` default, other threads utility); default 1 on iOS, 0 on macOS. When 0, guest threads use `BB_THREAD_QOS` |
+| `BB_FMOD_QOS`, `BB_HAVOK_QOS`, `BB_WORKER_QOS`, `BB_BG_QOS` | Override the QoS class (`interactive`, `initiated`, `default`, `utility`, or `background`) per thread role when `BB_SELECTIVE_QOS=1`. When unset, `BB_HAVOK_QOS` falls back to `BB_WORKER_QOS` |
+| `BB_RECORDER_QOS` | Override the QoS class for `bb:VkRecorder` and `bb:VkRecorderN` threads (`interactive`, `initiated`, `default`, or `utility`; default `interactive`). Ignored when `BB_THREAD_QOS=0` |
+| `BB_MUTEX_FAST_NORMAL=1` | Use `PTHREAD_MUTEX_NORMAL` instead of `PTHREAD_MUTEX_ERRORCHECK` for non-recursive guest mutexes (default 0) |
+| `BB_MUTEX_STATS=1` | Track guest mutex create, lock, and unlock counters (default 0) |
+| `BB_TRACE_SEMA` | When set to any value (including `0`), log blocking guest semaphore waits (off by default) |
+| `BB_METAL_RENDER_WRITES=1` | Metal: declare guest-memory address buffers as writable in render passes as well as compute passes, and disable fenced ordering (default 0) |
+| `BB_DIRECT_SEGMENT=0/1` | With async submit and threaded recording enabled, give host-direct command recording (such as upscaler passes) its own segment from the calling thread's command pool instead of waiting on recording threads (default 1) |
+| `BB_PROMOTION_PACING=0/1`, `BB_PRESENT_MIN_MS=MS` | iOS: pace presentation with `presentDrawable:afterMinimumDuration:` when target FPS is 60 or less (default 1; duration is half a frame capped at 15.0 ms, off when no FPS limit is set). `BB_PRESENT_MIN_MS` overrides the duration in milliseconds (0 disables, clamped to 100.0 ms, values above 15.0 ms warn about `nextDrawable` stalls, invalid values ignored; `BB_PROMOTION_PACING=0` takes precedence) |
 | `BB_SKIP_GAME_CHECK=1` | Skip the game folder check |
 
 Switches for single features are listed where the feature is described in
