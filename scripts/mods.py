@@ -9,14 +9,10 @@ import shutil
 import sys
 import tempfile
 
-# Top-level folders of the game's dvdroot_ps4: a mod made of these is a dvdroot_ps4 itself (adhoc:
-# the debug menu's fonts, which the retail game does not ship).
-GAME_FOLDERS = {'action', 'adhoc', 'chr', 'event', 'facegen', 'font', 'map', 'menu', 'movie', 'msg', 'mtd',
-                'obj', 'other', 'param', 'paramdef', 'parts', 'remo', 'script', 'sfx', 'shader',
-                'sound'}
-# The retail releases' folder names (game_check.py SUPPORTED_TITLES), as a mod's wrapper folder.
-SERIALS = ('CUSA03173', 'CUSA00900', 'CUSA00207', 'CUSA00208', 'CUSA00299', 'CUSA01363',
-           'CUSA03179', 'CUSA03014', 'CUSA03023')
+# Loaded from scripts/mod_layout.json (shared with runtime_file.c and the launcher).
+_LAYOUT = json.loads(Path(__file__).with_name('mod_layout.json').read_text(encoding='utf-8'))
+GAME_FOLDERS = frozenset(_LAYOUT['game_folders'])
+SERIALS = tuple(_LAYOUT['serials'])
 
 
 def child(folder, name):

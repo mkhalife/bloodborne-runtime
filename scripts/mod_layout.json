@@ -1,0 +1,36 @@
+{
+  "game_folders": [
+    "action",
+    "adhoc",
+    "chr",
+    "event",
+    "facegen",
+    "font",
+    "map",
+    "menu",
+    "movie",
+    "msg",
+    "mtd",
+    "obj",
+    "other",
+    "param",
+    "paramdef",
+    "parts",
+    "remo",
+    "script",
+    "sfx",
+    "shader",
+    "sound"
+  ],
+  "serials": [
+    "CUSA03173",
+    "CUSA00900",
+    "CUSA00207",
+    "CUSA00208",
+    "CUSA00299",
+    "CUSA01363",
+    "CUSA03179",
+    "CUSA03014",
+    "CUSA03023"
+  ]
+}

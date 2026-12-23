@@ -159,10 +159,25 @@ file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS "${BB_ATRAC9_STAGE}/C/src/*.c")
 add_library(atrac9 STATIC ${BB_ATRAC9_SOURCES})
 target_compile_options(atrac9 PRIVATE -std=c99 -w -UNDEBUG)
 
+# Generate mod_layout.inc from scripts/mod_layout.json (shared with mods.py and the launcher).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(BB_MOD_LAYOUT_JSON "${CMAKE_SOURCE_DIR}/scripts/mod_layout.json")
+set(BB_MOD_LAYOUT_SCRIPT "${CMAKE_SOURCE_DIR}/tools/gen_mod_layout.py")
+set(BB_MOD_LAYOUT_INC "${CMAKE_BINARY_DIR}/generated/mod_layout.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BB_MOD_LAYOUT_JSON}" "${BB_MOD_LAYOUT_SCRIPT}")
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${BB_MOD_LAYOUT_SCRIPT}
+            ${BB_MOD_LAYOUT_JSON} -o ${BB_MOD_LAYOUT_INC}
+    RESULT_VARIABLE BB_MOD_LAYOUT_RC
+)
+if (NOT BB_MOD_LAYOUT_RC EQUAL 0)
+    message(FATAL_ERROR "Failed to generate ${BB_MOD_LAYOUT_INC}")
+endif()
+
 # bbport's own C, and what the game links: the decoders, the GPU library, SDL3, the CPU layer.
 add_library(bb-c INTERFACE)
 target_compile_options(bb-c INTERFACE -std=c11 -pthread ${BB_WARNINGS})
-target_include_directories(bb-c INTERFACE . src ${CMAKE_SOURCE_DIR}/bbcpu/src ${CMAKE_SOURCE_DIR}/recomp/src)
+target_include_directories(bb-c INTERFACE . src ${CMAKE_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/bbcpu/src ${CMAKE_SOURCE_DIR}/recomp/src)
 add_library(bb-runtime INTERFACE)
 target_link_libraries(bb-runtime INTERFACE bb-c atrac9 bbgpu PkgConfig::SDL3 m)
 if (APPLE)

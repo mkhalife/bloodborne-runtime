@@ -102,14 +102,7 @@ typedef struct { char root[512]; int strip_dvdroot; } IosMod;
 static IosMod ios_mods[MAX_IOS_MODS];
 static size_t ios_mod_count;
 
-static const char *const ios_game_folders[] = {
-    "action", "adhoc", "chr", "event", "facegen", "font", "map", "menu", "movie", "msg", "mtd",
-    "obj", "other", "param", "paramdef", "parts", "remo", "script", "sfx", "shader", "sound",
-};
-static const char *const ios_serials[] = {
-    "CUSA03173", "CUSA00900", "CUSA00207", "CUSA00208", "CUSA00299", "CUSA01363",
-    "CUSA03179", "CUSA03014", "CUSA03023",
-};
+#include "mod_layout.inc"
 
 static int ios_is_game_folder(const char *name) {
     for (size_t i = 0; i < sizeof(ios_game_folders) / sizeof(ios_game_folders[0]); ++i)
