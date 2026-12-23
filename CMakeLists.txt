@@ -130,7 +130,21 @@ if (APPLE AND BB_ARCH STREQUAL "arm64")
 endif()
 
 # The ATRAC9 decoder (third-party, compiled without this project's warnings).
-file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS third_party/LibAtrac9/C/src/*.c)
+# Stage a copy in the build directory and apply local optimizations so the submodule stays clean.
+set(BB_ATRAC9_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/libatrac9-duo.patch")
+set(BB_ATRAC9_STAGE "${CMAKE_CURRENT_BINARY_DIR}/libatrac9")
+file(GLOB BB_ATRAC9_UPSTREAM "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C/src/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C/src/*.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BB_ATRAC9_PATCH}" ${BB_ATRAC9_UPSTREAM})
+file(REMOVE_RECURSE "${BB_ATRAC9_STAGE}")
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C" DESTINATION "${BB_ATRAC9_STAGE}")
+execute_process(
+    COMMAND patch -p1 -s -d "${BB_ATRAC9_STAGE}" -i "${BB_ATRAC9_PATCH}"
+    RESULT_VARIABLE BB_ATRAC9_PATCH_RC
+)
+if (NOT BB_ATRAC9_PATCH_RC EQUAL 0)
+    message(FATAL_ERROR "Failed to apply ${BB_ATRAC9_PATCH} to staged LibAtrac9 copy")
+endif()
+file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS "${BB_ATRAC9_STAGE}/C/src/*.c")
 add_library(atrac9 STATIC ${BB_ATRAC9_SOURCES})
 target_compile_options(atrac9 PRIVATE -std=c99 -w -UNDEBUG)
 
@@ -145,7 +159,7 @@ if (APPLE)
     # The GPU library resolves the runtime's symbols against the program that links it
     # (gpu/CMakeLists.txt: -undefined dynamic_lookup), so they have to be exported.
     target_link_options(bb-runtime INTERFACE -Wl,-export_dynamic)
-    target_link_libraries(bb-runtime INTERFACE bbcpu Zydis::Zydis "-framework Foundation")
+    target_link_libraries(bb-runtime INTERFACE bbcpu Zydis::Zydis "-framework Foundation" "-framework Accelerate")
 else()
     target_link_libraries(bb-runtime INTERFACE PkgConfig::VULKAN)
 endif()

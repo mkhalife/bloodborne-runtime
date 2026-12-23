@@ -1,0 +1,801 @@
+diff --git a/C/src/bit_reader.c b/C/src/bit_reader.c
+index 090352b..731543d 100644
+--- a/C/src/bit_reader.c
++++ b/C/src/bit_reader.c
+@@ -1,84 +1,6 @@
+ #include "bit_reader.h"
+-#include "utility.h"
+ 
+-static int PeekIntFallback(BitReaderCxt* br, int bitCount);
+-
+-void InitBitReaderCxt(BitReaderCxt* br, const void * buffer)
+-{
+-	br->Buffer = buffer;
+-	br->Position = 0;
+-}
+-
+-int ReadInt(BitReaderCxt* br, const int bits)
+-{
+-	const int value = PeekInt(br, bits);
+-	br->Position += bits;
+-	return value;
+-}
+-
+-int ReadSignedInt(BitReaderCxt* br, const int bits)
+-{
+-	const int value = PeekInt(br, bits);
+-	br->Position += bits;
+-	return SignExtend32(value, bits);
+-}
+-
+-int ReadOffsetBinary(BitReaderCxt* br, const int bits)
+-{
+-	const int offset = 1 << (bits - 1);
+-	const int value = PeekInt(br, bits) - offset;
+-	br->Position += bits;
+-	return value;
+-}
+-
+-int PeekInt(BitReaderCxt* br, const int bits)
+-{
+-	const int byteIndex = br->Position / 8;
+-	const int bitIndex = br->Position % 8;
+-	const unsigned char* buffer = br->Buffer;
+-
+-	if (bits <= 9)
+-	{
+-		int value = buffer[byteIndex] << 8 | buffer[byteIndex + 1];
+-		value &= 0xFFFF >> bitIndex;
+-		value >>= 16 - bits - bitIndex;
+-		return value;
+-	}
+-
+-	if (bits <= 17)
+-	{
+-		int value = buffer[byteIndex] << 16 | buffer[byteIndex + 1] << 8 | buffer[byteIndex + 2];
+-		value &= 0xFFFFFF >> bitIndex;
+-		value >>= 24 - bits - bitIndex;
+-		return value;
+-	}
+-
+-	if (bits <= 25)
+-	{
+-		int value = buffer[byteIndex] << 24
+-			| buffer[byteIndex + 1] << 16
+-			| buffer[byteIndex + 2] << 8
+-			| buffer[byteIndex + 3];
+-
+-		value &= (int)(0xFFFFFFFF >> bitIndex);
+-		value >>= 32 - bits - bitIndex;
+-		return value;
+-	}
+-	return PeekIntFallback(br, bits);
+-}
+-
+-void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
+-{
+-	const int position = br->Position;
+-	if (position % multiple == 0)
+-	{
+-		return;
+-	}
+-
+-	br->Position = position + multiple - position % multiple;
+-}
+-
+-static int PeekIntFallback(BitReaderCxt* br, int bitCount)
++int PeekIntFallback(BitReaderCxt* br, int bitCount)
+ {
+ 	int value = 0;
+ 	int byteIndex = br->Position / 8;
+diff --git a/C/src/bit_reader.h b/C/src/bit_reader.h
+index 1271187..f1c40a5 100644
+--- a/C/src/bit_reader.h
++++ b/C/src/bit_reader.h
+@@ -1,15 +1,84 @@
+ #pragma once
++#include "utility.h"
+ 
+ typedef struct {
+ 	const unsigned char * Buffer;
+ 	int Position;
+ } BitReaderCxt;
+ 
+-// Make MSVC compiler happy. Leave const in for value parameters
++int PeekIntFallback(BitReaderCxt* br, int bitCount);
+ 
+-void InitBitReaderCxt(BitReaderCxt* br, const void * buffer);
+-int PeekInt(BitReaderCxt* br, const int bits);
+-int ReadInt(BitReaderCxt* br, const int bits);
+-int ReadSignedInt(BitReaderCxt* br, const int bits);
+-int ReadOffsetBinary(BitReaderCxt* br, const int bits);
+-void AlignPosition(BitReaderCxt* br, const unsigned int multiple);
++static inline void InitBitReaderCxt(BitReaderCxt* br, const void * buffer)
++{
++	br->Buffer = (const unsigned char *)buffer;
++	br->Position = 0;
++}
++
++static inline int PeekInt(BitReaderCxt* br, const int bits)
++{
++	const int byteIndex = br->Position >> 3;
++	const int bitIndex = br->Position & 7;
++	const unsigned char* buffer = br->Buffer;
++
++	if (bits <= 9)
++	{
++		unsigned int value = ((unsigned int)buffer[byteIndex] << 8) | (unsigned int)buffer[byteIndex + 1];
++		value &= 0xFFFFu >> bitIndex;
++		value >>= 16 - bits - bitIndex;
++		return (int)value;
++	}
++
++	if (bits <= 17)
++	{
++		unsigned int value = ((unsigned int)buffer[byteIndex] << 16)
++			| ((unsigned int)buffer[byteIndex + 1] << 8)
++			| (unsigned int)buffer[byteIndex + 2];
++		value &= 0xFFFFFFu >> bitIndex;
++		value >>= 24 - bits - bitIndex;
++		return (int)value;
++	}
++
++	if (bits <= 25)
++	{
++		unsigned int value = ((unsigned int)buffer[byteIndex] << 24)
++			| ((unsigned int)buffer[byteIndex + 1] << 16)
++			| ((unsigned int)buffer[byteIndex + 2] << 8)
++			| (unsigned int)buffer[byteIndex + 3];
++		value &= 0xFFFFFFFFu >> bitIndex;
++		value >>= 32 - bits - bitIndex;
++		return (int)value;
++	}
++	return PeekIntFallback(br, bits);
++}
++
++static inline int ReadInt(BitReaderCxt* br, const int bits)
++{
++	const int value = PeekInt(br, bits);
++	br->Position += bits;
++	return value;
++}
++
++static inline int ReadSignedInt(BitReaderCxt* br, const int bits)
++{
++	const int value = PeekInt(br, bits);
++	br->Position += bits;
++	return SignExtend32(value, bits);
++}
++
++static inline int ReadOffsetBinary(BitReaderCxt* br, const int bits)
++{
++	const int offset = 1 << (bits - 1);
++	const int value = PeekInt(br, bits) - offset;
++	br->Position += bits;
++	return value;
++}
++
++static inline void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
++{
++	const unsigned int position = (unsigned int)br->Position;
++	const unsigned int rem = position % multiple;
++	if (rem)
++	{
++		br->Position = (int)(position + multiple - rem);
++	}
++}
+diff --git a/C/src/decoder.c b/C/src/decoder.c
+index 9b9f0ba..77782a9 100644
+--- a/C/src/decoder.c
++++ b/C/src/decoder.c
+@@ -7,6 +7,9 @@
+ #include "unpack.h"
+ #include "utility.h"
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ static At9Status DecodeFrame(Frame* frame, BitReaderCxt* br);
+ static void ImdctBlock(Block* block);
+@@ -48,8 +51,102 @@ void PcmFloatToShort(Frame* frame, short* pcmOut)
+ 	const int channelCount = frame->Config->ChannelCount;
+ 	const int sampleCount = frame->Config->FrameSamples;
+ 	Channel** channels = frame->Channels;
+-	int i = 0;
+ 
++#if defined(__aarch64__)
++	const float64x2_t half = vdupq_n_f64(0.5);
++	const int32x4_t vmin = vdupq_n_s32(-32768);
++	const int32x4_t vmax = vdupq_n_s32(32767);
++	if (channelCount == 1)
++	{
++		const double* p0 = channels[0]->Pcm;
++		int smpl = 0;
++		for (; smpl + 3 < sampleCount; smpl += 4)
++		{
++			const int64x2_t i0 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p0 + smpl), half));
++			const int64x2_t i1 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p0 + smpl + 2), half));
++			const int32x4_t v = vmaxq_s32(vmin, vminq_s32(vmax, vcombine_s32(vqmovn_s64(i0), vqmovn_s64(i1))));
++			vst1_s16(pcmOut + smpl, vqmovn_s32(v));
++		}
++		for (; smpl < sampleCount; smpl++) pcmOut[smpl] = Clamp16(Round(p0[smpl]));
++		return;
++	}
++	if (channelCount == 2)
++	{
++		const double* p0 = channels[0]->Pcm;
++		const double* p1 = channels[1]->Pcm;
++		int smpl = 0;
++		for (; smpl + 3 < sampleCount; smpl += 4)
++		{
++			const int64x2_t a0 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p0 + smpl), half));
++			const int64x2_t a1 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p0 + smpl + 2), half));
++			const int64x2_t b0 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p1 + smpl), half));
++			const int64x2_t b1 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p1 + smpl + 2), half));
++			int16x4x2_t pair;
++			pair.val[0] = vqmovn_s32(vmaxq_s32(vmin, vminq_s32(vmax, vcombine_s32(vqmovn_s64(a0), vqmovn_s64(a1)))));
++			pair.val[1] = vqmovn_s32(vmaxq_s32(vmin, vminq_s32(vmax, vcombine_s32(vqmovn_s64(b0), vqmovn_s64(b1)))));
++			vst2_s16(pcmOut + smpl * 2, pair);
++		}
++		for (; smpl < sampleCount; smpl++)
++		{
++			pcmOut[smpl * 2] = Clamp16(Round(p0[smpl]));
++			pcmOut[smpl * 2 + 1] = Clamp16(Round(p1[smpl]));
++		}
++		return;
++	}
++	if (channelCount == 4)
++	{
++		const double* p0 = channels[0]->Pcm;
++		const double* p1 = channels[1]->Pcm;
++		const double* p2 = channels[2]->Pcm;
++		const double* p3 = channels[3]->Pcm;
++		int smpl = 0;
++		for (; smpl + 3 < sampleCount; smpl += 4)
++		{
++			int16x4x4_t q;
++			const double* ps[4] = { p0, p1, p2, p3 };
++			for (int c = 0; c < 4; c++)
++			{
++				const int64x2_t i0 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(ps[c] + smpl), half));
++				const int64x2_t i1 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(ps[c] + smpl + 2), half));
++				q.val[c] = vqmovn_s32(vmaxq_s32(vmin, vminq_s32(vmax, vcombine_s32(vqmovn_s64(i0), vqmovn_s64(i1)))));
++			}
++			vst4_s16(pcmOut + smpl * 4, q);
++		}
++		for (; smpl < sampleCount; smpl++)
++		{
++			pcmOut[smpl * 4 + 0] = Clamp16(Round(p0[smpl]));
++			pcmOut[smpl * 4 + 1] = Clamp16(Round(p1[smpl]));
++			pcmOut[smpl * 4 + 2] = Clamp16(Round(p2[smpl]));
++			pcmOut[smpl * 4 + 3] = Clamp16(Round(p3[smpl]));
++		}
++		return;
++	}
++	/* Generic multi-channel (6ch, 8ch, etc.): convert 4 samples/ch into registers, then interleave */
++	short tmp[MAX_CHANNEL_COUNT][4];
++	int smpl = 0;
++	for (; smpl + 3 < sampleCount; smpl += 4)
++	{
++		for (int ch = 0; ch < channelCount; ch++)
++		{
++			const double* p = channels[ch]->Pcm + smpl;
++			const int64x2_t i0 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p), half));
++			const int64x2_t i1 = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(p + 2), half));
++			const int16x4_t s = vqmovn_s32(vmaxq_s32(vmin, vminq_s32(vmax, vcombine_s32(vqmovn_s64(i0), vqmovn_s64(i1)))));
++			vst1_s16(tmp[ch], s);
++		}
++		for (int k = 0; k < 4; k++)
++		{
++			short* dst = pcmOut + (smpl + k) * channelCount;
++			for (int ch = 0; ch < channelCount; ch++) dst[ch] = tmp[ch][k];
++		}
++	}
++	for (; smpl < sampleCount; smpl++)
++	{
++		short* dst = pcmOut + smpl * channelCount;
++		for (int ch = 0; ch < channelCount; ch++) dst[ch] = Clamp16(Round(channels[ch]->Pcm[smpl]));
++	}
++#else
++	int i = 0;
+ 	for (int smpl = 0; smpl < sampleCount; smpl++)
+ 	{
+ 		for (int ch = 0; ch < channelCount; ch++, i++)
+@@ -57,6 +154,7 @@ void PcmFloatToShort(Frame* frame, short* pcmOut)
+ 			pcmOut[i] = Clamp16(Round(channels[ch]->Pcm[smpl]));
+ 		}
+ 	}
++#endif
+ }
+ 
+ static void ImdctBlock(Block* block)
+diff --git a/C/src/huffCodes.c b/C/src/huffCodes.c
+index 64dfea8..b59179d 100644
+--- a/C/src/huffCodes.c
++++ b/C/src/huffCodes.c
+@@ -2,31 +2,6 @@
+ #include "utility.h"
+ #include <stdint.h>
+ 
+-int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned)
+-{
+-	const int code = PeekInt(br, huff->MaxBitSize);
+-	const unsigned char value = huff->Lookup[code];
+-	const int bits = huff->Bits[value];
+-	br->Position += bits;
+-	return isSigned ? SignExtend32(value, huff->ValueBits) : value;
+-}
+-
+-void DecodeHuffmanValues(int* spectrum, int index, int bandCount, const HuffmanCodebook* huff, const int* values)
+-{
+-	const int valueCount = bandCount >> huff->ValueCountPower;
+-	const int mask = (1 << huff->ValueBits) - 1;
+-
+-	for (int i = 0; i < valueCount; i++)
+-	{
+-		int value = values[i];
+-		for (int j = 0; j < huff->ValueCount; j++)
+-		{
+-			spectrum[index++] = SignExtend32(value & mask, huff->ValueBits);
+-			value >>= huff->ValueBits;
+-		}
+-	}
+-}
+-
+ void InitHuffmanCodebook(const HuffmanCodebook* codebook)
+ {
+ 	const int huffLength = codebook->Length;
+diff --git a/C/src/huffCodes.h b/C/src/huffCodes.h
+index 18f19ef..d8edc8e 100644
+--- a/C/src/huffCodes.h
++++ b/C/src/huffCodes.h
+@@ -15,8 +15,69 @@ typedef struct
+ 	const int MaxBitSize;
+ } HuffmanCodebook;
+ 
+-int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned);
+-void DecodeHuffmanValues(int* spectrum, int index, int bandCount, const HuffmanCodebook* huff, const int* values);
++static inline int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned)
++{
++	const int code = PeekInt(br, huff->MaxBitSize);
++	const unsigned char value = huff->Lookup[code];
++	br->Position += huff->Bits[value];
++	return isSigned ? SignExtend32(value, huff->ValueBits) : value;
++}
++
++static inline void DecodeHuffmanValues(int* spectrum, int index, int bandCount, const HuffmanCodebook* huff, const int* values)
++{
++	const int valueCount = bandCount >> huff->ValueCountPower;
++	const int vb = huff->ValueBits;
++	const int mask = (1 << vb) - 1;
++	const int vc = huff->ValueCount;
++	int* dst = spectrum + index;
++
++	if (vc == 1)
++	{
++		for (int i = 0; i < valueCount; i++)
++		{
++			dst[i] = SignExtend32(values[i] & mask, vb);
++		}
++		return;
++	}
++	if (vc == 2)
++	{
++		for (int i = 0; i < valueCount; i++)
++		{
++			int value = values[i];
++			dst[0] = SignExtend32(value & mask, vb);
++			value >>= vb;
++			dst[1] = SignExtend32(value & mask, vb);
++			dst += 2;
++		}
++		return;
++	}
++	if (vc == 4)
++	{
++		for (int i = 0; i < valueCount; i++)
++		{
++			int value = values[i];
++			dst[0] = SignExtend32(value & mask, vb);
++			value >>= vb;
++			dst[1] = SignExtend32(value & mask, vb);
++			value >>= vb;
++			dst[2] = SignExtend32(value & mask, vb);
++			value >>= vb;
++			dst[3] = SignExtend32(value & mask, vb);
++			dst += 4;
++		}
++		return;
++	}
++	for (int i = 0; i < valueCount; i++)
++	{
++		int value = values[i];
++		for (int j = 0; j < vc; j++)
++		{
++			*dst++ = SignExtend32(value & mask, vb);
++			value >>= vb;
++		}
++	}
++}
++
+ void InitHuffmanCodebook(const HuffmanCodebook* codebook);
+ 
+ extern HuffmanCodebook HuffmanScaleFactorsUnsigned[7];
+diff --git a/C/src/imdct.c b/C/src/imdct.c
+index 10bef24..9c3d01e 100644
+--- a/C/src/imdct.c
++++ b/C/src/imdct.c
+@@ -1,7 +1,82 @@
+ #include "imdct.h"
+ #include "tables.h"
++#include <math.h>
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <Accelerate/Accelerate.h>
++#include <pthread.h>
++#endif
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++static pthread_once_t vdsp_once = PTHREAD_ONCE_INIT;
++static FFTSetup vdsp_setup_f[3];
++static float vdsp_pre_cos[3][128];
++static float vdsp_pre_sin[3][128];
++static float vdsp_post_cos[3][128];
++static float vdsp_post_sin[3][128];
++
++static void init_vdsp_dct4(void)
++{
++	for (int idx = 0; idx < 3; idx++)
++	{
++		const int bits = idx + 6;
++		const int size = 1 << bits;
++		const int half = size >> 1;
++		vdsp_setup_f[idx] = vDSP_create_fftsetup((vDSP_Length)(bits - 1), kFFTRadix2);
++		for (int i = 0; i < half; i++)
++		{
++			const double a_pre = M_PI * (double)i / (double)size;
++			const double a_post = M_PI * (double)(4 * i + 1) / (double)(4 * size);
++			vdsp_pre_cos[idx][i] = (float)cos(a_pre);
++			vdsp_pre_sin[idx][i] = (float)sin(a_pre);
++			vdsp_post_cos[idx][i] = (float)cos(a_post);
++			vdsp_post_sin[idx][i] = (float)sin(a_post);
++		}
++	}
++}
++
++static void Dct4(Mdct* mdct, double* input, double* output)
++{
++	pthread_once(&vdsp_once, init_vdsp_dct4);
++	const int bits = mdct->Bits;
++	const int idx = bits - 6;
++	const int size = 1 << bits;
++	const int half = size >> 1;
++	const float* pc = vdsp_pre_cos[idx];
++	const float* ps = vdsp_pre_sin[idx];
++	const float* qc = vdsp_post_cos[idx];
++	const float* qs = vdsp_post_sin[idx];
++	float re[128], im[128];
++
++	/* Pre-twiddle: z[n] = (x[2n] + i * x[N-1-2n]) * exp(-i * pi * n / N) */
++	for (int n = 0; n < half; n++)
++	{
++		const float xr = (float)input[n * 2];
++		const float xi = (float)input[size - 1 - n * 2];
++		const float c = pc[n];
++		const float s = ps[n];
++		re[n] = xr * c + xi * s;
++		im[n] = xi * c - xr * s;
++	}
++	DSPSplitComplex z = { re, im };
++	vDSP_fft_zip(vdsp_setup_f[idx], &z, 1, (vDSP_Length)(bits - 1), kFFTDirection_Forward);
++
++	/* Post-twiddle: w[k] = Z[k] * exp(-i * pi * (4k+1) / (4N)) */
++	for (int k = 0; k < half; k++)
++	{
++		const float zr = re[k];
++		const float zi = im[k];
++		const float c = qc[k];
++		const float s = qs[k];
++		output[k * 2] = (double)(zr * c + zi * s);
++		output[size - 1 - k * 2] = (double)(zr * s - zi * c);
++	}
++}
++#else
+ static void Dct4(Mdct* mdct, double* input, double* output);
++#endif
+ 
+ void RunImdct(Mdct* mdct, double* input, double* output)
+ {
+@@ -13,6 +88,36 @@ void RunImdct(Mdct* mdct, double* input, double* output)
+ 
+ 	Dct4(mdct, input, dctOut);
+ 
++#if defined(__aarch64__)
++	int i = 0;
++	for (; i + 1 < half; i += 2)
++	{
++		const float64x2_t w0 = vld1q_f64(&window[i]);
++		const float64x2_t w1 = vld1q_f64(&window[i + half]);
++		const float64x2_t p0 = vld1q_f64(&previous[i]);
++		const float64x2_t p1 = vld1q_f64(&previous[i + half]);
++		const float64x2_t d_hi = vld1q_f64(&dctOut[i + half]);
++
++		/* Reversed pairs for size-1-i and half-1-i */
++		const float64x2_t d_end = vextq_f64(vld1q_f64(&dctOut[size - 2 - i]), vld1q_f64(&dctOut[size - 2 - i]), 1);
++		const float64x2_t w_end = vextq_f64(vld1q_f64(&window[size - 2 - i]), vld1q_f64(&window[size - 2 - i]), 1);
++		const float64x2_t d_mid = vextq_f64(vld1q_f64(&dctOut[half - 2 - i]), vld1q_f64(&dctOut[half - 2 - i]), 1);
++		const float64x2_t w_mid = vextq_f64(vld1q_f64(&window[half - 2 - i]), vld1q_f64(&window[half - 2 - i]), 1);
++		const float64x2_t d_lo = vld1q_f64(&dctOut[i]);
++
++		vst1q_f64(&output[i], vfmaq_f64(p0, w0, d_hi));
++		vst1q_f64(&output[i + half], vnegq_f64(vfmaq_f64(p1, w1, d_end)));
++		vst1q_f64(&previous[i], vnegq_f64(vmulq_f64(w_end, d_mid)));
++		vst1q_f64(&previous[i + half], vmulq_f64(w_mid, d_lo));
++	}
++	for (; i < half; i++)
++	{
++		output[i] = window[i] * dctOut[i + half] + previous[i];
++		output[i + half] = window[i + half] * -dctOut[size - 1 - i] - previous[i + half];
++		previous[i] = window[size - 1 - i] * -dctOut[half - i - 1];
++		previous[i + half] = window[half - i - 1] * dctOut[i];
++	}
++#else
+ 	for (int i = 0; i < half; i++)
+ 	{
+ 		output[i] = window[i] * dctOut[i + half] + previous[i];
+@@ -20,8 +125,10 @@ void RunImdct(Mdct* mdct, double* input, double* output)
+ 		previous[i] = window[size - 1 - i] * -dctOut[half - i - 1];
+ 		previous[i + half] = window[half - i - 1] * dctOut[i];
+ 	}
++#endif
+ }
+ 
++#if !(defined(__APPLE__) && defined(__aarch64__))
+ static void Dct4(Mdct* mdct, double* input, double* output)
+ {
+ 	int MdctBits = mdct->Bits;
+@@ -42,8 +149,15 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 		double b = input[lastIndex - i2];
+ 		double sin = sinTable[i];
+ 		double cos = cosTable[i];
++#if defined(__aarch64__)
++		const float64x2_t v_cs = { cos, sin };
++		const float64x2_t v_sm = { sin, -cos };
++		const float64x2_t res = vfmaq_n_f64(vmulq_n_f64(v_cs, a), v_sm, b);
++		vst1q_f64(&dctTemp[i2], res);
++#else
+ 		dctTemp[i2] = a * cos + b * sin;
+ 		dctTemp[i2 + 1] = a * sin - b * cos;
++#endif
+ 	}
+ 	int stageCount = MdctBits - 1;
+ 
+@@ -59,10 +173,24 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 
+ 		for (int block = 0; block < blockCount; block++)
+ 		{
++			const int base = block * blockSize * 2;
+ 			for (int i = 0; i < blockHalfSize; i++)
+ 			{
+-				int frontPos = (block * blockSize + i) * 2;
++				int frontPos = base + i * 2;
+ 				int backPos = frontPos + blockSize;
++#if defined(__aarch64__)
++				const float64x2_t fv = vld1q_f64(&dctTemp[frontPos]);
++				const float64x2_t bv = vld1q_f64(&dctTemp[backPos]);
++				const float64x2_t diff = vsubq_f64(fv, bv);
++				const float64x2_t sum = vaddq_f64(fv, bv);
++				const double sin = sinTable[i];
++				const double cos = cosTable[i];
++				const float64x2_t v_cs = { cos, sin };
++				const float64x2_t v_sm = { sin, -cos };
++				const float64x2_t rot = vfmaq_laneq_f64(vmulq_laneq_f64(v_cs, diff, 0), v_sm, diff, 1);
++				vst1q_f64(&dctTemp[frontPos], sum);
++				vst1q_f64(&dctTemp[backPos], rot);
++#else
+ 				double a = dctTemp[frontPos] - dctTemp[backPos];
+ 				double b = dctTemp[frontPos + 1] - dctTemp[backPos + 1];
+ 				double sin = sinTable[i];
+@@ -71,6 +199,7 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 				dctTemp[frontPos + 1] += dctTemp[backPos + 1];
+ 				dctTemp[backPos] = a * cos + b * sin;
+ 				dctTemp[backPos + 1] = a * sin - b * cos;
++#endif
+ 			}
+ 		}
+ 	}
+@@ -79,4 +208,5 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 	{
+ 		output[i] = dctTemp[shuffleTable[i]];
+ 	}
+-}
+\ No newline at end of file
++}
++#endif
+\ No newline at end of file
+diff --git a/C/src/quantization.c b/C/src/quantization.c
+index 0775dce..a203aa3 100644
+--- a/C/src/quantization.c
++++ b/C/src/quantization.c
+@@ -1,6 +1,9 @@
+ #include "quantization.h"
+ #include "tables.h"
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ static void DequantizeQuantUnit(Channel* channel, int band);
+ static void ScaleSpectrumChannel(Channel* channel);
+@@ -25,33 +28,68 @@ static void DequantizeQuantUnit(Channel* channel, int band)
+ 	const int subBandCount = QuantUnitToCoeffCount[band];
+ 	const double stepSize = QuantizerStepSize[channel->Precisions[band]];
+ 	const double stepSizeFine = QuantizerFineStepSize[channel->PrecisionsFine[band]];
++	const int* q = channel->QuantizedSpectra + subBandIndex;
++	const int* qf = channel->QuantizedSpectraFine + subBandIndex;
++	double* sp = channel->Spectra + subBandIndex;
+ 
++#if defined(__aarch64__)
++	const float64x2_t vs = vdupq_n_f64(stepSize);
++	const float64x2_t vf = vdupq_n_f64(stepSizeFine);
++	int sb = 0;
++	for (; sb + 1 < subBandCount; sb += 2)
++	{
++		const float64x2_t c = vcvtq_f64_s64(vmovl_s32(vld1_s32(q + sb)));
++		const float64x2_t f = vcvtq_f64_s64(vmovl_s32(vld1_s32(qf + sb)));
++		vst1q_f64(sp + sb, vfmaq_f64(vmulq_f64(c, vs), f, vf));
++	}
++	for (; sb < subBandCount; sb++)
++	{
++		sp[sb] = q[sb] * stepSize + qf[sb] * stepSizeFine;
++	}
++#else
+ 	for (int sb = 0; sb < subBandCount; sb++)
+ 	{
+-		const double coarse = channel->QuantizedSpectra[subBandIndex + sb] * stepSize;
+-		const double fine = channel->QuantizedSpectraFine[subBandIndex + sb] * stepSizeFine;
+-		channel->Spectra[subBandIndex + sb] = coarse + fine;
++		const double coarse = q[sb] * stepSize;
++		const double fine = qf[sb] * stepSizeFine;
++		sp[sb] = coarse + fine;
+ 	}
++#endif
+ }
+ 
+ void ScaleSpectrumBlock(Block* block)
+- {
+-	 for (int i = 0; i < block->ChannelCount; i++)
+-	 {
+-		 ScaleSpectrumChannel(&block->Channels[i]);
+-	 }
+- }
++{
++	for (int i = 0; i < block->ChannelCount; i++)
++	{
++		ScaleSpectrumChannel(&block->Channels[i]);
++	}
++}
+ 
+ static void ScaleSpectrumChannel(Channel* channel)
+ {
+-	 const int quantUnitCount = channel->Block->QuantizationUnitCount;
+-	 double* spectra = channel->Spectra;
+-
+-	 for (int i = 0; i < quantUnitCount; i++)
+-	 {
+-		 for (int sb = QuantUnitToCoeffIndex[i]; sb < QuantUnitToCoeffIndex[i + 1]; sb++)
+-		 {
+-			 spectra[sb] *= SpectrumScale[channel->ScaleFactors[i]];
+-		 }
+-	 }
+- }
+\ No newline at end of file
++	const int quantUnitCount = channel->Block->QuantizationUnitCount;
++	double* spectra = channel->Spectra;
++
++	for (int i = 0; i < quantUnitCount; i++)
++	{
++		const double scale = SpectrumScale[channel->ScaleFactors[i]];
++		const int start = QuantUnitToCoeffIndex[i];
++		const int end = QuantUnitToCoeffIndex[i + 1];
++#if defined(__aarch64__)
++		const float64x2_t vs = vdupq_n_f64(scale);
++		int sb = start;
++		for (; sb + 1 < end; sb += 2)
++		{
++			vst1q_f64(spectra + sb, vmulq_f64(vld1q_f64(spectra + sb), vs));
++		}
++		for (; sb < end; sb++)
++		{
++			spectra[sb] *= scale;
++		}
++#else
++		for (int sb = start; sb < end; sb++)
++		{
++			spectra[sb] *= scale;
++		}
++#endif
++	}
++}
+\ No newline at end of file
+diff --git a/C/src/utility.c b/C/src/utility.c
+index 54b9e2a..76c9319 100644
+--- a/C/src/utility.c
++++ b/C/src/utility.c
+@@ -1,8 +1,4 @@
+ #include "utility.h"
+-#include <limits.h>
+-
+-int Max(int a, int b) { return a > b ? a : b; }
+-int Min(int a, int b) { return a > b ? b : a; }
+ 
+ unsigned int BitReverse32(unsigned int value, int bitCount)
+ {
+@@ -13,24 +9,3 @@ unsigned int BitReverse32(unsigned int value, int bitCount)
+ 	value = (value >> 16) | (value << 16);
+ 	return value >> (32 - bitCount);
+ }
+-
+-int SignExtend32(int value, int bits)
+-{
+-	const int shift = 8 * sizeof(int) - bits;
+-	return (value << shift) >> shift;
+-}
+-
+-short Clamp16(int value)
+-{
+-	if (value > SHRT_MAX)
+-		return SHRT_MAX;
+-	if (value < SHRT_MIN)
+-		return SHRT_MIN;
+-	return (short)value;
+-}
+-
+-int Round(double x)
+-{
+-	x += 0.5;
+-	return (int)x - (x < (int)x);
+-}
+diff --git a/C/src/utility.h b/C/src/utility.h
+index 82aeabb..e45473c 100644
+--- a/C/src/utility.h
++++ b/C/src/utility.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <limits.h>
+ 
+ #define FALSE 0
+ #define TRUE 1
+@@ -7,9 +8,24 @@
+ #define M_PI 3.14159265358979323846
+ #endif
+ 
+-int Max(int a, int b);
+-int Min(int a, int b);
++static inline int Max(int a, int b) { return a > b ? a : b; }
++static inline int Min(int a, int b) { return a > b ? b : a; }
+ unsigned int BitReverse32(unsigned int value, int bitCount);
+-int SignExtend32(int value, int bits);
+-short Clamp16(int value);
+-int Round(double x);
++static inline int SignExtend32(int value, int bits)
++{
++	const int shift = 8 * (int)sizeof(int) - bits;
++	return (value << shift) >> shift;
++}
++static inline short Clamp16(int value)
++{
++	if (value > SHRT_MAX)
++		return SHRT_MAX;
++	if (value < SHRT_MIN)
++		return SHRT_MIN;
++	return (short)value;
++}
++static inline int Round(double x)
++{
++	x += 0.5;
++	return (int)x - (x < (int)x);
++}
