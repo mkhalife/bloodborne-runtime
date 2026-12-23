@@ -630,8 +630,13 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
                         static_cast<unsigned long long>(piece_mb),
                         static_cast<unsigned long long>(pool_pieces.budget >> 20));
         }
+        const char* overlap_env = std::getenv("BB_POOL_OVERLAP_MB");
+        const u64 overlap_mb = overlap_env && overlap_env[0]
+                                   ? std::clamp<u64>(std::strtoull(overlap_env, nullptr, 10), 64, 512)
+                                   : DEFAULT_POOL_OVERLAP_MB;
+        pool_window_size = POOL_WINDOW_STEP + (overlap_mb << 20);
         for (u64 start = 0; start < pool_size && !piece_mb; start += POOL_WINDOW_STEP) {
-            const u64 size = split ? std::min(POOL_WINDOW_SIZE, pool_size - start) : pool_size;
+            const u64 size = split ? std::min(pool_window_size, pool_size - start) : pool_size;
             const std::string name = split && pool_size > POOL_WINDOW_STEP
                                          ? "Guest memory pool " + std::to_string(pool_windows.size() + 1)
                                          : std::string("Guest memory pool");
@@ -643,9 +648,10 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
         }
         if (pool_windows.size() > 1) {
             std::printf("Guest memory: the pool is imported in %zu windows of up to %llu MiB, one "
-                        "every %llu MiB (BB_POOL_SPLIT=0: one import)\n",
-                        pool_windows.size(), static_cast<unsigned long long>(POOL_WINDOW_SIZE >> 20),
-                        static_cast<unsigned long long>(POOL_WINDOW_STEP >> 20));
+                        "every %llu MiB (%llu MiB overlap; BB_POOL_SPLIT=0: one import)\n",
+                        pool_windows.size(), static_cast<unsigned long long>(pool_window_size >> 20),
+                        static_cast<unsigned long long>(POOL_WINDOW_STEP >> 20),
+                        static_cast<unsigned long long>(overlap_mb));
         }
         unified_memory.store(true, std::memory_order_relaxed);
         if (GuestInPlace()) {
@@ -3741,7 +3747,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UnifiedRange(VAddr add
     const u64 start = window * POOL_WINDOW_STEP;
     const Buffer* buffer = pool_windows[window].get();
     if (phys - start + size > buffer->SizeBytes()) {
-        // Longer than the windows overlap (512 MiB): never seen; a copy instead.
+        // Longer than the windows overlap (BB_POOL_OVERLAP_MB: 512 MiB macOS, 64 MiB iOS): copy.
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             std::printf("Guest memory: a %llu MiB binding crosses the end of pool window %zu\n",

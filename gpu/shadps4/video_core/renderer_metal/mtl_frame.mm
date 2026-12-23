@@ -69,9 +69,15 @@ std::vector<id<MTLBuffer>> address_buffers;
 /// only they are declared on each encoder (hazard tracking); all of them are kept resident by a
 /// residency set on the queue, which pointer access needs and which costs nothing per encoder.
 std::vector<id<MTLBuffer>> declared_buffers;
+std::shared_ptr<const std::vector<id<MTLResource>>> declared_snapshot;
 id<MTLResidencySet> residency;
 std::atomic<u32> address_generation{0};
 constexpr NSUInteger kDeclaredMinBytes = 64ull << 20;
+
+void PublishDeclaredSnapshotLocked() {
+    declared_snapshot = std::make_shared<const std::vector<id<MTLResource>>>(
+        declared_buffers.begin(), declared_buffers.end());
+}
 
 void Log(const char* what) {
     static std::mutex mutex;
@@ -213,11 +219,22 @@ id<MTLTexture> TextureOfImage(VkImage image) {
 // ---- Encoders ----
 
 void UseAddressBuffers(id<MTLCommandEncoder> encoder, bool render) {
-    std::scoped_lock lock{maps_mutex};
-    if (declared_buffers.empty()) {
+    // Hold only a weak_ptr per thread so an idle recording thread cannot keep replaced
+    // pool buffers alive after BufferGone swaps declared_snapshot.
+    thread_local u32 tl_gen = ~0u;
+    thread_local std::weak_ptr<const std::vector<id<MTLResource>>> tl_snapshot;
+    const u32 gen = address_generation.load(std::memory_order_acquire);
+    std::shared_ptr<const std::vector<id<MTLResource>>> snapshot =
+        gen == tl_gen ? tl_snapshot.lock() : nullptr;
+    if (!snapshot) {
+        std::scoped_lock lock{maps_mutex};
+        snapshot = declared_snapshot;
+        tl_snapshot = snapshot;
+        tl_gen = address_generation.load(std::memory_order_acquire);
+    }
+    if (!snapshot || snapshot->empty()) {
         return;
     }
-    std::vector<id<MTLResource>> resources(declared_buffers.begin(), declared_buffers.end());
     if (render) {
         // Render passes read guest memory through pointers; writes come from compute. Declaring
         // them writers too made every pass wait for the one before (no vertex/fragment overlap).
@@ -227,13 +244,13 @@ void UseAddressBuffers(id<MTLCommandEncoder> encoder, bool render) {
             return env && env[0] == '1';
         }();
         [(id<MTLRenderCommandEncoder>)encoder
-            useResources:resources.data()
-                   count:resources.size()
+            useResources:snapshot->data()
+                   count:snapshot->size()
                    usage:writes ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead
                   stages:MTLRenderStageVertex | MTLRenderStageFragment];
     } else {
-        [(id<MTLComputeCommandEncoder>)encoder useResources:resources.data()
-                                                      count:resources.size()
+        [(id<MTLComputeCommandEncoder>)encoder useResources:snapshot->data()
+                                                      count:snapshot->size()
                                                       usage:MTLResourceUsageRead |
                                                             MTLResourceUsageWrite];
     }
@@ -323,8 +340,18 @@ void FenceNonrenderEnd(Encoder encoder) {
 /// nothing unless it clears (EndRendering), and work before its first draw (tessellation
 /// kernels) goes before it instead of splitting it.
 id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
-    if (o.render || !o.pass) {
+    if (o.render) {
+        if (!Fenced()) {
+            const u32 gen = address_generation.load(std::memory_order_acquire);
+            if (gen != o.render_address_gen) {
+                o.render_address_gen = gen;
+                UseAddressBuffers(o.render, true);
+            }
+        }
         return o.render;
+    }
+    if (!o.pass) {
+        return nil;
     }
     if (o.compute) {
         if (Fenced()) {
@@ -347,6 +374,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
         if (Fenced()) {
             FenceRenderStart(o);
         } else {
+            o.render_address_gen = address_generation.load(std::memory_order_acquire);
             UseAddressBuffers(o.render, true);
         }
         if (!o.pass_label.empty()) {
@@ -358,10 +386,16 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
 
 id<MTLComputeCommandEncoder> ComputeEncoder(Owned& o) {
     if (o.compute) {
+        const u32 gen = address_generation.load(std::memory_order_acquire);
+        if (gen != o.compute_address_gen) {
+            o.compute_address_gen = gen;
+            UseAddressBuffers(o.compute, false);
+        }
         return o.compute;
     }
     EndEncoders(o);
     o.compute = [o.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    o.compute_address_gen = address_generation.load(std::memory_order_acquire);
     UseAddressBuffers(o.compute, false);
     if (Fenced()) {
         FenceNonrenderStart(o, o.compute);
@@ -1186,7 +1220,8 @@ void BufferGone(VkBuffer buffer) {
                 [residency removeAllocation:gone];
                 [residency commit];
             }
-            ++address_generation;
+            PublishDeclaredSnapshotLocked();
+            address_generation.fetch_add(1, std::memory_order_release);
         }
     }
 }
@@ -1200,14 +1235,16 @@ void DeviceAddressTaken(VkBuffer buffer) {
     if (std::find(address_buffers.begin(), address_buffers.end(), ref.buffer) ==
         address_buffers.end()) {
         address_buffers.push_back(ref.buffer);
-        if (ref.buffer.length >= kDeclaredMinBytes || !residency) {
+        const NSUInteger min_declared = Fenced() ? kDeclaredMinBytes : (16ull << 20);
+        if (ref.buffer.length >= min_declared || !residency) {
             declared_buffers.push_back(ref.buffer);
         }
         if (residency) {
             [residency addAllocation:ref.buffer];
             [residency commit];
         }
-        ++address_generation;
+        PublishDeclaredSnapshotLocked();
+        address_generation.fetch_add(1, std::memory_order_release);
     }
 }
 
