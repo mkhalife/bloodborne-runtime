@@ -201,16 +201,34 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     uint64_t room=output_room(out)/(uint64_t)(channels*pcm_size(in->format));
     if (samples>room) samples=(uint32_t)room;
     /* Convert (and optionally de-interleave) into the requested encoding. */
-    unsigned char converted[256*8*4];
     int non_interleaved=(in->codec_flags>>8)&1;
-    for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
-        int16_t v=pcm[(skip+s)*(uint32_t)channels+(uint32_t)c];
-        size_t index=non_interleaved ? (size_t)c*samples+s : (size_t)s*(size_t)channels+(size_t)c;
-        if (in->format==FORMAT_S16) memcpy(converted+index*2,&v,2);
-        else if (in->format==FORMAT_S32) { int32_t w=(int32_t)v<<16; memcpy(converted+index*4,&w,4); }
-        else { float f=(float)v/32768.0f; memcpy(converted+index*4,&f,4); }
+    uint64_t out_bytes=(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format);
+    if (in->format==FORMAT_S16 && !non_interleaved) {
+        output_write(out,(const unsigned char *)(pcm+skip*(uint32_t)channels),out_bytes);
+    } else {
+        unsigned char converted[256*8*4];
+        const int16_t *src=pcm+skip*(uint32_t)channels;
+        if (!non_interleaved) {
+            size_t total=(size_t)samples*(size_t)channels;
+            if (in->format==FORMAT_S32) {
+                int32_t *dst=(int32_t *)converted;
+                for (size_t i=0;i<total;++i) dst[i]=(int32_t)src[i]<<16;
+            } else {
+                float *dst=(float *)converted;
+                const float inv=1.0f/32768.0f;
+                for (size_t i=0;i<total;++i) dst[i]=(float)src[i]*inv;
+            }
+        } else {
+            for (uint32_t s=0;s<samples;++s) for (int c=0;c<channels;++c) {
+                int16_t v=src[(size_t)s*(size_t)channels+(size_t)c];
+                size_t index=(size_t)c*samples+s;
+                if (in->format==FORMAT_S16) ((int16_t *)converted)[index]=v;
+                else if (in->format==FORMAT_S32) ((int32_t *)converted)[index]=(int32_t)v<<16;
+                else ((float *)converted)[index]=(float)v*(1.0f/32768.0f);
+            }
+        }
+        output_write(out,converted,out_bytes);
     }
-    output_write(out,converted,(uint64_t)samples*(uint64_t)channels*(uint64_t)pcm_size(in->format));
     *samples_written=samples;
     in->gapless.skipped_samples+=(uint16_t)((uint32_t)frame-samples);
     if (in->gapless_init.total_samples) in->gapless.total_samples-=samples;
