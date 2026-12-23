@@ -150,62 +150,11 @@ struct Redirect {
     std::size_t value; ///< offsetof(Live, ..)
 };
 #define LIVE(field) offsetof(Live, field)
+#define BB_LIVE_REDIRECT(site, constant, field) {site, constant, LIVE(field)},
 constexpr Redirect Redirects[] = {
-    // A fixed 1/30 s step or "one frame" (the patches' lists, checked one by one):
-    {0xab9f0d, 0x47efdcc, LIVE(dt)},   // a time step, one frame when unset
-    {0xdca3ed, 0x4888688, LIVE(dt)},   // a per-frame budget
-    {0xee596a, 0x48ad65c, LIVE(dt)},   // effects: a fade of at least one frame (three releases)
-    {0xee5a8a, 0x48ad660, LIVE(dt)},
-    {0xee5baa, 0x48ad664, LIVE(dt)},
-    {0xef06f1, 0x48adc08, LIVE(dt)},   // at least one frame
-    {0xef6992, 0x48add28, LIVE(dt)},
-    {0x1044943, 0x48cc3f4, LIVE(dt)},  // an update by one frame
-    {0x12a4416, 0x492577c, LIVE(dt)},  // a timer advanced by one frame each frame
-    {0x15dc1f7, 0x4926c9c, LIVE(dt)},
-    {0x173456e, 0x49270e4, LIVE(dt)},  // an update by one frame
-    {0x17f9d26, 0x4927554, LIVE(dt)},
-    {0x180f647, 0x49275f4, LIVE(dt)},  // a timer advanced by one frame each frame
-    {0x18bc4f7, 0x4927c4c, LIVE(dt)},  // an update by one frame (twice)
-    {0x18bc50d, 0x4927c4c, LIVE(dt)},
-    {0x1dbc308, 0x4928e98, LIVE(dt)},  // frames counted at one frame's time
-    {0x1f77d4a, 0x4929170, LIVE(dt)},  // an update by one frame (0 after a reset)
-    {0x227784b, 0x4929b80, LIVE(dt)},  // timers advanced by one frame (0xebbda0)
-    {0x2277892, 0x4929b80, LIVE(dt)},
-    {0x2313dad, 0x4929e70, LIVE(dt)},  // a simulation step: 1/60 in the game's 60 Hz mode,
-    {0x2313db7, 0x4929e74, LIVE(dt)},  // 1/30 otherwise
-    {0x2315d71, 0x4929e74, LIVE(dt)},
-    // Body parts the physics moves (0x1515ec0, each part every frame): their timers advanced by the
-    // step they are given (0x180df90 at +0xf0, 0x1811650 at +0xd0), 1/30 s; not in the patches.
-    {0x1515fab, 0x4926364, LIVE(dt)},
-    {0x1516030, 0x4926364, LIVE(dt)},
-    // Steps and approaches per frame:
-    {0x19084f5, 0x4927fd4, LIVE(step_down)}, // a value ramped by 0.1 a frame
-    {0x1908522, 0x4927fd4, LIVE(step_down)},
-    {0x1908518, 0x4927fe0, LIVE(step_up)},
-    {0x190854c, 0x4927fe0, LIVE(step_up)},
-    {0x143e2b2, 0x4925e94, LIVE(approach30)}, // the follow camera's approaches
-    {0x143af8c, 0x4925e68, LIVE(approach10)},
-    // Damping per frame:
-    {0x1a4abca, 0x490b5b0, LIVE(decay95)}, // a character's motion (0x1a4a730, x0.95 a frame)
-    {0x1514c4d, 0x4926334, LIVE(decay08)}, // the run's wall check (x0.8 a frame while blocked)
-    // Cloth constraints' stiffness:
-    {0x47c6dc, 0x47693f0, LIVE(cloth)},
-    {0x7e45be, 0x47b63e4, LIVE(cloth)},
-    {0x7e4642, 0x47b63e4, LIVE(cloth)},
-    {0x7e6239, 0x47b63e4, LIVE(cloth)},
-    {0x7f706d, 0x47b8474, LIVE(cloth)},
-    {0x7f70ad, 0x47b8474, LIVE(cloth)},
-    {0x7f79e5, 0x47b8474, LIVE(cloth)},
-    {0x7f7be8, 0x47b8474, LIVE(cloth)},
-    {0x7f7dbd, 0x47b8474, LIVE(cloth)},
-    {0x805898, 0x47b91c0, LIVE(cloth)},
-    {0x805d18, 0x47b91c0, LIVE(cloth)},
-    {0x806269, 0x47b91c0, LIVE(cloth)},
-    {0x8062f0, 0x47b91c0, LIVE(cloth)},
-    {0x809d62, 0x47b98b8, LIVE(cloth)},
-    {0x80a4c9, 0x47b98b8, LIVE(cloth)},
-    {0x80a876, 0x47b98b8, LIVE(cloth)},
+#include "bbport_live_sites.def"
 };
+static_assert(std::size(Redirects) == 48);
 #undef LIVE
 
 /// [address, address + size) writable (the loader sets the image's protection after

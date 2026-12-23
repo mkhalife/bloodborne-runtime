@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Single source for live-patched game sites shared between bbport_frame_rate.cpp,
+// bbport_game_hooks.cpp, and tools/live_sites.py (which feeds bbrecomp's BB_RECOMP_LIVE_SITES).
+//
+// BB_LIVE_REDIRECT(site, constant, field)
+// BB_LIVE_PATCH(effect, offset, size, ...)
+
+#ifndef BB_LIVE_REDIRECT
+#define BB_LIVE_REDIRECT(site, constant, field)
+#endif
+#ifndef BB_LIVE_PATCH
+#define BB_LIVE_PATCH(effect, offset, size, ...)
+#endif
+
+// A fixed 1/30 s step or "one frame" (the patches' lists, checked one by one):
+BB_LIVE_REDIRECT(0xab9f0d, 0x47efdcc, dt)   // a time step, one frame when unset
+BB_LIVE_REDIRECT(0xdca3ed, 0x4888688, dt)   // a per-frame budget
+BB_LIVE_REDIRECT(0xee596a, 0x48ad65c, dt)   // effects: a fade of at least one frame (three releases)
+BB_LIVE_REDIRECT(0xee5a8a, 0x48ad660, dt)
+BB_LIVE_REDIRECT(0xee5baa, 0x48ad664, dt)
+BB_LIVE_REDIRECT(0xef06f1, 0x48adc08, dt)   // at least one frame
+BB_LIVE_REDIRECT(0xef6992, 0x48add28, dt)
+BB_LIVE_REDIRECT(0x1044943, 0x48cc3f4, dt)  // an update by one frame
+BB_LIVE_REDIRECT(0x12a4416, 0x492577c, dt)  // a timer advanced by one frame each frame
+BB_LIVE_REDIRECT(0x15dc1f7, 0x4926c9c, dt)
+BB_LIVE_REDIRECT(0x173456e, 0x49270e4, dt)  // an update by one frame
+BB_LIVE_REDIRECT(0x17f9d26, 0x4927554, dt)
+BB_LIVE_REDIRECT(0x180f647, 0x49275f4, dt)  // a timer advanced by one frame each frame
+BB_LIVE_REDIRECT(0x18bc4f7, 0x4927c4c, dt)  // an update by one frame (twice)
+BB_LIVE_REDIRECT(0x18bc50d, 0x4927c4c, dt)
+BB_LIVE_REDIRECT(0x1dbc308, 0x4928e98, dt)  // frames counted at one frame's time
+BB_LIVE_REDIRECT(0x1f77d4a, 0x4929170, dt)  // an update by one frame (0 after a reset)
+BB_LIVE_REDIRECT(0x227784b, 0x4929b80, dt)  // timers advanced by one frame (0xebbda0)
+BB_LIVE_REDIRECT(0x2277892, 0x4929b80, dt)
+BB_LIVE_REDIRECT(0x2313dad, 0x4929e70, dt)  // a simulation step: 1/60 in the game's 60 Hz mode,
+BB_LIVE_REDIRECT(0x2313db7, 0x4929e74, dt)  // 1/30 otherwise
+BB_LIVE_REDIRECT(0x2315d71, 0x4929e74, dt)
+// Body parts the physics moves (0x1515ec0, each part every frame): their timers advanced by the
+// step they are given (0x180df90 at +0xf0, 0x1811650 at +0xd0), 1/30 s; not in the patches.
+BB_LIVE_REDIRECT(0x1515fab, 0x4926364, dt)
+BB_LIVE_REDIRECT(0x1516030, 0x4926364, dt)
+// Steps and approaches per frame:
+BB_LIVE_REDIRECT(0x19084f5, 0x4927fd4, step_down) // a value ramped by 0.1 a frame
+BB_LIVE_REDIRECT(0x1908522, 0x4927fd4, step_down)
+BB_LIVE_REDIRECT(0x1908518, 0x4927fe0, step_up)
+BB_LIVE_REDIRECT(0x190854c, 0x4927fe0, step_up)
+BB_LIVE_REDIRECT(0x143e2b2, 0x4925e94, approach30) // the follow camera's approaches
+BB_LIVE_REDIRECT(0x143af8c, 0x4925e68, approach10)
+// Damping per frame:
+BB_LIVE_REDIRECT(0x1a4abca, 0x490b5b0, decay95) // a character's motion (0x1a4a730, x0.95 a frame)
+BB_LIVE_REDIRECT(0x1514c4d, 0x4926334, decay08) // the run's wall check (x0.8 a frame while blocked)
+// Cloth constraints' stiffness:
+BB_LIVE_REDIRECT(0x47c6dc, 0x47693f0, cloth)
+BB_LIVE_REDIRECT(0x7e45be, 0x47b63e4, cloth)
+BB_LIVE_REDIRECT(0x7e4642, 0x47b63e4, cloth)
+BB_LIVE_REDIRECT(0x7e6239, 0x47b63e4, cloth)
+BB_LIVE_REDIRECT(0x7f706d, 0x47b8474, cloth)
+BB_LIVE_REDIRECT(0x7f70ad, 0x47b8474, cloth)
+BB_LIVE_REDIRECT(0x7f79e5, 0x47b8474, cloth)
+BB_LIVE_REDIRECT(0x7f7be8, 0x47b8474, cloth)
+BB_LIVE_REDIRECT(0x7f7dbd, 0x47b8474, cloth)
+BB_LIVE_REDIRECT(0x805898, 0x47b91c0, cloth)
+BB_LIVE_REDIRECT(0x805d18, 0x47b91c0, cloth)
+BB_LIVE_REDIRECT(0x806269, 0x47b91c0, cloth)
+BB_LIVE_REDIRECT(0x8062f0, 0x47b91c0, cloth)
+BB_LIVE_REDIRECT(0x809d62, 0x47b98b8, cloth)
+BB_LIVE_REDIRECT(0x80a4c9, 0x47b98b8, cloth)
+BB_LIVE_REDIRECT(0x80a876, 0x47b98b8, cloth)
+
+// Runtime-toggled code patches (effect index, offset, byte length, replacement bytes):
+BB_LIVE_PATCH(0, 0x229faa8, 12, 0xc7, 0x83, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90)
+BB_LIVE_PATCH(1, 0x21d7bbc, 6, 0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90)
+BB_LIVE_PATCH(7, 0x21d72f0, 6, 0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00) // bloom ("Disable Bloom", Kyo)
+
+#undef BB_LIVE_REDIRECT
+#undef BB_LIVE_PATCH

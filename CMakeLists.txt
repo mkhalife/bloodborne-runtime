@@ -127,6 +127,17 @@ if (APPLE AND BB_ARCH STREQUAL "arm64")
     execute_process(COMMAND git -C ${CMAKE_SOURCE_DIR}/recomp rev-list ${BB_RECOMP_API_SINCE}^..HEAD
                     OUTPUT_VARIABLE BB_RECOMP_COMPATIBLE ERROR_QUIET)
     file(WRITE ${CMAKE_BINARY_DIR}/recomp-kit/COMPATIBLE "${BB_RECOMP_COMPATIBLE}")
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_custom_command(
+        OUTPUT ${CMAKE_BINARY_DIR}/recomp-kit/live_sites.tsv
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/live_sites.py
+                ${CMAKE_SOURCE_DIR}/gpu/shim/bbport_live_sites.def
+                -o ${CMAKE_BINARY_DIR}/recomp-kit/live_sites.tsv
+        DEPENDS ${CMAKE_SOURCE_DIR}/tools/live_sites.py
+                ${CMAKE_SOURCE_DIR}/gpu/shim/bbport_live_sites.def
+        COMMENT "Generating live_sites.tsv for the recompiler kit"
+        VERBATIM)
+    add_custom_target(bb-recomp-live-sites ALL DEPENDS ${CMAKE_BINARY_DIR}/recomp-kit/live_sites.tsv)
 endif()
 
 # The ATRAC9 decoder (third-party, compiled without this project's warnings).
@@ -257,7 +268,8 @@ if (APPLE)
         # The recompiler's kit (above), laid out as build_library.py expects it.
         set(BB_KIT Contents/Resources/game/recomp)
         install(TARGETS bb-recomp-scan bb-recomp-gen RUNTIME_DEPENDENCY_SET bb-payload RUNTIME DESTINATION ${BB_KIT}/bin)
-        install(FILES ${CMAKE_BINARY_DIR}/recomp-kit/VERSION ${CMAKE_BINARY_DIR}/recomp-kit/COMPATIBLE DESTINATION ${BB_KIT})
+        install(FILES ${CMAKE_BINARY_DIR}/recomp-kit/VERSION ${CMAKE_BINARY_DIR}/recomp-kit/COMPATIBLE
+                ${CMAKE_BINARY_DIR}/recomp-kit/live_sites.tsv DESTINATION ${BB_KIT})
         install(FILES bbcpu/src/recomp/rc.h DESTINATION ${BB_KIT}/include/recomp)
         install(FILES bbcpu/src/cpu/bbcpu.h bbcpu/src/cpu/cpu_internal.h DESTINATION ${BB_KIT}/include/cpu)
         install(DIRECTORY ${BB_DEPS}/include/Zydis ${BB_DEPS}/include/Zycore DESTINATION ${BB_KIT}/include)

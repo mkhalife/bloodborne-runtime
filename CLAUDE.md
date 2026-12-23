@@ -57,9 +57,11 @@ is bound by rendering, so CPU-side changes are measured in CPU time, in alternat
   their bytes first.
 - Hooks in the game's code go through `Core::InstallGuestCodeHook` (`gpu/shim/
   bbport_guest_code_hooks.h`) or stubs bbcpu runs from guest code ranges; host code calls game
-  functions with `runtime_guest_call`. Code rewritten while the game runs is excluded from the
-  recompiled library (`bbcpu_recomp_exclude`). Install hooks from `bbgpu_patch_image`, before the
-  recompiled library is checked.
+  functions with `runtime_guest_call`. Code rewritten while the game runs is registered with
+  `bbcpu_recomp_allow_patch`: it stays recompiled only where the library's `bb_recomp_live_sites`
+  manifest lists the site (the generated code reads it live); bbcpu excludes every other site, as
+  `bbcpu_recomp_exclude` does. `BB_HOT_RECOMP=0` excludes the in-game menu's effect sites
+  outright. Install hooks from `bbgpu_patch_image`, before the recompiled library is checked.
 - MoltenVK draws wrongly from buffer offsets past 4 GiB: any new pool-sized buffer is split the
   way `BufferCache::pool_upper` splits the guest pool.
 - GPU objects may be freed only after every submission that could use them has completed

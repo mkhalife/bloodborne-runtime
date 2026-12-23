@@ -169,10 +169,9 @@ struct HotCode {
     std::array<u8, 12> original{};
     bool ready = false;
 };
+#define BB_LIVE_PATCH(effect, offset, size, ...) {effect, offset, {__VA_ARGS__}, size},
 std::array<HotCode, 3> hot_code = {{
-    {0, 0x229faa8, {0xc7, 0x83, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90}, 12},
-    {1, 0x21d7bbc, {0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90}, 6},
-    {7, 0x21d72f0, {0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00}, 6}, // bloom ("Disable Bloom", Kyo)
+#include "bbport_live_sites.def"
 }};
 struct HotFlag {
     int effect;

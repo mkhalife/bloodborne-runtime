@@ -55,7 +55,8 @@ with `runtime_guest_call` (`bbcpu_call` underneath). Details:
 
 `BB_RECOMP_LIB=recomp/out/recomp/librecomp.dylib` loads the **recompiled library** instead: the
 game's functions generated as C from the player's own executable and compiled ahead of time. A
-function whose bytes were changed by a patch or hook stays with the translator. The library is
+function whose bytes were changed by a patch or hook stays with the translator, except at the
+sites the library reads live (Hooks in the game's code, below). The library is
 built locally and never committed (it is game code). The app ships the recompiler's kit in
 `Contents/Resources/game/recomp/` (`scan`, `bbrecomp`, the headers the generated C includes and
 `build_library.py`, from CMake's `bb-recomp-*` targets), so the launcher can build the library on
@@ -111,7 +112,9 @@ with a jump to a small stub `int3; the replaced instructions; jmp back`. bbcpu t
 like the game's code; its `int3` reaches the runtime's handler with every register, which the
 hook may change (`Core::InstallGuestCodeHook`, bbport's interface). Each site is checked byte for
 byte first, so another game version leaves it alone. Code the runtime rewrites while the game
-runs is excluded from the recompiled library.
+runs is registered with `bbcpu_recomp_allow_patch`: it stays in the recompiled library only where
+the library's `bb_recomp_live_sites` manifest lists the site, and bbcpu excludes every other site
+(`BB_HOT_RECOMP=0` excludes the in-game menu's effect sites outright).
 
 | Hook | What it does | Off |
 |---|---|---|
