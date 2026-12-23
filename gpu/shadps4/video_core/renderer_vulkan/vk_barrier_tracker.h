@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <vector>
 #include "common/types.h"
 
@@ -27,6 +28,17 @@ struct AddressRange {
     bool Overlaps(const AddressRange& other) const {
         return resource == other.resource && range_end >= other.range_start &&
                range_start <= other.range_end;
+    }
+
+    bool OverlapsOrAdjacent(const AddressRange& other) const {
+        if (resource != other.resource) {
+            return false;
+        }
+        const bool lhs_ok = range_end >= other.range_start ||
+                            (range_end != ~u64{0} && range_end + 1 == other.range_start);
+        const bool rhs_ok = other.range_end >= range_start ||
+                            (other.range_end != ~u64{0} && other.range_end + 1 == range_start);
+        return lhs_ok && rhs_ok;
     }
 
     bool operator<(const AddressRange& other) const {
@@ -115,6 +127,7 @@ private:
     u32 AllocateNode();
     void FreeNode(u32 node);
     u32 FindNode(const AddressRange& range, u32 root_index) const;
+    u32 FindNodeAdjacent(const AddressRange& range, u32 root_index) const;
     u32 InsertNode(const AddressRange& range, u32 root_index);
     void RemoveNode(u32 node_index, u32 root_index);
     void RebalancePostInsert(u32 node_index, u32 root_index);
@@ -130,6 +143,8 @@ private:
 private:
     u64 root_mask_valid{};
     u64 root_mask_subtree{};
+    std::array<u32, 1 + 2 * HashTableSize> tail_node{};
+    std::array<u64, 1 + 2 * HashTableSize> tail_resource{};
     std::vector<BarrierTreeNode> nodes;
     std::vector<u32> free;
 };

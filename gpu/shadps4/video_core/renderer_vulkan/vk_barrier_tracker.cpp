@@ -7,6 +7,7 @@
 namespace Vulkan {
 
 BarrierTracker::BarrierTracker() {
+    nodes.reserve(512);
     // Having an accessible 0 node makes certain things easier to
     // implement and allows us to use 0 as an invalid node index.
     nodes.emplace_back();
@@ -25,7 +26,28 @@ bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) co
 
 void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
     // If we can just insert the node with no conflicts, we don't have to do anything.
-    u32 root_index = ComputeRootIndex(range, access_type);
+    const u32 root_index = ComputeRootIndex(range, access_type);
+    const u64 root_bit = 1ULL << (root_index - 1);
+
+    // O(1) fast path for single-resource buckets receiving sequential/overlapping tail appends.
+    if (root_mask_valid & root_bit) {
+        if (const u32 t = tail_node[root_index]) {
+            if (tail_resource[root_index] == range.resource) {
+                auto& tr = nodes[t].address_range;
+                if (range.range_start >= tr.range_start &&
+                    (range.range_start <= tr.range_end ||
+                     (tr.range_end != ~u64{0} && range.range_start == tr.range_end + 1))) [[likely]] {
+                    if (range.range_end > tr.range_end) {
+                        tr.range_end = range.range_end;
+                    }
+                    return;
+                }
+            } else {
+                tail_node[root_index] = 0;
+            }
+        }
+    }
+
     u32 node_index = InsertNode(range, root_index);
 
     if (!node_index) [[likely]] {
@@ -39,14 +61,14 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
         return;
     }
 
-    // Otherwise, check if there are any other overlapping ranges.
+    // Otherwise, check if there are any other overlapping or adjacent ranges.
     // If that is not the case, simply update the range we found.
     bool has_overlap = false;
 
     if (range.range_start < node.address_range.range_start) {
         AddressRange test_range;
         test_range.resource = range.resource;
-        test_range.range_start = range.range_start;
+        test_range.range_start = range.range_start > 0 ? range.range_start - 1 : 0;
         test_range.range_end = node.address_range.range_start - 1;
         has_overlap = FindNode(test_range, root_index);
     }
@@ -55,7 +77,7 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
         AddressRange test_range;
         test_range.resource = range.resource;
         test_range.range_start = node.address_range.range_end + 1;
-        test_range.range_end = range.range_end;
+        test_range.range_end = range.range_end < ~u64{0} ? range.range_end + 1 : ~u64{0};
         has_overlap = FindNode(test_range, root_index);
     }
 
@@ -66,34 +88,32 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
         return;
     }
 
-    // If there are multiple ranges overlapping the one being inserted, remove them all and insert
-    // the merged range.
+    // If there are multiple ranges overlapping/adjacent to the one being inserted, remove them all
+    // and insert the merged range.
     AddressRange merged_range = range;
     while (node_index) {
-        auto& node = nodes[node_index];
-        merged_range.range_start =
-            std::min(merged_range.range_start, node.address_range.range_start);
-        merged_range.range_end = std::max(merged_range.range_end, node.address_range.range_end);
+        auto& n = nodes[node_index];
+        merged_range.range_start = std::min(merged_range.range_start, n.address_range.range_start);
+        merged_range.range_end = std::max(merged_range.range_end, n.address_range.range_end);
 
         RemoveNode(node_index, root_index);
-        node_index = FindNode(range, root_index);
+        node_index = FindNodeAdjacent(merged_range, root_index);
     }
     InsertNode(merged_range, root_index);
 }
 
 void BarrierTracker::Clear() {
-    root_mask_valid = 0;
     while (root_mask_subtree) {
-        // Free subtrees if any, but keep the root node intact
         const u32 root_index = std::countr_zero(root_mask_subtree) + 1;
-        auto& root = nodes[root_index];
-        if (root.header) {
-            FreeNode(root.Child(0));
-            FreeNode(root.Child(1));
-            root.header = 0;
-        }
+        nodes[root_index].header = 0;
         root_mask_subtree &= root_mask_subtree - 1;
     }
+    if (root_mask_valid) {
+        tail_node.fill(0);
+    }
+    root_mask_valid = 0;
+    nodes.resize(1 + 2 * HashTableSize);
+    free.clear();
 }
 
 u32 BarrierTracker::AllocateNode() {
@@ -126,7 +146,20 @@ u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
     // Check if the given root is valid at all
     const u64 root_bit = 1ULL << (root_index - 1);
     if (!(root_mask_valid & root_bit)) {
-        return false;
+        return 0;
+    }
+
+    // O(1) fast path for single-resource buckets: tail_node holds the max-range_end node.
+    if (const u32 t = tail_node[root_index]) {
+        if (tail_resource[root_index] == range.resource) {
+            const auto& tr = nodes[t].address_range;
+            if (range.range_start > tr.range_end) {
+                return 0;
+            }
+            if (tr.Overlaps(range)) {
+                return t;
+            }
+        }
     }
 
     // Traverse search tree normally
@@ -134,6 +167,22 @@ u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
     while (node_index) {
         auto& node = nodes[node_index];
         if (node.address_range.Overlaps(range)) {
+            return node_index;
+        }
+        node_index = node.Child(node.address_range < range);
+    }
+    return 0;
+}
+
+u32 BarrierTracker::FindNodeAdjacent(const AddressRange& range, u32 root_index) const {
+    const u64 root_bit = 1ULL << (root_index - 1);
+    if (!(root_mask_valid & root_bit)) {
+        return 0;
+    }
+    u32 node_index = root_index;
+    while (node_index) {
+        auto& node = nodes[node_index];
+        if (node.address_range.OverlapsOrAdjacent(range)) {
             return node_index;
         }
         node_index = node.Child(node.address_range < range);
@@ -151,16 +200,18 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
         auto& node = nodes[root_index];
         node.header = 0;
         node.address_range = range;
+        tail_node[root_index] = root_index;
+        tail_resource[root_index] = range.resource;
         return 0;
     }
 
-    // Traverse tree and abort if we find any range overlapping the one we're trying to insert.
+    // Traverse tree and abort if we find any range overlapping or adjacent to the one we're trying to insert.
     u32 parent_index = root_index;
     u32 child_index = 0;
 
     while (true) {
         auto& parent = nodes[parent_index];
-        if (parent.address_range.Overlaps(range)) {
+        if (parent.address_range.OverlapsOrAdjacent(range)) {
             return parent_index;
         }
         child_index = parent.address_range < range;
@@ -181,6 +232,10 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
     node.SetParent(parent_index);
     node.address_range = range;
 
+    if (parent_index == tail_node[root_index] && child_index == 1) {
+        tail_node[root_index] = node_index;
+    }
+
     // Only do the fixup to maintain red-black properties if
     // we haven't marked the root node as red in a deletion.
     if (parent_index != root_index && !nodes[root_index].IsRed()) {
@@ -192,6 +247,7 @@ u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
 }
 
 void BarrierTracker::RemoveNode(u32 node_index, u32 root_index) {
+    tail_node[root_index] = 0;
     auto& node = nodes[node_index];
 
     u32 l = node.Child(0);
@@ -314,6 +370,7 @@ void BarrierTracker::RebalancePostInsert(u32 node_index, u32 root_index) {
 }
 
 void BarrierTracker::RotateLeft(u32 node_index, u32 root_index) {
+    tail_node[root_index] = 0;
     // This implements rotations in such a way that the node to
     // rotate around does not move. This is important to avoid
     // having a special case for the root node, and avoids having
@@ -342,6 +399,7 @@ void BarrierTracker::RotateLeft(u32 node_index, u32 root_index) {
 }
 
 void BarrierTracker::RotateRight(u32 node_index, u32 root_index) {
+    tail_node[root_index] = 0;
     auto& node = nodes[node_index];
 
     u32 l = node.Child(0);
