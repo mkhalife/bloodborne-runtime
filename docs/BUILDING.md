@@ -110,12 +110,14 @@ BB_GAME_DIR=/path/to/your/game bash run.sh
 | `BB_SELECTIVE_QOS=0/1` | On Apple platforms, classify guest threads by role (`GXRender` always interactive, `FMOD` interactive, `GXWorker`/`HavokWorker`/`SpCloth`/`CSCloth`/`CSChrThread` default, other threads utility); default 1 on iOS, 0 on macOS. When 0, guest threads use `BB_THREAD_QOS` |
 | `BB_FMOD_QOS`, `BB_HAVOK_QOS`, `BB_WORKER_QOS`, `BB_BG_QOS` | Override the QoS class (`interactive`, `initiated`, `default`, `utility`, or `background`) per thread role when `BB_SELECTIVE_QOS=1`. When unset, `BB_HAVOK_QOS` falls back to `BB_WORKER_QOS` |
 | `BB_RECORDER_QOS` | Override the QoS class for `bb:VkRecorder` and `bb:VkRecorderN` threads (`interactive`, `initiated`, `default`, or `utility`; default `interactive`). Ignored when `BB_THREAD_QOS=0` |
+| `BB_RECORDER_SPIN_US` | Microseconds the active `bb:VkRecorder` thread spins before sleeping (`0..1000`, `0` disables spinning; default `200` on `>=12` hardware threads, `20` below) |
 | `BB_MUTEX_FAST_NORMAL=1` | Use `PTHREAD_MUTEX_NORMAL` instead of `PTHREAD_MUTEX_ERRORCHECK` for non-recursive guest mutexes (default 0) |
 | `BB_MUTEX_STATS=1` | Track guest mutex create, lock, and unlock counters (default 0) |
 | `BB_TRACE_SEMA` | When set to any value (including `0`), log blocking guest semaphore waits (off by default) |
 | `BB_METAL_RENDER_WRITES=1` | Metal: declare guest-memory address buffers as writable in render passes as well as compute passes, and disable fenced ordering (default 0) |
 | `BB_DIRECT_SEGMENT=0/1` | With async submit and threaded recording enabled, give host-direct command recording (such as upscaler passes) its own segment from the calling thread's command pool instead of waiting on recording threads (default 1) |
 | `BB_PROMOTION_PACING=0/1`, `BB_PRESENT_MIN_MS=MS` | iOS: pace presentation with `presentDrawable:afterMinimumDuration:` when target FPS is 60 or less (default 1; duration is half a frame capped at 15.0 ms, off when no FPS limit is set). `BB_PRESENT_MIN_MS` overrides the duration in milliseconds (0 disables, clamped to 100.0 ms, values above 15.0 ms warn about `nextDrawable` stalls, invalid values ignored; `BB_PROMOTION_PACING=0` takes precedence) |
+| `BB_DISPLAY_HZ=auto\|0\|30\|40\|60` | iOS launcher app: `CADisplayLink` `preferredFrameRateRange` ProMotion hint (`auto` follows the effective FPS target, `30` requests `{30, 60, 30}`, `40` requests `{40, 120, 40}`, `60` requests `{60, 60, 60}`, `0` disables) |
 | `BB_SKIP_GAME_CHECK=1` | Skip the game folder check |
 
 Switches for single features are listed where the feature is described in

@@ -965,15 +965,31 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
     const auto has_work = [&] {
         return !worker.queue.empty() || OrderedReady();
     };
+    static const u32 spin_us = [] {
+        const u32 fallback = BbThreads::Available() >= 12 ? 200u : 20u;
+        const char* env = std::getenv("BB_RECORDER_SPIN_US");
+        if (!env || !*env) {
+            return fallback;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || parsed < 0) {
+            std::printf("RecorderThread: ignoring invalid BB_RECORDER_SPIN_US='%s'; using %u us\n",
+                        env, fallback);
+            return fallback;
+        }
+        const u32 clamped = static_cast<u32>(parsed > 1000 ? 1000 : parsed);
+        std::printf("RecorderThread: BB_RECORDER_SPIN_US=%u us\n", clamped);
+        return clamped;
+    }();
     while (true) {
         // The thread of the segment being recorded spins briefly before sleeping: its next
         // chunk usually follows within microseconds, and a sleeping thread costs the producer
         // a wake-up syscall per kick. With few hardware threads (Steam Deck: 8) the spin would
         // take time from guest threads. The others sleep until a new segment reaches them.
-        if (active_worker.load(std::memory_order_relaxed) == index) {
-            static const auto spin_time =
-                std::chrono::microseconds(BbThreads::Available() >= 12 ? 200 : 20);
-            const auto spin_until = std::chrono::steady_clock::now() + spin_time;
+        if (spin_us > 0 && active_worker.load(std::memory_order_relaxed) == index) {
+            const auto spin_until =
+                std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
             for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
                                 ordered_queued.load(std::memory_order_acquire) == 0;
                  ++spins) {
