@@ -25,11 +25,14 @@
 #include "platform.h"
 
 #include <sys/mman.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -244,6 +247,85 @@ bool HookPacerMode() {
     return Detour(0x203493d, code, sizeof(code), e);
 }
 
+namespace {
+constexpr int64_t kMaxPacerWaitUs = 250000; ///< cap wait against extreme deltas or clock steps
+
+int64_t WallUs() {
+    timeval tv{};
+    gettimeofday(&tv, nullptr);
+    return int64_t(tv.tv_sec) * 1000000LL + int64_t(tv.tv_usec);
+}
+
+int64_t MonoNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000000000LL + int64_t(ts.tv_nsec);
+}
+} // namespace
+
+/// Replaces the frame pacer's wait paths (0x2034ad7..0x2034c55: the pure gettimeofday() spin
+/// when r8b != 0 and the sceKernelUsleep + 5 ms spin when r8b == 0) with a monotonic nanosleep
+/// until the final BB_PACER_SPIN_US microseconds, then stores the wall clock in [pacer + 0x28].
+void PS4_SYSV_ABI PacerWait(u64 pacer, float remaining_sec, float target_sec) {
+    if (!(remaining_sec > 0.0f) || !std::isfinite(remaining_sec)) {
+        return;
+    }
+    int64_t wall_us = WallUs();
+    int64_t wait_us = int64_t(std::min(remaining_sec, float(kMaxPacerWaitUs) / 1000000.0f) * 1000000.0f);
+    if (target_sec > 0.0f && std::isfinite(target_sec) &&
+        target_sec <= float(kMaxPacerWaitUs) / 1000000.0f) {
+        // Compute remaining time from the pacer's frame start timestamp to avoid per-frame drift.
+        const int64_t start_us = *reinterpret_cast<const int64_t*>(pacer + 0x20);
+        if (wall_us >= start_us) {
+            const int64_t target_deadline = start_us + int64_t(target_sec * 1000000.0f);
+            wait_us = std::min<int64_t>(target_deadline - wall_us, kMaxPacerWaitUs);
+        }
+    }
+    static const int64_t spin_ns = [] {
+        const char* env = std::getenv("BB_PACER_SPIN_US");
+        const int64_t us = (!env || !*env) ? 500 : std::clamp<int64_t>(std::strtoll(env, nullptr, 10), 0, 5000);
+        return us * 1000LL;
+    }();
+    if (wait_us > 0) {
+        const int64_t deadline_ns = MonoNs() + wait_us * 1000LL;
+        for (;;) {
+            const int64_t rem_ns = deadline_ns - MonoNs();
+            if (rem_ns <= 0) {
+                break;
+            }
+            if (rem_ns > spin_ns) {
+                const int64_t sleep_ns = rem_ns - spin_ns;
+                timespec req{time_t(sleep_ns / 1000000000LL), long(sleep_ns % 1000000000LL)};
+                nanosleep(&req, nullptr);
+            } else {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("pause" ::: "memory");
+#endif
+            }
+        }
+        wall_us = WallUs();
+    }
+    *reinterpret_cast<int64_t*>(pacer + 0x28) = wall_us;
+}
+
+bool HookPacerSleep() {
+    // 0x2034ad7: testb %r8b, %r8b; je 0x2034b7a
+    constexpr u8 code[] = {0x45, 0x84, 0xc0, 0x0f, 0x84, 0x9a, 0x00, 0x00, 0x00};
+    Emitter e;
+    e.SaveVolatile();
+    e.SaveXmm();
+    e.Bytes({0x49, 0x8b, 0x3c, 0x24});       // mov rdi, [r12] (saved original r12 = pacer)
+    e.Bytes({0x0f, 0x28, 0xcb});             // movaps xmm1, xmm3 (target_sec)
+    e.CallAbs(reinterpret_cast<const void*>(&PacerWait));
+    e.RestoreXmm();
+    e.RestoreVolatile();
+    e.Bytes({0x49, 0x8b, 0x74, 0x24, 0x28}); // mov rsi, [r12 + 0x28] (live at 0x2034c55)
+    e.JmpAbs(image_base + 0x2034c55);
+    return Detour(0x2034ad7, code, sizeof(code), e);
+}
+
 /// The pacer keeps its one vblank when a frame came late (0x2034d96: `test dl, dl; je; mov eax,
 /// [r12 + 0x10]`, then eax is stored back: 0 when late).
 bool HookPacerLate() {
@@ -358,24 +440,42 @@ u8* MapNear(int prot) {
 void PatchImage(unsigned char* image, std::uint64_t) {
     // BB_FPS (run.sh, the launcher's frame rate): uncap (default), 60 or 90 (the same, at most that
     // many frames a second), 30 (the game's own). BB_FRAME_HOOKS=0: the community's frame rate
-    // patches instead (scripts/patches.py; comparisons).
+    // patches instead (scripts/patches.py; comparisons). BB_PACER_SLEEP=0 disables the pacer
+    // sleep detour (active in both native 30 FPS and frame-hooked modes).
     const char* fps = std::getenv("BB_FPS");
     const char* hooks = std::getenv("BB_FRAME_HOOKS");
+    const char* pacer_sleep_env = std::getenv("BB_PACER_SLEEP");
+    const bool pacer_sleep = !(pacer_sleep_env && pacer_sleep_env[0] == '0');
     const int mode = !fps || std::strcmp(fps, "uncap") == 0 ? MaxRate : std::atoi(fps);
-    if (mode <= 30 || (hooks && hooks[0] == '0')) {
+    const bool frame_hooks = !(mode <= 30 || (hooks && hooks[0] == '0'));
+    if (!frame_hooks && !pacer_sleep) {
         return;
     }
     image_base = reinterpret_cast<u64>(image);
-    u8* data = MapNear(PROT_READ | PROT_WRITE);
     stub_page = MapNear(PROT_READ | PROT_WRITE | PROT_EXEC);
-    if (!data || !stub_page) {
-        std::printf("Frame rate: no memory next to the game's code: 30 FPS\n");
+    if (!stub_page) {
+        std::printf("Frame rate: no stub memory next to the game's code; hooks disabled\n");
         return;
     }
-    live = new (data) Live{};
     if (bbcpu_enabled()) {
         bbcpu_add_guest_code(reinterpret_cast<uintptr_t>(stub_page), StubPageSize);
     }
+    const bool sleep_hooked = pacer_sleep && HookPacerSleep();
+    if (pacer_sleep) {
+        std::printf("Frame rate: pacer sleep wait %s\n",
+                    sleep_hooked ? "installed" : "skipped (unexpected code at 0x2034ad7)");
+    }
+    if (!frame_hooks) {
+        mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
+        return;
+    }
+    u8* data = MapNear(PROT_READ | PROT_WRITE);
+    if (!data) {
+        mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
+        std::printf("Frame rate: no data memory next to the game's code: 30 FPS\n");
+        return;
+    }
+    live = new (data) Live{};
     // The mode's rate and BB_FPS_LIMIT (the launcher's frame rate limit): the game's pacer waits for
     // it itself, before the frame's simulation (lower latency than holding finished frames back at
     // the present).
