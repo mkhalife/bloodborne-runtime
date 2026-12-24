@@ -164,7 +164,7 @@ struct PsoCache::Impl {
     std::mutex archive_mutex;     ///< guards the members up to `stop`
     NSMutableArray* recorded = [NSMutableArray array]; ///< one descriptor per PSO key and stage
     u64 unwritten{};              ///< pipelines compiled since the last successful write
-    /// The last write attempt (or the cache's creation): the writer waits kWriteInterval after it.
+    /// The last write attempt (or the cache's creation): the writer waits its interval after it.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_compile = std::chrono::steady_clock::now();
     bool stop{};                  ///< the writer thread ends
@@ -176,11 +176,15 @@ struct PsoCache::Impl {
 
 #if TARGET_OS_IOS
 constexpr auto kWriteInterval = std::chrono::seconds{60};
+constexpr auto kTrickleWriteInterval = std::chrono::seconds{300};
 constexpr auto kQuietDebounce = std::chrono::seconds{10};
+constexpr u64 kMinWriteBatch = 16;
 constexpr u64 kForceWriteBatch = 64;
 #else
 constexpr auto kWriteInterval = std::chrono::seconds{10};
+constexpr auto kTrickleWriteInterval = std::chrono::seconds{10};
 constexpr auto kQuietDebounce = std::chrono::seconds{0};
+constexpr u64 kMinWriteBatch = 1;
 constexpr u64 kForceWriteBatch = 1;
 #endif
 
@@ -310,22 +314,31 @@ void PsoCache::WriterLoop() {
 #endif
     std::unique_lock lock{impl->archive_mutex};
     while (true) {
-        // Flush after kWriteInterval and kQuietDebounce once any pipeline is unwritten.
+        // Flush after the tier interval (and kQuietDebounce) once any pipeline is unwritten.
         impl->writer_cv.wait(lock, [&] { return impl->stop || impl->unwritten > 0; });
         if (impl->stop) {
             return;
         }
-        // Everything compiled until then goes into one write (the destructor or, in the GPU host,
-        // bbgpu_flush_caches writes the rest).
+        // Everything compiled until then goes into one write (the destructor and
+        // bbgpu_flush_caches write the rest). Small iOS trickle batches wait kTrickleWriteInterval
+        // so one stray compile does not rewrite the entire binary archive every minute mid-play.
         for (;;) {
+            const u64 seen_unwritten = impl->unwritten;
+            if (seen_unwritten == 0) {
+                break; // Flush() already wrote everything while we waited
+            }
+            const auto interval =
+                seen_unwritten >= kMinWriteBatch ? kWriteInterval : kTrickleWriteInterval;
             const auto due = std::max(
-                impl->last_write + kWriteInterval,
-                impl->unwritten >= kForceWriteBatch ? impl->last_write + kWriteInterval
-                                                    : impl->last_compile + kQuietDebounce);
+                impl->last_write + interval,
+                seen_unwritten >= kForceWriteBatch ? impl->last_write + kWriteInterval
+                                                   : impl->last_compile + kQuietDebounce);
             if (Clock::now() >= due) {
                 break;
             }
-            if (impl->writer_cv.wait_until(lock, due, [&] { return impl->stop; })) {
+            impl->writer_cv.wait_until(
+                lock, due, [&] { return impl->stop || impl->unwritten != seen_unwritten; });
+            if (impl->stop) {
                 return;
             }
         }
@@ -418,8 +431,8 @@ bool PsoCache::WriteArchive() {
     }
     ++counters.archive_writes;
     impl->unwritten -= unwritten;
-    // One line per write (at most every kWriteInterval): whether the archive serves the
-    // session (hits) or pipelines still compile.
+    // One line per write (scheduled by WriterLoop or triggered by Flush): whether the archive
+    // serves the session (hits) or pipelines still compile.
     // The duration grows with the session's pipeline count (every write re-adds them all).
     std::printf("Metal binary archive: wrote %llu pipelines in %.0f ms; this session %llu from the "
                 "archive, %llu compiled (render %.1f ms, compute %.1f ms in all)\n",

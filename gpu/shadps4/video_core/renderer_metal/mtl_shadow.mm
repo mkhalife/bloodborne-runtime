@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +38,16 @@ extern std::atomic<unsigned> bb_list_shaders_done; // the compile step's count (
 
 namespace MetalShadow {
 namespace {
+
+struct FlushGuard {
+    std::shared_mutex mutex;
+    Metal::PsoCache* active_pso{};
+};
+
+FlushGuard& GetFlushGuard() {
+    static FlushGuard guard;
+    return guard;
+}
 
 // bloodborne-runtime: the game's pipelines go through Metal::PipelineFactory (mtl_pipeline_build.h,
 // the fork's later builder) instead of this file's own builder; the generic pipelines below keep
@@ -72,8 +83,17 @@ struct State {
     }
     State()
         : dir{Dir()}, factory{device, dir}, compiler{factory.Compiler()}, pso{factory.Psos()} {
+        auto& fg = GetFlushGuard();
+        std::unique_lock lock{fg.mutex};
+        fg.active_pso = &pso;
         std::printf("Metal shadow: building every pipeline as a Metal pipeline state too (%s, %s)\n",
                     device.Name().c_str(), dir.string().c_str());
+    }
+
+    ~State() {
+        auto& fg = GetFlushGuard();
+        std::unique_lock lock{fg.mutex};
+        fg.active_pso = nullptr;
     }
 
     const Metal::ShaderModule* Module(vk::ShaderModule module) {
@@ -609,6 +629,14 @@ void GraphicsCreated(const VkGraphicsPipelineCreateInfo* info, VkPipeline pipeli
     std::scoped_lock lock{s.pipelines_mutex};
     s.graphics[pipeline] = std::make_shared<GraphicsEntry>(std::move(ge));
     NoteGeneric(true, "");
+}
+
+void FlushArchive() {
+    auto& fg = GetFlushGuard();
+    std::shared_lock lock{fg.mutex};
+    if (fg.active_pso) {
+        fg.active_pso->Flush();
+    }
 }
 
 } // namespace MetalShadow

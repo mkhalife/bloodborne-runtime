@@ -230,19 +230,18 @@ public:
 
     /// The binary archive is written by the cache's own writer thread (never a pipeline build or
     /// the recording thread): once pipelines were compiled since the last write, it waits until
-    /// 10 s after the last write (or the cache's creation), then writes everything pending. A
-    /// write is a fresh archive of every pipeline this session created or took from the archive
-    /// (Metal cannot serialize one archive again after additions that reuse its functions),
-    /// atomically (temp file + rename); pipelines of the old file this session never used are
-    /// left out. A crash loses at most the last ~10 s of compiled pipelines (plus the write in
-    /// flight).
+    /// kWriteInterval (10 s off iOS; 60 s on iOS for 16+ unwritten pipelines, 300 s on iOS for
+    /// 1-15 unwritten pipelines) after the last write or cache creation, plus kQuietDebounce on iOS
+    /// (10 s after the last compile unless 64+ pipelines are pending), then writes everything
+    /// pending. A write is a fresh archive of every pipeline this session created or took from
+    /// the archive (Metal cannot serialize one archive again after additions that reuse its
+    /// functions), atomically (temp file + rename); pipelines of the old file this session never
+    /// used are left out. A crash loses unwritten pipelines since the last write.
     ///
     /// Flush: waits for a write in flight, then writes now if pipelines are pending. False when
-    /// the write failed. The destructor and PipelineCache::Sync flush, but the GPU host
-    /// (bbgpu-host, the default split mode) ends through _exit and runs neither: it calls
-    /// bbgpu_flush_caches (bbgpu.h, Presenter::FlushPipelineArchive) on every exit path, which
-    /// runs Flush with a time bound. A write cut short by _exit leaves the old file intact
-    /// (temp file + rename).
+    /// the write failed. The destructor and bbgpu_flush_caches (bbgpu.h; called before _Exit in
+    /// bbgpu_window_loop and on iOS background entry) run Flush. A write cut short by process
+    /// exit leaves the old file intact (temp file + rename).
     bool Flush();
 
     /// Set on a thread of the ahead-of-time compile: a render pipeline is built into Metal's own

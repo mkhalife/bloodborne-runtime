@@ -38,6 +38,9 @@
 #include "core/signals.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#ifdef BB_METAL_BACKEND
+#include "video_core/renderer_metal/mtl_shadow.h"
+#endif
 
 extern "C" {
 // runtime_memory.c
@@ -325,6 +328,7 @@ extern "C" void bbgpu_window_loop(void) {
         SDL_Delay(2);
     }
     LOG_INFO(Frontend, "Window closed by user");
+    bbgpu_flush_caches();
     std::fflush(stdout);
     std::_Exit(0);
 }
@@ -486,4 +490,10 @@ extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {
         out[n] = 0;
     }
     return state;
+}
+
+extern "C" void bbgpu_flush_caches(void) {
+#ifdef BB_METAL_BACKEND
+    MetalShadow::FlushArchive();
+#endif
 }

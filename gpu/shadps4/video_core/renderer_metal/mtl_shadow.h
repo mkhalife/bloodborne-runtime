@@ -55,4 +55,7 @@ void ComputeCreated(const VkComputePipelineCreateInfo* info, VkPipeline pipeline
 /// id<MTLDepthStencilState> for the key (the pipeline cache's), null on failure.
 void* DepthStencil(const Metal::DepthStencilKey& key);
 
+/// Flush any unwritten Metal binary archive entries if the shadow cache is active.
+void FlushArchive();
+
 } // namespace MetalShadow
