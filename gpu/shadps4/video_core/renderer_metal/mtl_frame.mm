@@ -142,22 +142,28 @@ std::shared_mutex registered_mutex;
 std::unordered_map<VkBuffer, BufferRef> registered;
 std::atomic<u64> registered_generation{0};
 
+inline size_t HandleHashSlot(uintptr_t handle, size_t shift) noexcept {
+    return ((handle ^ (handle >> 16)) * 0x9e3779b97f4a7c15ull) >> shift;
+}
+
 BufferRef ResolveBuffer(VkBuffer buffer) {
-    // The same few buffers (the guest pool, stream buffers) are bound over and over.
-    thread_local VkBuffer cached_buffer = VK_NULL_HANDLE;
-    thread_local __unsafe_unretained id<MTLBuffer> cached_mtl = nil;
-    thread_local u64 cached_offset = 0, cached_generation = ~0ull;
+    // The guest pool, stream buffers, and constant rings alternate on every draw.
+    struct Entry {
+        VkBuffer key{};
+        __unsafe_unretained id<MTLBuffer> mtl{};
+        u64 offset{};
+        u64 gen{~0ull};
+    };
+    thread_local std::array<Entry, 16> cache{};
     const u64 generation = registered_generation.load(std::memory_order_acquire);
-    if (buffer == cached_buffer && generation == cached_generation) {
-        return {cached_mtl, cached_offset};
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(buffer), 60)];
+    if (slot.key == buffer && slot.gen == generation) {
+        return {slot.mtl, slot.offset};
     }
     {
         std::shared_lock lock{registered_mutex};
         if (auto it = registered.find(buffer); it != registered.end()) {
-            cached_buffer = buffer;
-            cached_mtl = it->second.buffer;
-            cached_offset = it->second.offset;
-            cached_generation = generation;
+            slot = {buffer, it->second.buffer, it->second.offset, generation};
             return it->second;
         }
     }
@@ -174,10 +180,6 @@ id<MTLTexture> ExportTexture(VkImage image, VkImageView view) {
     return texture.mtlTexture;
 }
 
-inline size_t HandleHashSlot(uintptr_t handle, size_t shift) noexcept {
-    return ((handle ^ (handle >> 16)) * 0x9e3779b97f4a7c15ull) >> shift;
-}
-
 id<MTLSamplerState> SamplerOf(VkSampler sampler) {
     if (!sampler) {
         return nil;
@@ -187,9 +189,9 @@ id<MTLSamplerState> SamplerOf(VkSampler sampler) {
         __unsafe_unretained id<MTLSamplerState> val{};
         u64 gen{~0ull};
     };
-    thread_local std::array<Entry, 16> cache{};
+    thread_local std::array<Entry, 64> cache{};
     const u64 gen = samplers_generation.load(std::memory_order_acquire);
-    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(sampler), 60)];
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(sampler), 58)];
     if (slot.key == sampler && slot.gen == gen) {
         return slot.val;
     }
@@ -211,9 +213,9 @@ id<MTLTexture> TextureOfView(VkImageView view) {
         __unsafe_unretained id<MTLTexture> val{};
         u64 gen{~0ull};
     };
-    thread_local std::array<Entry, 64> cache{};
+    thread_local std::array<Entry, 512> cache{};
     const u64 gen = views_generation.load(std::memory_order_acquire);
-    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 58)];
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 55)];
     if (slot.key == view && slot.gen == gen) {
         return slot.val;
     }
