@@ -424,9 +424,14 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    // Atomic mirror of gc_tick for GetSampler's lock-free per-tick touch check.
+    std::atomic<u64> gc_tick_atomic{0};
+    std::atomic<u64> samplers_gc_generation{0};
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
+    const u64 sampler_cache_id;
+    static inline std::atomic<u64> next_sampler_cache_id{1};
     PageTable page_table;
     std::mutex mutex;
     static inline std::atomic<u64> vram_short_until{0}; ///< steady seconds (NoteVramShort)

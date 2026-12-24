@@ -119,7 +119,8 @@ TextureCache::TextureCache(Backend::Device& device_, VideoCore::Backend::Transfe
     : device{device_}, runtime{runtime_}, liverpool{liverpool_},
       buffer_cache{buffer_cache_}, tracker{tracker_},
       tile_manager{device, runtime, buffer_cache.GetStreamBuffer()},
-      readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
+      readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()},
+      sampler_cache_id{next_sampler_cache_id.fetch_add(1, std::memory_order_relaxed)} {
     std::printf("Texture upload baselines: %s\n", UploadBaselinesEnabled() ? "on" : "off");
     u32 max_samplers = device.GetCapabilities().max_sampler_allocations;
     trigger_gc_samplers = max_samplers * 3 / 4;
@@ -1142,22 +1143,77 @@ void TextureCache::RefreshImage(Image& image) {
 }
 
 u64 TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
-                                     AmdGpu::BorderColorBuffer border_color_base,
-                                     const bool is_depth, float extra_lod_bias) {
+                             AmdGpu::BorderColorBuffer border_color_base,
+                             const bool is_depth, float extra_lod_bias) {
+    static_assert(sizeof(AmdGpu::Sampler) == 16);
+    // Per-thread direct-mapped cache keyed by instance ID, full S#, and LOD/depth bits.
+    // Invalidated by samplers_gc_generation whenever GC erases a sampler; sampler_cache_id
+    // prevents slots from matching a recreated TextureCache at the same address.
+    struct SamplerCacheSlot {
+        u64 cache_id = 0;
+        u64 raw0 = 0;
+        u64 raw1 = 0;
+        u64 extra_key = 0;
+        u64 hash = 0;
+        u64 native = 0;
+        u64 gen = 0;
+        u64 touched_tick = ~0ULL;
+    };
+    static constexpr size_t kCacheBits = 6;
+    static constexpr size_t kCacheSize = size_t{1} << kCacheBits;
+    thread_local std::array<SamplerCacheSlot, kCacheSize> cache{};
+
+    const u64 extra_key = (u64(std::bit_cast<u32>(extra_lod_bias)) << 1) | u64(is_depth);
+    const u64 mix = sampler.raw0 ^ (sampler.raw1 * 0x9e3779b97f4a7c15ull) ^ extra_key;
+    auto& slot = cache[((mix ^ (mix >> 32)) * 0x9e3779b97f4a7c15ull) >> (64 - kCacheBits)];
+
+    const u64 gen_now = samplers_gc_generation.load(std::memory_order_acquire);
+    const bool hit = slot.cache_id == sampler_cache_id && slot.raw0 == sampler.raw0 &&
+                     slot.raw1 == sampler.raw1 && slot.extra_key == extra_key &&
+                     slot.gen == gen_now;
+    if (hit) {
+        const u64 tick = gc_tick_atomic.load(std::memory_order_relaxed);
+        if (slot.touched_tick == tick) {
+            return slot.native;
+        }
+        std::scoped_lock lock{samplers_mutex};
+        const u64 gen_locked = samplers_gc_generation.load(std::memory_order_relaxed);
+        if (gen_locked == slot.gen) {
+            if (const auto it = samplers.find(slot.hash); it != samplers.end()) {
+                const u64 tick_locked = gc_tick_atomic.load(std::memory_order_relaxed);
+                sampler_lru_cache.Touch(it->second.lru_id, tick_locked);
+                slot.touched_tick = tick_locked;
+                slot.native = it->second.Native();
+                return slot.native;
+            }
+        }
+    }
+
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(std::bit_cast<u32>(extra_lod_bias)));
 
     std::scoped_lock lock{samplers_mutex};
+    const u64 tick_locked = gc_tick_atomic.load(std::memory_order_relaxed);
     const auto [it, new_sampler] = samplers.try_emplace(hash, device, sampler, border_color_base,
                                                         is_depth, extra_lod_bias);
     if (new_sampler) {
-        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
+        it.value().lru_id = sampler_lru_cache.Insert(hash, tick_locked);
     } else {
-        sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
+        sampler_lru_cache.Touch(it->second.lru_id, tick_locked);
     }
-
-    return it->second.Native();
+    const u64 native = it->second.Native();
+    slot = {
+        .cache_id = sampler_cache_id,
+        .raw0 = sampler.raw0,
+        .raw1 = sampler.raw1,
+        .extra_key = extra_key,
+        .hash = hash,
+        .native = native,
+        .gen = samplers_gc_generation.load(std::memory_order_relaxed),
+        .touched_tick = tick_locked,
+    };
+    return native;
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
@@ -1520,6 +1576,7 @@ void TextureCache::GarbageCollectSamplers() {
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
     };
+    bool erased = false;
     const auto clean_up = [&](u64 hash) {
         if (num_deletions == 0) {
             return true;
@@ -1532,6 +1589,7 @@ void TextureCache::GarbageCollectSamplers() {
         // switches, each of which brings a new sampler set (another LOD bias).
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
+        erased = true;
         return false;
     };
 
@@ -1543,6 +1601,9 @@ void TextureCache::GarbageCollectSamplers() {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
         sampler_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+    }
+    if (erased) {
+        samplers_gc_generation.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -1557,6 +1618,7 @@ void TextureCache::RunGarbageCollector() {
     ReportUploadHashStats();
     SCOPE_EXIT {
         ++gc_tick;
+        gc_tick_atomic.store(gc_tick, std::memory_order_release);
     };
 
     GarbageCollectImages();

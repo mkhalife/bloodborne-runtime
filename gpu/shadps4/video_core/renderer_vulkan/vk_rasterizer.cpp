@@ -3886,35 +3886,30 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     const u32 flags = u32(res.is_written) | u32(res.is_depth) << 1 | u32(res.is_array) << 2;
     // Two-way set associative: a frame binds a few thousand distinct T#s.
     auto* set = &image_desc_cache[(hash % (image_desc_cache.size() / 2)) * 2];
-    const auto matches = [&](const ImageDescCacheEntry& e) {
-        return e.flags == flags && e.sharp == key;
-    };
     const bool disabled = BbToggle::Disabled(BbToggle::ImageDescCache);
-    ImageDescCacheEntry* slot = nullptr;
-    if (!disabled && matches(set[0])) {
-        slot = &set[0];
-    } else if (!disabled && matches(set[1])) {
-        slot = &set[1];
-    } else {
-        // Replace the least recently used way that no binding of this call points at.
-        slot = set[0].last_use <= set[1].last_use ? &set[0] : &set[1];
-        if (slot->pinned == bind_epoch) {
-            slot = slot == &set[0] ? &set[1] : &set[0];
+    if (!disabled) {
+        for (int way = 0; way < 2; ++way) {
+            if (set[way].flags == flags && set[way].sharp == key) {
+                set[way].last_use = ++desc_use_counter;
+                return set[way];
+            }
         }
-        if (slot->pinned == bind_epoch) {
-            slot = &image_desc_overflow.emplace_back();
-        }
+    }
+    // Replace the least recently used way that no binding of this call points at.
+    ImageDescCacheEntry* slot = set[0].last_use <= set[1].last_use ? &set[0] : &set[1];
+    if (slot->pinned == bind_epoch) {
+        slot = slot == &set[0] ? &set[1] : &set[0];
+    }
+    if (slot->pinned == bind_epoch) {
+        slot = &image_desc_overflow.emplace_back();
     }
     slot->last_use = ++desc_use_counter;
     auto& entry = *slot;
-    if (entry.flags != flags || entry.sharp != key ||
-        BbToggle::Disabled(BbToggle::ImageDescCache)) {
-        entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
-        entry.sharp = key;
-        entry.flags = flags;
-        entry.found_generation = ~0ULL;
-        entry.view_memo = {};
-    }
+    entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
+    entry.sharp = key;
+    entry.flags = flags;
+    entry.found_generation = ~0ULL;
+    entry.view_memo = {};
     return entry;
 }
 

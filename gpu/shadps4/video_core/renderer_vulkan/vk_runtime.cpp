@@ -458,6 +458,13 @@ void Runtime::ImageBarriers(VideoCore::Image& image, vk::ImageLayout dst_layout,
         subres_range &&
         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);
     const bool partially_transited = !subresource_states.empty();
+    constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
+                                 vk::AccessFlagBits2::eShaderWrite |
+                                 vk::AccessFlagBits2::eMemoryWrite;
+    if (!needs_partial_transition && !partially_transited && last_state.layout == dst_layout &&
+        last_state.access_mask == dst_mask && !(last_state.access_mask & write_flags)) {
+        return;
+    }
 
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {
@@ -487,9 +494,6 @@ void Runtime::ImageBarriers(VideoCore::Image& image, vk::ImageLayout dst_layout,
                 ASSERT(subres_idx < subresource_states.size());
                 auto& state = subresource_states[subres_idx];
 
-                constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
-                                             vk::AccessFlagBits2::eShaderWrite |
-                                             vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
                 if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
@@ -520,15 +524,7 @@ void Runtime::ImageBarriers(VideoCore::Image& image, vk::ImageLayout dst_layout,
         if (!needs_partial_transition) {
             subresource_states.clear();
         }
-    } else { // Full resource transition
-        constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
-                                     vk::AccessFlagBits2::eShaderWrite |
-                                     vk::AccessFlagBits2::eMemoryWrite;
-        const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
-        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
-            return;
-        }
-
+    } else { // Full resource transition; the early return above handles unchanged read-only state.
         barriers.emplace_back(vk::ImageMemoryBarrier2{
             .srcStageMask = last_state.pl_stage,
             .srcAccessMask = last_state.access_mask,
