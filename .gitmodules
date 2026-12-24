@@ -9,8 +9,8 @@
 	url = https://github.com/Thealexbarney/LibAtrac9.git
 [submodule "recomp"]
 	path = recomp
-	url = https://github.com/bloodborne-native/bloodborne-recomp.git
+	url = ../bloodborne-recomp.git
 [submodule "bbcpu"]
 	path = bbcpu
-	url = https://github.com/bloodborne-native/bbcpu.git
+	url = ../bbcpu.git
 	branch = main
