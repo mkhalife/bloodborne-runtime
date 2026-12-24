@@ -93,7 +93,7 @@ struct Liverpool {
     void NotePendingFences(const auto& event);
     bool PendingFenceValue(VAddr address, u32& value);
     void NotePendingWrite(const struct PM4CmdWriteData& write_data, u32 num_bytes);
-    /// bbport: running checksum of graphics-register packets (see ApplyGraphicsRegisterPacket).
+    /// bbport: running checksum of graphics-register packets when TrackGfxRegChecksum() is true.
     u64 gfx_reg_checksum{};
     /// bbport: the translator's own PM4 decoder (gpu/cp) over `regs`, and what it tells.
     std::unique_ptr<BbCp::Decoder> cp_decoder;
@@ -103,9 +103,13 @@ struct Liverpool {
     static constexpr u64 NoSeq = ~0ull;
     u64 gfx_submit_seq{};
     static u64 HashRegisterPacket(u64 checksum, const u32* words, u32 count);
-    /// `dirty` (draw-preparation scanner) records the register blocks written.
+    /// bbport: whether any consumer reads gfx_reg_checksum (draw-preparation workers, or render
+    /// boundary observation).
+    bool TrackGfxRegChecksum() const noexcept;
+    /// `dirty` (draw-preparation scanner) records the register blocks written; `track_checksum`
+    /// must remain true for draw-preparation workers and scanners.
     static void ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header, u64& checksum,
-                                            RegDirty* dirty = nullptr);
+                                            RegDirty* dirty = nullptr, bool track_checksum = true);
 
 public:
     /// bbport BB_CP_DECODER=1 (opt-in; else shadPS4's packet walk): graphics command buffers

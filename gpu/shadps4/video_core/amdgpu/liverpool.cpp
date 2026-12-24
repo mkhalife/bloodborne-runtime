@@ -844,9 +844,9 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-// bbport: graphics-register effects of a type-3 packet. The GPU thread and the draw-preparation
-// workers both go through this function, and both fold every register-writing packet into a
-// running checksum: equal checksums at a draw mean equal register files.
+// bbport: graphics-register effects of a type-3 packet. Draw-preparation workers always fold
+// every register-writing packet into a running checksum; the GPU thread does so when
+// TrackGfxRegChecksum() is true. Equal checksums at a draw mean equal register files.
 u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
     for (u32 i = 0; i < count; ++i) {
         checksum = (checksum ^ words[i]) * 0x9E3779B97F4A7C15ull;
@@ -869,6 +869,11 @@ bool Liverpool::CpDecoderEnabled() {
     return enabled;
 }
 
+bool Liverpool::TrackGfxRegChecksum() const noexcept {
+    return (rasterizer && rasterizer->GetDrawPreparation().Enabled()) ||
+           BbRenderBoundary::Observing();
+}
+
 BbCp::Decoder& Liverpool::CpDecoder() {
     if (cp_decoder) {
         return *cp_decoder;
@@ -885,8 +890,10 @@ BbCp::Decoder& Liverpool::CpDecoder() {
             for (const auto& write : writes) {
                 self->pipe_dirty.Mark(write.index, write.count);
             }
-            self->gfx_reg_checksum =
-                HashRegisterPacket(self->gfx_reg_checksum, words.data(), u32(words.size()));
+            if (self->TrackGfxRegChecksum()) {
+                self->gfx_reg_checksum =
+                    HashRegisterPacket(self->gfx_reg_checksum, words.data(), u32(words.size()));
+            }
         }
     };
     auto observer = std::make_unique<Observer>();
@@ -904,7 +911,7 @@ BbCp::Decoder& Liverpool::CpDecoder() {
 }
 
 void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header, u64& checksum,
-                                             RegDirty* dirty) {
+                                             RegDirty* dirty, bool track_checksum) {
     const u32 count = header->type3.NumWords();
     const auto* payload = reinterpret_cast<const u32*>(header + 2);
     const auto mark = [&](u32 word, u32 words) {
@@ -1021,7 +1028,9 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     default:
         return;
     }
-    checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
+    if (track_checksum) {
+        checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
+    }
 }
 
 // bbport: BB_DCB_STATS=1 — structure of graphics command buffers (read-only scan, printed every
@@ -1408,6 +1417,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
+    const bool track_checksum = TrackGfxRegChecksum();
     if (draw_prep) {
         draw_prep->BeginSubmission(seq, regs, gfx_reg_checksum);
     }
@@ -1526,7 +1536,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             if (!cp_cursor) {
-                ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
+                ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty,
+                                            track_checksum);
             }
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
@@ -2565,9 +2576,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             header + 2, set_size);
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
-                gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
-                                                      reinterpret_cast<const u32*>(header),
-                                                      header->type3.NumWords() + 1);
+                if (TrackGfxRegChecksum()) {
+                    gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
+                                                          reinterpret_cast<const u32*>(header),
+                                                          header->type3.NumWords() + 1);
+                }
             }
             break;
         }
