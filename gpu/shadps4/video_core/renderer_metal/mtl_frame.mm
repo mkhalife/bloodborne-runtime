@@ -51,8 +51,12 @@ std::mutex scratch_pool_mutex;
 std::vector<id<MTLBuffer>> scratch_pool; ///< 8 MiB scratch buffers the GPU is done with
 
 std::mutex maps_mutex;
+std::shared_mutex samplers_mutex;
 std::unordered_map<VkSampler, id<MTLSamplerState>> samplers;
+std::atomic<u64> samplers_generation{0};
+std::shared_mutex views_mutex;
 std::unordered_map<VkImageView, id<MTLTexture>> views;
+std::atomic<u64> views_generation{0};
 /// What each image view shows (for attachments: Metal renders into the image's own texture, the
 /// exported view texture may lack render-target usage).
 struct ViewInfo {
@@ -170,19 +174,65 @@ id<MTLTexture> ExportTexture(VkImage image, VkImageView view) {
     return texture.mtlTexture;
 }
 
+inline size_t HandleHashSlot(uintptr_t handle, size_t shift) noexcept {
+    return ((handle ^ (handle >> 16)) * 0x9e3779b97f4a7c15ull) >> shift;
+}
+
+id<MTLSamplerState> SamplerOf(VkSampler sampler) {
+    if (!sampler) {
+        return nil;
+    }
+    struct Entry {
+        VkSampler key{};
+        __unsafe_unretained id<MTLSamplerState> val{};
+        u64 gen{~0ull};
+    };
+    thread_local std::array<Entry, 16> cache{};
+    const u64 gen = samplers_generation.load(std::memory_order_acquire);
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(sampler), 60)];
+    if (slot.key == sampler && slot.gen == gen) {
+        return slot.val;
+    }
+    std::shared_lock lock{samplers_mutex};
+    const auto it = samplers.find(sampler);
+    id<MTLSamplerState> state = it == samplers.end() ? nil : it->second;
+    if (state) {
+        slot = {sampler, state, gen};
+    }
+    return state;
+}
+
 id<MTLTexture> TextureOfView(VkImageView view) {
     if (!view) {
         return nil;
     }
+    struct Entry {
+        VkImageView key{};
+        __unsafe_unretained id<MTLTexture> val{};
+        u64 gen{~0ull};
+    };
+    thread_local std::array<Entry, 64> cache{};
+    const u64 gen = views_generation.load(std::memory_order_acquire);
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 58)];
+    if (slot.key == view && slot.gen == gen) {
+        return slot.val;
+    }
     {
-        std::scoped_lock lock{maps_mutex};
+        std::shared_lock lock{views_mutex};
         if (auto it = views.find(view); it != views.end()) {
+            slot = {view, it->second, gen};
             return it->second;
         }
     }
     id<MTLTexture> texture = ExportTexture(VK_NULL_HANDLE, view);
-    std::scoped_lock lock{maps_mutex};
-    views[view] = texture;
+    if (texture) {
+        std::unique_lock lock{views_mutex};
+        const auto [it, inserted] = views.try_emplace(view, texture);
+        if (!inserted) {
+            return it->second;
+        }
+        slot = {view, texture, gen};
+    }
     return texture;
 }
 
@@ -359,6 +409,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
         }
         [o.compute endEncoding];
         o.compute = nil;
+        o.compute_cache = {};
     }
     if (o.blit) {
         if (Fenced()) {
@@ -395,6 +446,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder(Owned& o) {
     }
     EndEncoders(o);
     o.compute = [o.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    o.compute_cache = {};
     o.compute_address_gen = address_generation.load(std::memory_order_acquire);
     UseAddressBuffers(o.compute, false);
     if (Fenced()) {
@@ -419,10 +471,11 @@ id<MTLBlitCommandEncoder> BlitEncoder(Owned& o) {
 
 enum class Stage { Vertex, Fragment, Compute };
 
-void SetBuffer(Owned& o, Stage stage, id<MTLBuffer> buffer, u64 offset, u32 index) {
+void SetBuffer(Owned& o, Stage stage, __unsafe_unretained id<MTLBuffer> buffer, u64 offset,
+               u32 index) {
+    const void* object = (__bridge void*)buffer;
     if (stage != Stage::Compute && index < o.cache.buffers[0].size()) {
         auto& slot = o.cache.buffers[stage == Stage::Fragment][index];
-        const void* object = (__bridge void*)buffer;
         if (slot.object == object) {
             if (slot.offset == offset) {
                 return;
@@ -435,7 +488,18 @@ void SetBuffer(Owned& o, Stage stage, id<MTLBuffer> buffer, u64 offset, u32 inde
             }
             return;
         }
-        slot = {(__bridge void*)buffer, offset};
+        slot = {const_cast<void*>(object), offset};
+    } else if (stage == Stage::Compute && index < o.compute_cache.buffers.size()) {
+        auto& slot = o.compute_cache.buffers[index];
+        if (slot.object == object) {
+            if (slot.offset == offset) {
+                return;
+            }
+            slot.offset = offset;
+            [o.compute setBufferOffset:offset atIndex:index];
+            return;
+        }
+        slot = {const_cast<void*>(object), offset};
     }
     switch (stage) {
     case Stage::Vertex:
@@ -453,6 +517,8 @@ void SetBuffer(Owned& o, Stage stage, id<MTLBuffer> buffer, u64 offset, u32 inde
 void SetBytes(Owned& o, Stage stage, const void* bytes, u64 length, u32 index) {
     if (stage != Stage::Compute && index < o.cache.buffers[0].size()) {
         o.cache.buffers[stage == Stage::Fragment][index] = {}; // bytes replace the buffer
+    } else if (stage == Stage::Compute && index < o.compute_cache.buffers.size()) {
+        o.compute_cache.buffers[index] = {};
     }
     switch (stage) {
     case Stage::Vertex:
@@ -467,13 +533,20 @@ void SetBytes(Owned& o, Stage stage, const void* bytes, u64 length, u32 index) {
     }
 }
 
-void SetTexture(Owned& o, Stage stage, id<MTLTexture> texture, u32 index) {
+void SetTexture(Owned& o, Stage stage, __unsafe_unretained id<MTLTexture> texture, u32 index) {
+    const void* object = (__bridge void*)texture;
     if (stage != Stage::Compute && index < o.cache.textures[0].size()) {
         void*& slot = o.cache.textures[stage == Stage::Fragment][index];
-        if (slot == (__bridge void*)texture) {
+        if (slot == object) {
             return;
         }
-        slot = (__bridge void*)texture;
+        slot = const_cast<void*>(object);
+    } else if (stage == Stage::Compute && index < o.compute_cache.textures.size()) {
+        void*& slot = o.compute_cache.textures[index];
+        if (slot == object) {
+            return;
+        }
+        slot = const_cast<void*>(object);
     }
     switch (stage) {
     case Stage::Vertex:
@@ -488,13 +561,20 @@ void SetTexture(Owned& o, Stage stage, id<MTLTexture> texture, u32 index) {
     }
 }
 
-void SetSampler(Owned& o, Stage stage, id<MTLSamplerState> sampler, u32 index) {
+void SetSampler(Owned& o, Stage stage, __unsafe_unretained id<MTLSamplerState> sampler, u32 index) {
+    const void* object = (__bridge void*)sampler;
     if (stage != Stage::Compute && index < o.cache.samplers[0].size()) {
         void*& slot = o.cache.samplers[stage == Stage::Fragment][index];
-        if (slot == (__bridge void*)sampler) {
+        if (slot == object) {
             return;
         }
-        slot = (__bridge void*)sampler;
+        slot = const_cast<void*>(object);
+    } else if (stage == Stage::Compute && index < o.compute_cache.samplers.size()) {
+        void*& slot = o.compute_cache.samplers[index];
+        if (slot == object) {
+            return;
+        }
+        slot = const_cast<void*>(object);
     }
     switch (stage) {
     case Stage::Vertex:
@@ -522,34 +602,38 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
         if (b.kind == Kind::PushConstants) {
             continue;
         }
-        const auto found = bindings.find((b.set << 16) | b.binding);
-        const Binding* binding = found == bindings.end() ? nullptr : &found->second;
+        const Binding* binding = bindings.find_ptr((b.set << 16) | b.binding);
         for (u32 e = 0; e < b.count; ++e) {
             const Bound* bound =
                 binding && e < binding->elements.size() ? &binding->elements[e] : nullptr;
             const u32 slot = b.msl_index + e;
             switch (b.kind) {
-            case Kind::Buffer:
-                if (bound && bound->buffer) {
-                    SetBuffer(o, stage, bound->buffer, bound->offset, slot);
-                    if (slot < sizes.size()) {
-                        sizes[slot] = u32(std::min<u64>(bound->size, 0xffffffffu));
-                    }
-                } else {
-                    SetBuffer(o, stage, null_buffer, 0, slot);
-                    if (slot < sizes.size()) {
-                        sizes[slot] = u32(null_buffer.length);
-                    }
+            case Kind::Buffer: {
+                __unsafe_unretained id<MTLBuffer> buf =
+                    bound && bound->buffer ? bound->buffer : null_buffer;
+                const u64 off = bound && bound->buffer ? bound->offset : 0;
+                SetBuffer(o, stage, buf, off, slot);
+                if (slot < sizes.size()) {
+                    sizes[slot] = bound && bound->buffer
+                                      ? u32(std::min<u64>(bound->size, 0xffffffffu))
+                                      : u32(null_buffer.length);
                 }
                 break;
+            }
             case Kind::Texture:
             case Kind::StorageTexture:
-            case Kind::TexelBuffer:
-                SetTexture(o, stage, bound && bound->texture ? bound->texture : null_texture, slot);
+            case Kind::TexelBuffer: {
+                __unsafe_unretained id<MTLTexture> tex =
+                    bound && bound->texture ? bound->texture : null_texture;
+                SetTexture(o, stage, tex, slot);
                 break;
-            case Kind::Sampler:
-                SetSampler(o, stage, bound && bound->sampler ? bound->sampler : null_sampler, slot);
+            }
+            case Kind::Sampler: {
+                __unsafe_unretained id<MTLSamplerState> samp =
+                    bound && bound->sampler ? bound->sampler : null_sampler;
+                SetSampler(o, stage, samp, slot);
                 break;
+            }
             default:
                 break;
             }
@@ -909,6 +993,7 @@ void EndEncoders(Owned& o) {
         }
         [o.compute endEncoding];
         o.compute = nil;
+        o.compute_cache = {};
     }
     if (o.blit) {
         if (Fenced()) {
@@ -990,12 +1075,14 @@ void SamplerCreated(VkSampler sampler, const VkSamplerCreateInfo* info) {
         Log("sampler LOD bias is not applied (Metal samplers have none)");
     }
     id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:d];
-    std::scoped_lock lock{maps_mutex};
+    std::unique_lock lock{samplers_mutex};
+    samplers_generation.fetch_add(1, std::memory_order_release);
     samplers[sampler] = state;
 }
 
 void SamplerDestroyed(VkSampler sampler) {
-    std::scoped_lock lock{maps_mutex};
+    std::unique_lock lock{samplers_mutex};
+    samplers_generation.fetch_add(1, std::memory_order_release);
     samplers.erase(sampler);
 }
 
@@ -1003,7 +1090,11 @@ void SamplerDestroyed(VkSampler sampler) {
 /// game uses them (drawn into, sampled, written) is logged once per use and format, to choose
 /// their Metal replacement (a render pass's depth plane, or a copy of the slice).
 std::unordered_set<VkImageView> slice_views;
+std::atomic<size_t> slice_views_count{0};
 void NoteSliceView(VkImageView view, const char* use) {
+    if (slice_views_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     VkFormat format{};
     u32 layer = 0;
     {
@@ -1029,9 +1120,14 @@ void ImageViewCreated(VkImageView view, const VkImageViewCreateInfo* info) {
     const bool flat_view = info->viewType == VK_IMAGE_VIEW_TYPE_2D ||
                            info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     id<MTLTexture> image = flat_view ? TextureOfImage(info->image) : nil;
+    {
+        std::unique_lock vlock{views_mutex};
+        if (views.erase(view)) {
+            views_generation.fetch_add(1, std::memory_order_release);
+        }
+    }
     std::scoped_lock lock{maps_mutex};
     view_infos[view] = {info->image, info->format, info->subresourceRange};
-    views.erase(view);
     {
         // Which views MoltenVK still makes (images Metal does not make), once per kind.
         static std::set<std::pair<int, int>> kinds;
@@ -1047,13 +1143,20 @@ void ImageViewCreated(VkImageView view, const VkImageViewCreateInfo* info) {
     } else {
         slice_views.erase(view);
     }
+    slice_views_count.store(slice_views.size(), std::memory_order_release);
 }
 
 void ImageViewDestroyed(VkImageView view) {
+    {
+        std::unique_lock vlock{views_mutex};
+        if (views.erase(view)) {
+            views_generation.fetch_add(1, std::memory_order_release);
+        }
+    }
     std::scoped_lock lock{maps_mutex};
-    views.erase(view);
     view_infos.erase(view);
     slice_views.erase(view);
+    slice_views_count.store(slice_views.size(), std::memory_order_release);
 }
 
 void ImageMade(VkImage image, id<MTLTexture> texture) {
@@ -1171,8 +1274,12 @@ bool MakeView(VkImageView view, const VkImageViewCreateInfo* info) {
     if (!texture) {
         return false;
     }
+    {
+        std::unique_lock vlock{views_mutex};
+        views_generation.fetch_add(1, std::memory_order_release);
+        views[view] = texture;
+    }
     std::scoped_lock lock{maps_mutex};
-    views[view] = texture;
     view_infos[view] = {info->image, info->format, range};
     return true;
 }
@@ -1427,7 +1534,7 @@ void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline) {
 
 namespace {
 /// The Metal objects of one descriptor write, into `elements` (grown as needed).
-void DecodeWrite(const VkWriteDescriptorSet& write, std::vector<Bound>& elements);
+void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements);
 std::mutex sets_mutex;
 std::unordered_map<VkDescriptorSet, BindingMap> descriptor_sets;
 } // namespace
@@ -1449,9 +1556,9 @@ void BindDescriptorSets(Owned& o, VkPipelineBindPoint point, u32 first_set, u32 
         if (it == descriptor_sets.end()) {
             continue;
         }
-        for (const auto& [binding, contents] : it->second) {
+        it->second.for_each([&](u32 binding, const Binding& contents) {
             bindings[((first_set + i) << 16) | binding] = contents;
-        }
+        });
     }
 }
 
@@ -1465,52 +1572,82 @@ void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
 }
 
 namespace {
-void DecodeWrite(const VkWriteDescriptorSet& write, std::vector<Bound>& elements) {
-    {
-        if (elements.size() < write.dstArrayElement + write.descriptorCount) {
-            elements.resize(write.dstArrayElement + write.descriptorCount);
-        }
-        for (u32 i = 0; i < write.descriptorCount; ++i) {
-            Bound& b = elements[write.dstArrayElement + i];
-            b = {};
-            switch (write.descriptorType) {
-            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
-                const VkDescriptorBufferInfo& info = write.pBufferInfo[i];
-                const BufferRef ref = ResolveBuffer(info.buffer);
+void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
+    if (elements.size() < write.dstArrayElement + write.descriptorCount) {
+        elements.resize(write.dstArrayElement + write.descriptorCount);
+    }
+    for (u32 i = 0; i < write.descriptorCount; ++i) {
+        Bound& b = elements[write.dstArrayElement + i];
+        switch (write.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
+            const VkDescriptorBufferInfo& info = write.pBufferInfo[i];
+            const BufferRef ref = ResolveBuffer(info.buffer);
+            if ((__bridge void*)b.buffer != (__bridge void*)ref.buffer) {
                 b.buffer = ref.buffer;
-                b.offset = ref.offset + info.offset;
-                b.size = info.range == VK_WHOLE_SIZE && ref.buffer
-                             ? ref.buffer.length - b.offset
-                             : info.range;
-                break;
             }
-            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-                NoteSliceView(write.pImageInfo[i].imageView,
-                              write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                  ? "written or read as a storage image"
-                                  : "sampled");
-                b.texture = TextureOfView(write.pImageInfo[i].imageView);
-                break;
-            case VK_DESCRIPTOR_TYPE_SAMPLER: {
-                std::scoped_lock lock{maps_mutex};
-                auto it = samplers.find(write.pImageInfo[i].sampler);
-                b.sampler = it == samplers.end() ? nil : it->second;
-                break;
+            b.offset = ref.offset + info.offset;
+            b.size = info.range == VK_WHOLE_SIZE && ref.buffer
+                         ? ref.buffer.length - b.offset
+                         : info.range;
+            if (b.texture) {
+                b.texture = nil;
             }
-            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
-                NoteSliceView(write.pImageInfo[i].imageView, "sampled");
-                b.texture = TextureOfView(write.pImageInfo[i].imageView);
-                std::scoped_lock lock{maps_mutex};
-                auto it = samplers.find(write.pImageInfo[i].sampler);
-                b.sampler = it == samplers.end() ? nil : it->second;
-                break;
+            if (b.sampler) {
+                b.sampler = nil;
             }
-            default:
-                Log("a descriptor type the Metal path does not bind yet");
-                break;
+            break;
+        }
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+            NoteSliceView(write.pImageInfo[i].imageView,
+                          write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                              ? "written or read as a storage image"
+                              : "sampled");
+            __unsafe_unretained id<MTLTexture> tex = TextureOfView(write.pImageInfo[i].imageView);
+            if ((__bridge void*)b.texture != (__bridge void*)tex) {
+                b.texture = tex;
             }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            if (b.sampler) {
+                b.sampler = nil;
+            }
+            break;
+        }
+        case VK_DESCRIPTOR_TYPE_SAMPLER: {
+            __unsafe_unretained id<MTLSamplerState> samp = SamplerOf(write.pImageInfo[i].sampler);
+            if ((__bridge void*)b.sampler != (__bridge void*)samp) {
+                b.sampler = samp;
+            }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            if (b.texture) {
+                b.texture = nil;
+            }
+            break;
+        }
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+            NoteSliceView(write.pImageInfo[i].imageView, "sampled");
+            __unsafe_unretained id<MTLTexture> tex = TextureOfView(write.pImageInfo[i].imageView);
+            __unsafe_unretained id<MTLSamplerState> samp = SamplerOf(write.pImageInfo[i].sampler);
+            if ((__bridge void*)b.texture != (__bridge void*)tex) {
+                b.texture = tex;
+            }
+            if ((__bridge void*)b.sampler != (__bridge void*)samp) {
+                b.sampler = samp;
+            }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            break;
+        }
+        default:
+            b = {};
+            Log("a descriptor type the Metal path does not bind yet");
+            break;
         }
     }
 }
@@ -1689,11 +1826,13 @@ void TessellatedDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 ver
     const auto plan = Metal::Tessellation::PlanScratch(tess, patches);
     const auto [scratch, scratch_offset] = Scratch(o, plan.total);
     const auto bind = [&](const Metal::CompiledShader& shader) {
+        o.compute_cache = {};
         BindStage(o, Stage::Compute, &shader, o.graphics_bindings);
     };
     Metal::Tessellation::EncodeKernels((__bridge void*)enc, tess, params,
                                        std::span{bindings.data(), num_bindings},
                                        (__bridge void*)scratch, scratch_offset, plan, bind, bind);
+    o.compute_cache = {};
     // Step 3 waits for the end of the run of tessellated draws (FlushPending): the kernels of
     // the whole run share one compute pass and the patch draws one reopened render pass.
     PendingPatch pending;
@@ -1753,6 +1892,7 @@ void GeometryDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex
     }
     id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
     const auto bind = [&](const Metal::CompiledShader& shader) {
+        o.compute_cache = {};
         BindStage(o, Stage::Compute, &shader, o.graphics_bindings);
     };
     struct Chunk {
@@ -1779,6 +1919,7 @@ void GeometryDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex
                                        std::span{bindings.data(), num_bindings},
                                        (__bridge void*)chunk.buffer, chunk.offset, chunk.plan,
                                        bind, bind);
+        o.compute_cache = {};
         chunks.push_back(chunk);
     }
     if (!PrepareDraw(o)) {
@@ -1936,7 +2077,10 @@ void Dispatch(Owned& o, u32 x, u32 y, u32 z) {
         return;
     }
     id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
+    if (o.compute_cache.pipeline != p->state) {
+        o.compute_cache.pipeline = p->state;
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
+    }
     BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
     [enc dispatchThreadgroups:MTLSizeMake(x, y, z)
         threadsPerThreadgroup:MTLSizeMake(p->threads_per_group[0], p->threads_per_group[1],
@@ -1952,7 +2096,10 @@ void DispatchIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset) {
         return;
     }
     id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
+    if (o.compute_cache.pipeline != p->state) {
+        o.compute_cache.pipeline = p->state;
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
+    }
     BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
     [enc dispatchThreadgroupsWithIndirectBuffer:ref.buffer
                            indirectBufferOffset:ref.offset + offset
@@ -1967,8 +2114,8 @@ void DispatchIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset) {
 // open runs as one vectorised compute dispatch in it (serial, so ordered with the dispatches
 // around it) instead of ending it for a blit encoder: each compute -> blit -> compute switch
 // left the GPU idle between encoders. 16 or 4 bytes per thread when aligned, else bytes;
-// overlapping regions and pending tessellation draws keep the blit. Compute bindings are never
-// cached: the next game dispatch rebinds everything.
+// overlapping regions and pending tessellation draws keep the blit. Resets o.compute_cache before
+// binding so subsequent dispatches do not reuse stale cached state.
 static bool BufferAsCompute(Owned& o, id<MTLBuffer> src, u64 src_base,
                             id<MTLBuffer> dst, u64 dst_base, u32 count,
                             const VkBufferCopy* regions, u8 fill) {
@@ -2065,6 +2212,7 @@ kernel void buffer_vectors(device const uchar* src [[buffer(0)]],
         if (!pipeline) std::printf("Metal buffer kernel: %s\n", error.localizedDescription.UTF8String);
     });
     if (!pipeline) return false;
+    o.compute_cache = {};
     if (src) [o.compute useResource:src usage:MTLResourceUsageRead];
     [o.compute useResource:dst usage:src == dst ? MTLResourceUsageRead | MTLResourceUsageWrite
                                                : MTLResourceUsageWrite];

@@ -17,6 +17,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -45,48 +46,133 @@ struct Bound {
     id<MTLSamplerState> sampler;
 };
 
+using BindingElements = boost::container::small_vector<Bound, 1>;
+
 struct Binding {
-    std::vector<Bound> elements; ///< array elements
+    BindingElements elements; ///< array elements
 };
 
-/// Flat small-buffer map for descriptor bindings by (set << 16 | binding).
+/// Descriptor bindings keyed by (set << 16 | binding). O(1) slots cover set-0 bindings 0..31
+/// (fragment, and compute which skips EnterStage) and 768..799 (vertex: SwStage::Vertex=3 in
+/// runtime_info.h with stride 256 in bindings.h); higher bindings, other stages, and sets > 0
+/// fall back to `extra`.
 struct BindingMap {
+    static constexpr u32 kFastCount = 32;
+    static constexpr u32 kVertexBase = 3 * 256;
+    static constexpr u32 kFastSlots = kFastCount * 2;
     using Entry = std::pair<u32, Binding>;
-    using Storage = boost::container::small_vector<Entry, 32>;
-    Storage entries;
+    using ExtraStorage = boost::container::small_vector<Entry, 32>;
+
+    std::array<Binding, kFastSlots> fast{};
+    u64 fast_mask{0};
+    ExtraStorage extra;
+
+    static constexpr int FastIndex(u32 key) noexcept {
+        if (key < kFastCount) {
+            return int(key);
+        }
+        if (key >= kVertexBase && key < kVertexBase + kFastCount) {
+            return int(kFastCount + (key - kVertexBase));
+        }
+        return -1;
+    }
+    static constexpr u32 KeyOfIndex(u32 i) noexcept {
+        return i < kFastCount ? i : kVertexBase + (i - kFastCount);
+    }
+
+    BindingMap() = default;
+    BindingMap(const BindingMap& other) : fast_mask(other.fast_mask), extra(other.extra) {
+        CopyActive(other.fast, fast_mask);
+    }
+    BindingMap(BindingMap&& other) noexcept
+        : fast_mask(other.fast_mask), extra(std::move(other.extra)) {
+        MoveActive(other.fast, fast_mask);
+        other.fast_mask = 0;
+    }
+    BindingMap& operator=(const BindingMap& other) {
+        if (this == &other) {
+            return *this;
+        }
+        ClearBits(fast_mask & ~other.fast_mask);
+        CopyActive(other.fast, other.fast_mask);
+        fast_mask = other.fast_mask;
+        extra = other.extra;
+        return *this;
+    }
+    BindingMap& operator=(BindingMap&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        ClearBits(fast_mask & ~other.fast_mask);
+        MoveActive(other.fast, other.fast_mask);
+        fast_mask = other.fast_mask;
+        other.fast_mask = 0;
+        extra = std::move(other.extra);
+        return *this;
+    }
 
     Binding& operator[](u32 key) {
-        for (auto& [k, v] : entries) {
+        const int idx = FastIndex(key);
+        if (idx >= 0) {
+            fast_mask |= (1ull << idx);
+            return fast[u32(idx)];
+        }
+        for (auto& [k, v] : extra) {
             if (k == key) {
                 return v;
             }
         }
-        entries.emplace_back(key, Binding{});
-        return entries.back().second;
+        extra.emplace_back(key, Binding{});
+        return extra.back().second;
     }
-    Storage::iterator find(u32 key) {
-        for (auto it = entries.begin(); it != entries.end(); ++it) {
-            if (it->first == key) {
-                return it;
+    const Binding* find_ptr(u32 key) const {
+        const int idx = FastIndex(key);
+        if (idx >= 0) {
+            return (fast_mask & (1ull << idx)) ? &fast[u32(idx)] : nullptr;
+        }
+        for (const auto& [k, v] : extra) {
+            if (k == key) {
+                return &v;
             }
         }
-        return entries.end();
+        return nullptr;
     }
-    Storage::const_iterator find(u32 key) const {
-        for (auto it = entries.begin(); it != entries.end(); ++it) {
-            if (it->first == key) {
-                return it;
-            }
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (u64 m = fast_mask; m; m &= m - 1) {
+            const u32 i = u32(std::countr_zero(m));
+            fn(KeyOfIndex(i), fast[i]);
         }
-        return entries.end();
+        for (const auto& [k, v] : extra) {
+            fn(k, v);
+        }
     }
-    Storage::iterator begin() { return entries.begin(); }
-    Storage::iterator end() { return entries.end(); }
-    Storage::const_iterator begin() const { return entries.begin(); }
-    Storage::const_iterator end() const { return entries.end(); }
-    void clear() { entries.clear(); }
-    bool empty() const { return entries.empty(); }
-    size_t size() const { return entries.size(); }
+    void clear() {
+        ClearBits(fast_mask);
+        fast_mask = 0;
+        extra.clear();
+    }
+    bool empty() const { return fast_mask == 0 && extra.empty(); }
+    size_t size() const { return size_t(std::popcount(fast_mask)) + extra.size(); }
+
+private:
+    void CopyActive(const std::array<Binding, kFastSlots>& src, u64 mask) {
+        for (u64 m = mask; m; m &= m - 1) {
+            const u32 i = u32(std::countr_zero(m));
+            fast[i] = src[i];
+        }
+    }
+    void MoveActive(std::array<Binding, kFastSlots>& src, u64 mask) {
+        for (u64 m = mask; m; m &= m - 1) {
+            const u32 i = u32(std::countr_zero(m));
+            fast[i] = std::move(src[i]);
+        }
+    }
+    void ClearBits(u64 mask) {
+        for (u64 m = mask; m; m &= m - 1) {
+            fast[u32(std::countr_zero(m))].elements.clear();
+        }
+    }
 };
 
 struct PendingPatch;
@@ -109,6 +195,14 @@ struct EncoderCache {
     std::array<void*, 16> samplers[2]{};
 };
 
+/// What the open compute encoder already has (set only on change; reset per encoder or direct encode).
+struct ComputeCache {
+    void* pipeline{};
+    std::array<EncoderCache::Slot, 31> buffers{};
+    std::array<void*, 32> textures{};
+    std::array<void*, 16> samplers{};
+};
+
 /// What the frame encoder keeps for one owned command buffer.
 struct Owned {
     id<MTLCommandBuffer> cmd; ///< unretained references: the Vulkan objects keep resources alive
@@ -119,6 +213,7 @@ struct Owned {
     id<MTLRenderCommandEncoder> render;
     EncoderCache cache; ///< of `render`
     id<MTLComputeCommandEncoder> compute;
+    ComputeCache compute_cache; ///< of `compute`
     id<MTLBlitCommandEncoder> blit;
     u32 render_address_gen{0};  ///< address_generation last declared on `render`
     u32 compute_address_gen{0}; ///< address_generation last declared on `compute`
