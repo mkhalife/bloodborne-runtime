@@ -20,6 +20,7 @@
 #include "common/types.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
+#include "bbport_pacer_wait.h"
 #include "bbport_settings.h"
 #include "cpu/bbcpu.h"
 #include "platform.h"
@@ -252,14 +253,6 @@ bool HookPacerMode() {
 }
 
 namespace {
-constexpr int64_t kMaxPacerWaitUs = 250000; ///< cap wait against extreme deltas or clock steps
-constexpr int64_t kMinPacerSleepNs = 50000; ///< skip sub-50 us sleeps to avoid wake thrashing
-#ifdef __APPLE__
-constexpr int64_t kCoarseWakeLeadNs = 1500000;  ///< stage 1 wakes 1.5 ms before the spin window
-constexpr int64_t kCoarseWakeSlackNs = 500000;  ///< minimum sleep duration for stage 1
-constexpr int64_t kCoarseWakeThreshNs = kCoarseWakeLeadNs + kCoarseWakeSlackNs;
-#endif
-
 void CpuRelax() {
 #if defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
@@ -275,19 +268,13 @@ int64_t WallUs() {
 }
 
 #ifdef __APPLE__
-uint64_t NsToTicks(int64_t ns) {
-    if (ns <= 0) {
-        return 0;
-    }
+uint64_t AppleNsToTicks(int64_t ns) {
     static const mach_timebase_info_data_t tb = [] {
         mach_timebase_info_data_t t{1, 1};
         mach_timebase_info(&t);
-        if (t.numer == 0) {
-            t = {1, 1};
-        }
         return t;
     }();
-    return uint64_t((__int128(ns) * __int128(tb.denom)) / __int128(tb.numer));
+    return NsToTicks(ns, tb.numer, tb.denom);
 }
 #else
 int64_t MonoNs() {
@@ -303,20 +290,13 @@ int64_t MonoNs() {
 /// (two-stage mach_wait_until on Apple, CLOCK_MONOTONIC nanosleep elsewhere) until the final
 /// BB_PACER_SPIN_US microseconds, then stores the wall clock in [pacer + 0x28].
 void PS4_SYSV_ABI PacerWait(u64 pacer, float remaining_sec, float target_sec) {
+    // Return early so [pacer + 0x28] stays untouched when there is no valid remaining wait.
     if (!(remaining_sec > 0.0f) || !std::isfinite(remaining_sec)) {
         return;
     }
     int64_t wall_us = WallUs();
-    int64_t wait_us = int64_t(std::min(remaining_sec, float(kMaxPacerWaitUs) / 1000000.0f) * 1000000.0f);
-    if (target_sec > 0.0f && std::isfinite(target_sec) &&
-        target_sec <= float(kMaxPacerWaitUs) / 1000000.0f) {
-        // Compute remaining time from the pacer's frame start timestamp to avoid per-frame drift.
-        const int64_t start_us = *reinterpret_cast<const int64_t*>(pacer + 0x20);
-        if (wall_us >= start_us) {
-            const int64_t target_deadline = start_us + int64_t(target_sec * 1000000.0f);
-            wait_us = std::min<int64_t>(target_deadline - wall_us, kMaxPacerWaitUs);
-        }
-    }
+    const int64_t start_us = *reinterpret_cast<const int64_t*>(pacer + 0x20);
+    const int64_t wait_us = ComputePacerWaitUs(wall_us, start_us, remaining_sec, target_sec);
     static const int64_t spin_ns = [] {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         // Wider default on iOS to absorb timer wakeup jitter before the 60 Hz flip slot.
@@ -331,40 +311,21 @@ void PS4_SYSV_ABI PacerWait(u64 pacer, float remaining_sec, float target_sec) {
     }();
     if (wait_us > 0) {
 #ifdef __APPLE__
-        const uint64_t deadline_ticks = mach_absolute_time() + NsToTicks(wait_us * 1000LL);
-        const uint64_t spin_ticks = NsToTicks(spin_ns);
-        const uint64_t min_sleep_ticks = NsToTicks(kMinPacerSleepNs);
-        const uint64_t coarse_ticks = NsToTicks(spin_ns + kCoarseWakeLeadNs);
-        const uint64_t coarse_thresh_ticks = NsToTicks(spin_ns + kCoarseWakeThreshNs);
-        for (;;) {
-            const uint64_t now = mach_absolute_time();
-            if (now >= deadline_ticks) {
-                break;
-            }
-            const uint64_t rem = deadline_ticks - now;
-            if (rem > coarse_thresh_ticks) {
-                mach_wait_until(deadline_ticks - coarse_ticks);
-            } else if (rem > spin_ticks + min_sleep_ticks) {
-                mach_wait_until(deadline_ticks - spin_ticks);
-            } else {
-                CpuRelax();
-            }
-        }
+        const uint64_t deadline_ticks = mach_absolute_time() + AppleNsToTicks(wait_us * 1000LL);
+        RunTwoStageWait(
+            deadline_ticks, AppleNsToTicks(spin_ns), AppleNsToTicks(kMinPacerSleepNs),
+            AppleNsToTicks(kCoarseWakeLeadNs), AppleNsToTicks(kCoarseWakeThreshNs),
+            [] { return mach_absolute_time(); },
+            [](uint64_t target) { mach_wait_until(target); }, CpuRelax);
 #else
         const int64_t deadline_ns = MonoNs() + wait_us * 1000LL;
-        for (;;) {
-            const int64_t rem_ns = deadline_ns - MonoNs();
-            if (rem_ns <= 0) {
-                break;
-            }
-            if (rem_ns > spin_ns + kMinPacerSleepNs) {
-                const int64_t sleep_ns = rem_ns - spin_ns;
+        RunSingleStageWait(
+            deadline_ns, spin_ns, kMinPacerSleepNs, [] { return MonoNs(); },
+            [](int64_t sleep_ns) {
                 timespec req{time_t(sleep_ns / 1000000000LL), long(sleep_ns % 1000000000LL)};
                 nanosleep(&req, nullptr);
-            } else {
-                CpuRelax();
-            }
-        }
+            },
+            CpuRelax);
 #endif
         wall_us = WallUs();
     }
