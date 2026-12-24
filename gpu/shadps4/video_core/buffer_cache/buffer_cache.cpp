@@ -806,7 +806,7 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
         // BB_VK_RECORD_THREAD=0 (issue #39).
         item.run(item);
     } else if (!BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
-        device.Recorder().RecordHostCopy([item] { item.run(item); });
+        device.Recorder().RecordHostCopy(item);
     } else {
         BbCopy::QueueCopy(item);
     }

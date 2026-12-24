@@ -2,6 +2,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "bbport_copy.h"
 #include "video_core/renderer_backend/pipeline.h"
 #include "video_core/renderer_vulkan/vk_backend_device.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
@@ -229,8 +230,8 @@ void CommandRecorder::CollectCompleted() {
     scheduler.PopPendingOperations();
 }
 
-void CommandRecorder::RecordHostCopy(Common::UniqueFunction<void>&& copy) {
-    scheduler.RecordHostCopy([copy = std::move(copy)] { copy(); });
+void CommandRecorder::RecordHostCopy(const BbCopy::Item& item) {
+    scheduler.RecordHostCopy([item] { item.run(item); });
 }
 
 void CommandRecorder::NoteHostCopySource(u64 address, u64 size) {

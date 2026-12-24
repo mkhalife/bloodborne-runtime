@@ -15,6 +15,10 @@
 #include "video_core/renderer_backend/pass.h"
 #include "video_core/renderer_backend/resource.h"
 
+namespace BbCopy {
+struct Item;
+}
+
 namespace VideoCore::Backend {
 
 struct PipelineAllocation;
@@ -225,7 +229,7 @@ public:
     /// Copies from guest memory the CPU makes in stream order (the recording threads): `copy`
     /// runs there; NoteHostCopySource marks the range it reads, HostCopiesPendingFor whether
     /// one reading a range is still queued.
-    virtual void RecordHostCopy(Common::UniqueFunction<void>&& copy) = 0;
+    virtual void RecordHostCopy(const BbCopy::Item& item) = 0;
     virtual void NoteHostCopySource(u64 address, u64 size) = 0;
     [[nodiscard]] virtual bool HostCopiesPendingFor(u64 address, u64 size) = 0;
     /// Before a write the guest can observe: waits for every queued host copy, or only for

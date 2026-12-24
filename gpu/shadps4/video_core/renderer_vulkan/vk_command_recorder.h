@@ -70,7 +70,7 @@ public:
     void Finish() override;
     void Kick(bool force = false) override;
     void CollectCompleted() override;
-    void RecordHostCopy(Common::UniqueFunction<void>&& copy) override;
+    void RecordHostCopy(const BbCopy::Item& item) override;
     void NoteHostCopySource(u64 address, u64 size) override;
     [[nodiscard]] bool HostCopiesPendingFor(u64 address, u64 size) override;
     void WaitHostCopies() override;
