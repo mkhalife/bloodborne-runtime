@@ -1883,14 +1883,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         } else if (regs.primitive_type == AmdGpu::PrimitiveType::RectList) {
             ++rect_tess;
         }
-        const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-        s64 last = window.load(std::memory_order_relaxed);
-        if (now - last >= 5 && window.compare_exchange_strong(last, now)) {
-            std::printf("Quad/rect lists: %.1f/s drawn as triangles, %.1f/s quad lists and %.1f/s "
-                        "rect lists tessellated; %.1f/s empty draws skipped\n",
-                        converted.exchange(0) / 5.0, quad_tess.exchange(0) / 5.0,
-                        rect_tess.exchange(0) / 5.0, empty_draws_skipped.exchange(0) / 5.0);
+        thread_local u32 prim_calls = 0;
+        if (!(++prim_calls & 255u)) {
+            const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+            s64 last = window.load(std::memory_order_relaxed);
+            if (last == 0) {
+                window.compare_exchange_strong(last, now);
+            } else if (now - last >= 5 && window.compare_exchange_strong(last, now)) {
+                const double secs = static_cast<double>(now - last);
+                std::printf("Quad/rect lists: %.1f/s drawn as triangles, %.1f/s quad lists and %.1f/s "
+                            "rect lists tessellated; %.1f/s empty draws skipped\n",
+                            converted.exchange(0) / secs, quad_tess.exchange(0) / secs,
+                            rect_tess.exchange(0) / secs, empty_draws_skipped.exchange(0) / secs);
+            }
         }
     }
 

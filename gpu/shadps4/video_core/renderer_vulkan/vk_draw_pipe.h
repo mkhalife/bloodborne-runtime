@@ -209,21 +209,43 @@ private:
             // and sleep only after a longer pause (between frames).
             u64 available = published.load(std::memory_order_acquire);
             if (available == at) {
-                // With few hardware threads (Steam Deck: 8) a long spin takes time from the
-                // game's own threads. BB_PIPE_SPIN_US overrides.
-                static const auto spin_time = std::chrono::microseconds([] {
+                // Default 20 us (measured on Apple Silicon; BB_PIPE_SPIN_US overrides, 0..1000).
+                static const u64 spin_us = [] {
                     if (const char* env = std::getenv("BB_PIPE_SPIN_US")) {
-                        return std::max(0, std::atoi(env));
+                        char* end = nullptr;
+                        const long v = std::strtol(env, &end, 10);
+                        if (end != env && *end == '\0') {
+                            return static_cast<u64>(std::clamp<long>(v, 0, 1000));
+                        }
                     }
-                    return BbThreads::Available() >= 12 ? 200 : 50;
-                }());
-                const auto spin_until = std::chrono::steady_clock::now() + spin_time;
+                    return u64{20};
+                }();
+#if defined(__aarch64__)
+                static const u64 spin_ticks = [] {
+                    u64 freq = 0;
+                    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+                    return (freq * spin_us) / 1000000ull;
+                }();
+                auto read_ticks = []() noexcept -> u64 {
+                    u64 ticks = 0;
+                    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+                    return ticks;
+                };
+                const u64 spin_until = read_ticks() + spin_ticks;
+                const auto spin_expired = [&] { return read_ticks() >= spin_until; };
+#else
+                const auto spin_until =
+                    std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+                const auto spin_expired = [&] {
+                    return std::chrono::steady_clock::now() >= spin_until;
+                };
+#endif
                 for (u32 spins = 1; available == at; ++spins) {
                     if (stop.stop_requested()) {
                         return;
                     }
                     __builtin_ia32_pause();
-                    if (!(spins & 255) && std::chrono::steady_clock::now() >= spin_until) {
+                    if (!(spins & 255) && spin_expired()) {
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&

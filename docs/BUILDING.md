@@ -111,6 +111,7 @@ BB_GAME_DIR=/path/to/your/game bash run.sh
 | `BB_FMOD_QOS`, `BB_HAVOK_QOS`, `BB_WORKER_QOS`, `BB_BG_QOS` | Override the QoS class (`interactive`, `initiated`, `default`, `utility`, or `background`) per thread role when `BB_SELECTIVE_QOS=1`. When unset, `BB_HAVOK_QOS` falls back to `BB_WORKER_QOS` |
 | `BB_RECORDER_QOS` | Override the QoS class for `bb:VkRecorder` and `bb:VkRecorderN` threads (`interactive`, `initiated`, `default`, or `utility`; default `interactive`). Ignored when `BB_THREAD_QOS=0` |
 | `BB_RECORDER_SPIN_US` | Microseconds the active `bb:VkRecorder` thread spins before sleeping (`0..1000`, `0` disables spinning; default `200` on `>=12` hardware threads, `20` below) |
+| `BB_PIPE_SPIN_US` | Microseconds `bb:DrawRec` spins waiting for draw packets before sleeping (`0..1000`, `0` sleeps at the first check; default `20`) |
 | `BB_JOB_WAIT_BACKOFF=0/1`, `BB_JOB_WAIT_SPIN`, `BB_JOB_WAIT_US` | Native `FD4::JobSystem::runAndWait` with staged backoff in both wait loops (default `1` in runtime, `0` in `bloodborne-ios/app/app_main.c`; `0` leaves the function to the game's code). Escalates from `BB_JOB_WAIT_SPIN` yield hints (default `64`, `0..10000`) to 4 `sched_yield` calls to `BB_JOB_WAIT_US` microsecond sleeps (default `50`, `0..1000`; `0` stays in `sched_yield` after the yield-hint spins) |
 | `BB_MUTEX_FAST_NORMAL=1` | Use `PTHREAD_MUTEX_NORMAL` instead of `PTHREAD_MUTEX_ERRORCHECK` for non-recursive guest mutexes (default 0) |
 | `BB_MUTEX_STATS=1` | Track guest mutex create, lock, and unlock counters (default 0) |
