@@ -64,7 +64,10 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     }
     auto& stream = rasterizer.GetBufferCache().GetStreamBuffer();
     const u64 table_size = regions.size() * sizeof(u32);
-    const u64 table_offset = stream.Copy(regions.data(), table_size, align);
+    // buffer_multi_copy.comp binds Regions as uvec4[], which requires 16-byte offset
+    // alignment on Metal even though the Metal backend reports a storage_min_alignment of 4.
+    const u64 table_align = std::max<u64>(align, 16);
+    const u64 table_offset = stream.Copy(regions.data(), table_size, table_align);
 
     if (auto* profiler = GpuProfiler::Get()) {
         profiler->Mark(0xC0B1ull, [] { return std::string{"copy shader HLE: barrier + dispatch"}; });
