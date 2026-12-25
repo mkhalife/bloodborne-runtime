@@ -642,9 +642,10 @@ public:
     /// Waits until every recorded command is in the command buffer.
     void SyncRecording();
 
-    /// bbport: guest memory copies on the recording thread (small ones, RecordHostCopy) or the
-    /// copy threads (BbCopy::Async) must be done before the guest learns the GPU is past them
-    /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
+    /// bbport: guest memory copies on the copy threads (BbCopy::Async, or BbCopy::QueueCopy) or
+    /// the recording thread (RecordHostCopy, used on stage B unless toggle bit 524288 is set, and
+    /// with BB_SMALL_COPIES_ON_RECORDER=1) must be done before the guest learns the GPU is past
+    /// them (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
 

@@ -36,6 +36,7 @@
 #if BB_METAL_BACKEND
 #include "video_core/renderer_metal/mtl_vk_layer.h"
 #endif
+#include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -798,10 +799,18 @@ void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
     buffer->Flush(dst - buffer->mapped_data.data(), item.size);
 }
 
-// Small guest copies run on the recording thread (it spins for work: no wakeup, and it is
-// idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
+// Small guest copies batch for the copy threads (BbCopy::QueueCopy) instead of running on the
+// recording thread, where WaitHostCopies would block behind queued draw encoding.
+// On stage B (bb:DrawRec), RecordHostCopy is kept unless toggle bit 524288 (PoolSmallCopies) is
+// set, because DrawPipe::Drain does not flush stage B's thread-local BbCopy batch.
+// BB_SMALL_COPIES_ON_RECORDER=1 also routes command-thread small copies to RecordHostCopy (no
+// effect while toggle bit 524288 is set).
 // Each source is noted once the copy is queued (a WaitHostCopies started after the note covers it).
 void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
+    static const bool on_recorder = [] {
+        const char* env = std::getenv("BB_SMALL_COPIES_ON_RECORDER");
+        return env && env[0] == '1';
+    }();
     if (!device.Recorder().DefersRecording()) {
         // bbport: commands recorded on this thread (direct mode: the draw or dispatch after the
         // upscaler's passes; or BB_VK_RECORD_THREAD=0): the copy runs now, before the commands
@@ -810,7 +819,8 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
         // GpuComm thread's own batch). Suspected in the vertex explosions with
         // BB_VK_RECORD_THREAD=0 (issue #39).
         item.run(item);
-    } else if (!BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
+    } else if ((on_recorder || Vulkan::DrawPipe::OnStageB()) &&
+               !BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
         device.Recorder().RecordHostCopy(item);
     } else {
         BbCopy::QueueCopy(item);
@@ -1330,9 +1340,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             ++region.stream_count;
             region.stream_bytes += size;
         }
-        // bbport: the guest data is copied on a copy thread, started now; submission and
-        // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
+        // bbport: small read-only stream buffers copy inline on the calling thread
+        // (GPU command thread or bb:DrawRec) so they never block WaitHostCopies or add ordered
+        // copy work. BB_DEFERRED_STREAM_COPIES=1 defers them through SmallGuestCopy (no effect
+        // while toggle bit 16384, DeferredStreamCopies, is set).
+        static const bool defer_stream_copies = [] {
+            const char* env = std::getenv("BB_DEFERRED_STREAM_COPIES");
+            return env && env[0] == '1';
+        }();
+        if (defer_stream_copies && !stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
             if (const auto offset = stream_buffer.Reserve(size, device.GetCapabilities().uniform_min_alignment)) {
                 SmallGuestCopy({

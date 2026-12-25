@@ -5,6 +5,7 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
+#include "bbport_copy.h"
 #include "bbport_metal_residency.h"
 #include <map>
 #include <unordered_set>
@@ -1384,6 +1385,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         out += sizeof(AmdGpu::Regs);
     }
     dirty.Clear();
+    BbCopy::FlushBatch();
     draw_pipe->Commit(static_cast<u32>(out - start));
     PrintPipeStats();
 }
@@ -1414,6 +1416,7 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     u8* out = draw_pipe->Begin(total);
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task};
     std::memcpy(out + sizeof(TaskPacket), data, size);
+    BbCopy::FlushBatch();
     draw_pipe->Commit(total);
     return true;
 }
