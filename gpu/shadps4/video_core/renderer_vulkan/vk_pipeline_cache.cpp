@@ -639,9 +639,38 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     return it->second && it->second->Handle() ? it->second.get() : nullptr;
 }
 
+enum class ShaderCompileMode { Off, Seen, All };
+
+static ShaderCompileMode ParseShaderCompileMode() {
+    const char* env = std::getenv("BB_SHADER_COMPILE");
+    if (!env || !*env || (env[0] == '0' && env[1] == '\0')) {
+        return ShaderCompileMode::Off;
+    }
+    const std::string_view mode{env};
+    if (mode == "seen") {
+        return ShaderCompileMode::Seen;
+    }
+    return ShaderCompileMode::All;
+}
+
+static bool ArchiveExplicitlyOff() {
+    const char* val = std::getenv("MTL_SHADER_VALIDATION");
+    if (val && val[0] == '1') {
+        return false;
+    }
+    const char* env = std::getenv("BB_METAL_ARCHIVE");
+    return env && env[0] == '0';
+}
+
 void PipelineCache::NoteForCompile(const PipelineSelection& selection) {
     constexpr u32 vertex = u32(SwStage::Vertex), fragment = u32(SwStage::Fragment);
-    static const bool wanted = std::getenv("BB_SHADER_COMPILE") != nullptr;
+    static const bool wanted = [] {
+        if (ParseShaderCompileMode() != ShaderCompileMode::Off) {
+            return true;
+        }
+        const char* note = std::getenv("BB_PIPELINE_NOTE");
+        return note && *note && note[0] != '0';
+    }();
     if (!wanted || !device.GetCapabilities().free_colour || !selection.infos[vertex] ||
         selection.graphics_key.fixed_quad_outer) {
         return;
@@ -1463,14 +1492,36 @@ static u32 list_image = 0;
 static const Shader::TessellationDataConstantBuffer* list_tess{};
 static u64 list_last_spirv = 0;
 
-/// Builds the planned pipelines on half the cores; what an earlier run built is skipped, and a run
-/// stopped midway resumes.
-static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
-                         const std::unordered_map<u64, vk::ShaderModule>& modules) {
+/// Builds the planned pipelines on half the cores. In archive mode every planned pipeline is
+/// visited so FinishWarmArchive writes the complete set; otherwise previously recorded entries are
+/// skipped and a stopped run resumes. Returns true when at least one planned pipeline built and
+/// failed or missing-shader entries do not exceed max(2, 5%).
+static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
+                         const std::unordered_map<u64, vk::ShaderModule>& modules,
+                         bool to_archive) {
     const auto cache = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+    std::vector<AheadPipeline> unique_planned;
+    unique_planned.reserve(planned.size());
+    std::vector<u64> unique_ids;
+    unique_ids.reserve(planned.size());
+    {
+        std::unordered_set<u64> ids;
+        ids.reserve(planned.size());
+        for (const auto& pipeline : planned) {
+            const u64 hull = pipeline.key.stage_hashes[u32(SwStage::TessellationControl)];
+            const u64 domain = pipeline.key.stage_hashes[u32(SwStage::TessellationEval)];
+            const u64 id = XXH3_64bits_withSeed(&pipeline.key, sizeof(pipeline.key),
+                                                pipeline.vertex ^ pipeline.pixel << 1 ^
+                                                    hull << 2 ^ domain << 3);
+            if (ids.insert(id).second) {
+                unique_planned.push_back(pipeline);
+                unique_ids.push_back(id);
+            }
+        }
+    }
     const auto record_path = cache / "pipelines-ahead.txt";
     std::unordered_set<u64> built;
-    {
+    if (!to_archive) {
         std::ifstream record(record_path);
         std::string line;
         if (std::getline(record, line) &&
@@ -1480,12 +1531,15 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
             }
         }
     }
-    std::ofstream record(record_path, built.empty() ? std::ios::trunc : std::ios::app);
-    if (built.empty()) {
-        record << fmt::format("version {}\n", Serialization::ShaderBinaryVersion);
+    std::ofstream record;
+    if (!to_archive) {
+        record.open(record_path, built.empty() ? std::ios::trunc : std::ios::app);
+        if (built.empty()) {
+            record << fmt::format("version {}\n", Serialization::ShaderBinaryVersion);
+        }
     }
     bb_list_pipelines_done.store(0);
-    bb_list_pipelines_total.store(u32(planned.size()));
+    bb_list_pipelines_total.store(u32(unique_planned.size()));
     const auto start = std::chrono::steady_clock::now();
     std::atomic<size_t> next{0};
     std::atomic<u32> made{0}, failed{0}, skipped{0}, no_shader{0}, no_form{0};
@@ -1493,12 +1547,11 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
     std::mutex reasons_mutex;
     std::map<std::string, u32> reasons;
     const auto work = [&] {
-        for (size_t i = next++; i < planned.size(); i = next++) {
-            const auto& pipeline = planned[i];
-            const u64 id = XXH3_64bits_withSeed(&pipeline.key, sizeof(pipeline.key),
-                                                pipeline.vertex ^ pipeline.pixel << 1);
+        for (size_t i = next++; i < unique_planned.size(); i = next++) {
+            const auto& pipeline = unique_planned[i];
+            const u64 id = unique_ids[i];
             ++bb_list_pipelines_done;
-            if (built.contains(id)) {
+            if (!to_archive && built.contains(id)) {
                 ++skipped;
                 continue;
             }
@@ -1567,7 +1620,7 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
             key.stage_hashes[vertex_stage] = pipeline.vertex;
             key.stage_hashes[pixel_stage] = pipeline.pixel;
             std::string why;
-            if (MetalShadow::Warm(key, stages, has, inputs, &why)) {
+            if (MetalShadow::Warm(key, stages, has, inputs, &why, to_archive)) {
                 ++made;
             } else {
                 ++failed;
@@ -1577,8 +1630,10 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
                 std::scoped_lock lock{reasons_mutex};
                 ++reasons[why];
             }
-            std::scoped_lock lock{record_mutex};
-            record << fmt::format("{:x}\n", id);
+            if (!to_archive) {
+                std::scoped_lock lock{record_mutex};
+                record << fmt::format("{:x}\n", id);
+            }
         }
     };
     std::vector<std::thread> threads;
@@ -1588,8 +1643,10 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
     for (auto& thread : threads) {
         thread.join();
     }
-    record.close();
-    std::ofstream(cache / "pipelines-ahead.complete") << states << ' ' << PipelineSystem();
+    if (!to_archive) {
+        record.close();
+        std::ofstream(cache / "pipelines-ahead.complete") << states << ' ' << PipelineSystem();
+    }
     std::printf("Pipeline compile: %u built, %u skipped, %u failed, %u without a shader, %u without a "
                 "vertex shader for their attribute types, %.1f s\n",
                 made.load(), skipped.load(), failed.load(), no_shader.load(), no_form.load(),
@@ -1603,6 +1660,12 @@ static void BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
         std::printf("Pipeline compile: %u failed: %s\n", by_count[i].first, by_count[i].second.c_str());
     }
     std::fflush(stdout);
+    const u32 built_count = made.load();
+    const u32 bad = failed.load() + no_shader.load();
+    // Tolerate a small number of permanently unbuildable or missing-shader entries (up to 5%,
+    // minimum 2) while rejecting widespread failures so a mostly failed warm-up neither overwrites
+    // a good archive nor writes the completion marker.
+    return built_count > 0 && bad <= std::max<u32>(2, (built_count + bad) / 20);
 }
 
 // Every mix of what a program's bindings can hold, while the mixes are few enough; past that, the
@@ -1761,36 +1824,74 @@ __attribute__((noinline)) int PipelineCache::TranslateForCompile(HwStage hw, SwS
 // keeps moving.
 void PipelineCache::CompileAhead() {
     static bool started = false;
+    static const bool any_enabled = ParseShaderCompileMode() != ShaderCompileMode::Off;
     // Metal only: the step depends on shaders independent of their draw.
-    static const bool enabled = std::getenv("BB_SHADER_COMPILE") != nullptr;
-    if (started || !enabled || !device.GetCapabilities().free_colour) {
+    if (started || !any_enabled || !device.GetCapabilities().free_colour) {
         return;
     }
     started = true;
+    const auto cache = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+    if (const char* seed = std::getenv("BB_PIPELINE_SEED"); seed && *seed) {
+        const size_t merged = MergeNotedPipelines(cache / "pipelines-seen.bin", seed);
+        std::printf("Pipeline seed: merged %zu new pipelines from %s\n", merged, seed);
+        std::fflush(stdout);
+    }
+    const auto seen = ReadNotedPipelines(cache / "pipelines-seen.bin");
+    const ShaderCompileMode mode = ParseShaderCompileMode();
     {
-        // Compiled by an earlier launch of this version. A later session's pipelines bring the step
-        // back only with several new states: a run takes minutes, and most new pipelines reuse
-        // states the step has already built.
-        constexpr u32 new_states_for_a_run = 4;
-        const auto cache = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
-        u32 version = 0, built = 0;
-        std::string system;
-        std::ifstream(cache / "pipelines-ahead.complete") >> built >> system;
         const std::string current = PipelineSystem();
-        if (built && system.empty()) {
-            // Written before the system was recorded (0.9.5): taken as this system.
-            std::ofstream(cache / "pipelines-ahead.complete") << built << ' ' << current;
-            system = current;
-        }
-        const u32 states = CountStates(ReadNotedPipelines(cache / "pipelines-seen.bin"));
-        if (std::ifstream(cache / "shaders-ahead.txt.complete") >> version;
-            version == Serialization::ShaderBinaryVersion && system == current &&
-            states < built + new_states_for_a_run) {
-            return;
-        }
-        if (built && system != current) {
-            std::printf("Pipeline compile: built for %s, this is %s (a macOS update or another "
-                        "Mac): building again\n", system.c_str(), current.c_str());
+        if (mode == ShaderCompileMode::Seen) {
+            if (seen.empty()) {
+                std::printf("Pipeline compile (seen): no pipelines in pipelines-seen.bin, skipping\n");
+                std::fflush(stdout);
+                return;
+            }
+            u32 version = 0;
+            size_t built_count = 0;
+            std::string system;
+            u64 expected_archive_count = 0;
+            int marker_archive_flag = -1;
+            std::ifstream(cache / "pipelines-ahead-seen.complete") >> version >> built_count >>
+                system >> expected_archive_count >> marker_archive_flag;
+            const bool archive_on = MetalShadow::ArchiveEnabled();
+            const int cur_archive_flag = archive_on ? 1 : (ArchiveExplicitlyOff() ? 0 : -1);
+            std::error_code ec;
+            const bool archive_ok =
+                !archive_on ||
+                (std::filesystem::exists(cache / "metal-shadow" / "pipelines.binaryarchive", ec) &&
+                 MetalShadow::ArchiveDescriptorCount() >= expected_archive_count);
+            if (cur_archive_flag >= 0 && version == Serialization::ShaderBinaryVersion &&
+                system == current && seen.size() <= built_count &&
+                marker_archive_flag == cur_archive_flag && archive_ok) {
+                return;
+            }
+            if (built_count && system != current) {
+                std::printf("Pipeline compile (seen): built for %s, this is %s: building again\n",
+                            system.c_str(), current.c_str());
+            }
+        } else {
+            // Compiled by an earlier launch of this version. A later session's pipelines bring the
+            // step back only with several new states: a run takes minutes, and most new pipelines
+            // reuse states the step has already built.
+            constexpr u32 new_states_for_a_run = 4;
+            u32 version = 0, built = 0;
+            std::string system;
+            std::ifstream(cache / "pipelines-ahead.complete") >> built >> system;
+            if (built && system.empty()) {
+                // Written before the system was recorded (0.9.5): taken as this system.
+                std::ofstream(cache / "pipelines-ahead.complete") << built << ' ' << current;
+                system = current;
+            }
+            const u32 states = CountStates(seen);
+            if (std::ifstream(cache / "shaders-ahead.txt.complete") >> version;
+                version == Serialization::ShaderBinaryVersion && system == current &&
+                states < built + new_states_for_a_run) {
+                return;
+            }
+            if (built && system != current) {
+                std::printf("Pipeline compile: built for %s, this is %s (a macOS update or another "
+                            "Mac): building again\n", system.c_str(), current.c_str());
+            }
         }
     }
     static std::atomic<bool> finished{false};
@@ -1814,8 +1915,31 @@ void PipelineCache::CompileAhead() {
 }
 
 void PipelineCache::CompileAheadWork() {
+    const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
+    const auto seen = ReadNotedPipelines(cache_dir / "pipelines-seen.bin");
+    const ShaderCompileMode mode = ParseShaderCompileMode();
+    const bool seen_mode = mode == ShaderCompileMode::Seen;
+    if (seen_mode && seen.empty()) {
+        std::printf("Pipeline compile (seen): no pipelines in pipelines-seen.bin, skipping\n");
+        std::fflush(stdout);
+        return;
+    }
+    std::unordered_set<u64> needed_programs;
+    if (seen_mode) {
+        needed_programs.reserve(seen.size() * 2);
+        for (const auto& p : seen) {
+            if (p.vertex) needed_programs.insert(p.vertex);
+            if (p.pixel) needed_programs.insert(p.pixel);
+            if (const u64 hull = p.key.stage_hashes[u32(SwStage::TessellationControl)]) {
+                needed_programs.insert(hull);
+            }
+            if (const u64 domain = p.key.stage_hashes[u32(SwStage::TessellationEval)]) {
+                needed_programs.insert(domain);
+            }
+        }
+    }
     const char* game_dir = std::getenv("BB_GAME_DIR");
-    static const ShaderScan scan = ScanGameShaders(game_dir ? game_dir : ".");
+    const ShaderScan scan = ScanGameShaders(game_dir ? game_dir : ".");
     const auto& blob = scan.code;
     static std::array<u32, Shader::ShaderParams::NumShaderUserData> zero_ud{};
     const auto start_time = std::chrono::steady_clock::now();
@@ -1851,6 +1975,9 @@ void PipelineCache::CompileAheadWork() {
             continue; // the translator stops silently on this one
         }
         if (kind == 4) {
+            if (seen_mode) {
+                continue;
+            }
             // Compute: every register is in the header; the formats are tried.
             static const std::array<std::array<u32, 4>, 16> formats{{{4, 10, 0, 0x4567}, {4, 10, 0, 0x6547},
                 {4, 10, 4, 0x4567}, {4, 10, 9, 0x6547}, {4, 4, 7, 0x4001}, {4, 4, 4, 0x4000}, {4, 5, 7, 0x4501},
@@ -1925,6 +2052,9 @@ void PipelineCache::CompileAheadWork() {
         }
         if (kind == 7 || shader.domain) {
             continue; // translated below, with the programs they run with
+        }
+        if (seen_mode && !needed_programs.contains(hash)) {
+            continue;
         }
         const bool fragment = kind == 2;
         const bool local = kind == 6; // the vertex stage of a tessellated draw
@@ -2084,6 +2214,11 @@ void PipelineCache::CompileAheadWork() {
         std::map<std::tuple<u64, u32, u32>, u64> domain_spirv; // by program, stride, registers
         u32 triples = 0, missing = 0;
         for (const TessStages& set : TessellationSets(scan)) {
+            if (seen_mode && (!needed_programs.contains(set.local) ||
+                              !needed_programs.contains(set.hull) ||
+                              !needed_programs.contains(set.domain))) {
+                continue;
+            }
             const ScannedShader* l = by_hash.at(set.local);
             const ScannedShader* h = by_hash.at(set.hull);
             const ScannedShader* d = by_hash.at(set.domain);
@@ -2137,9 +2272,9 @@ void PipelineCache::CompileAheadWork() {
     watch_stop.store(true);
     watchdog.join();
     // What an earlier run compiled is skipped; the .complete file stops later launches here.
-    const auto record_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "shaders-ahead.txt";
+    const auto record_path = cache_dir / "shaders-ahead.txt";
     std::unordered_set<u64> compiled;
-    {
+    if (!seen_mode) {
         std::ifstream record(record_path);
         std::string line;
         if (std::getline(record, line) &&
@@ -2150,31 +2285,35 @@ void PipelineCache::CompileAheadWork() {
         }
     }
     const bool fresh = compiled.empty();
-    std::ofstream record(record_path, fresh ? std::ios::trunc : std::ios::app);
-    if (fresh) {
-        record << fmt::format("version {}\n", Serialization::ShaderBinaryVersion);
+    std::ofstream record;
+    if (!seen_mode) {
+        record.open(record_path, fresh ? std::ios::trunc : std::ios::app);
+        if (fresh) {
+            record << fmt::format("version {}\n", Serialization::ShaderBinaryVersion);
+        }
     }
-    const auto cache_dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir);
-    const auto seen = ReadNotedPipelines(cache_dir / "pipelines-seen.bin");
     if (const char* check = std::getenv("BB_PIPELINE_PLAN_CHECK")) {
         CheckPlan(scan, ReadNotedPipelines(check));
         std::_Exit(0);
     }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    std::vector<AheadPipeline> planned = seen;
-    std::printf("Pipeline compile: %zu seen, %zu planned (iOS: warming seen pipelines only)\n",
-                seen.size(), planned.size());
+    constexpr bool is_ios = true;
 #else
-    auto planned = PlanPipelines(scan, seen);
-    std::printf("Pipeline compile: %zu seen, %zu planned\n", seen.size(), planned.size());
+    constexpr bool is_ios = false;
 #endif
+    const bool warm_seen_only = seen_mode || is_ios;
+    const bool to_archive = seen_mode;
+    std::vector<AheadPipeline> planned = warm_seen_only ? seen : PlanPipelines(scan, seen);
+    std::printf("Pipeline compile: %zu seen, %zu planned (%s%s)\n", seen.size(), planned.size(),
+                warm_seen_only ? "seen only" : "full plan",
+                to_archive ? ", writing binary archive" : "");
     std::fflush(stdout);
     // Pipelines need every shader's module; Metal's cache makes the compiled ones quick.
     const bool need_modules = !planned.empty();
     bb_list_shaders_done.store(u32(std::ranges::count_if(
         list_spirv, [&](u64 hash) { return compiled.contains(hash); })));
     bb_list_shaders_total.store(u32(list_spirv.size()));
-    static std::vector<VideoCore::Backend::ShaderHandle> modules;
+    std::vector<VideoCore::Backend::ShaderHandle> modules;
     std::unordered_map<u64, vk::ShaderModule> native_modules;
     constexpr u32 most_waiting = 64;
     const u32 already = bb_list_shaders_done.load();
@@ -2205,7 +2344,7 @@ void PipelineCache::CompileAheadWork() {
         }
         submitted += !known;
         native_modules[shader.spirv_hash] = NativeModule(modules.back());
-        if (!known) {
+        if (!seen_mode && !known) {
             record << fmt::format("{:x}\n", shader.spirv_hash);
         }
     }
@@ -2217,16 +2356,51 @@ void PipelineCache::CompileAheadWork() {
         still = now == last ? still + 1 : 0;
         last = now;
     }
-    record.close();
-    std::ofstream(record_path.string() + ".complete") << Serialization::ShaderBinaryVersion;
-    BuildPlanned(planned, CountStates(seen), native_modules);
-    std::printf("Shader compile: %u programs, %zu shaders, %u already compiled, %u faults, %u asserts, "
-                "%u exceptions, %u timeouts, %.1f s\n", programs, list_spirv.size(), already, faults,
-                asserts, exceptions, timeouts.load(),
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count());
-    std::fflush(stdout);
+    if (!seen_mode) {
+        record.close();
+        std::ofstream(record_path.string() + ".complete") << Serialization::ShaderBinaryVersion;
+    }
+    if (to_archive) {
+        MetalShadow::BeginWarmArchive();
+    }
+    const bool build_ok = BuildPlanned(planned, CountStates(seen), native_modules, to_archive);
+    if (to_archive) {
+        const bool archive_on = MetalShadow::ArchiveEnabled();
+        const bool saved = MetalShadow::FinishWarmArchive(build_ok);
+        if (archive_on && saved) {
+            std::ofstream(cache_dir / "pipelines-ahead-seen.complete")
+                << Serialization::ShaderBinaryVersion << ' ' << seen.size() << ' '
+                << PipelineSystem() << ' ' << MetalShadow::ArchiveDescriptorCount() << " 1";
+        } else if (!archive_on && ArchiveExplicitlyOff() && build_ok) {
+            std::ofstream(cache_dir / "pipelines-ahead-seen.complete")
+                << Serialization::ShaderBinaryVersion << ' ' << seen.size() << ' '
+                << PipelineSystem() << " 0 0";
+        } else {
+            std::printf("Pipeline compile (seen): archive not saved or warm-up incomplete; marker "
+                        "left unwritten\n");
+            std::fflush(stdout);
+        }
+    }
+    for (auto module : modules) {
+        MetalShadow::ForgetModule(NativeModule(module));
+        ReleaseShader(module);
+    }
+    modules.clear();
+    modules.shrink_to_fit();
+    const size_t shader_count = list_spirv.size();
+    native_modules.clear();
     ahead_queue.clear();
     ahead_queue.shrink_to_fit();
+    list_spirv.clear();
+    program_spirv.clear();
+    tess_spirv.clear();
+    const size_t pruned = MetalShadow::PruneWarmModules();
+    std::printf("Shader compile: %u programs, %zu shaders, %u already compiled, %zu warm modules "
+                "pruned, %u faults, %u asserts, %u exceptions, %u timeouts, %.1f s\n",
+                programs, shader_count, already, pruned, faults, asserts, exceptions,
+                timeouts.load(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count());
+    std::fflush(stdout);
     if (std::getenv("BB_SHADER_COMPILE_EXIT")) {
         std::_Exit(0);
     }

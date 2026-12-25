@@ -100,8 +100,9 @@ allocation finds no gap, at start or later when the system draws over it (2,044 
 largest gap 2 MiB). The use by memory tag and what the app does about WebKit: bloodborne-ios's
 findings. What the runtime does:
 
-- **No Metal binary archive** (`BB_METAL_ARCHIVE=0`, set by the app): a loaded archive takes
-  13–37 times its size in address space.
+- **Metal binary archive** (`BB_METAL_ARCHIVE=0` disables it when address space is tight; a
+  loaded archive takes 13–37 times its size in address space, which is why the iOS launcher app
+  ships with the extended-virtual-addressing entitlement alongside `BB_METAL_ARCHIVE=1`).
 - **A 32 MiB stream buffer** on iOS for the renderer's small uploads (16 KiB and under).
 - **One allocation per file read, one growth while linking:** reading a file and linking the
   executable no longer reallocate step by step, which left the region in pieces.

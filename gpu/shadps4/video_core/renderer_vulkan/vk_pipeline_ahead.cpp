@@ -797,8 +797,7 @@ std::vector<TessStages> TessellationSets(const ShaderScan& scan) {
 
 void NotePipeline(const std::filesystem::path& path, const AheadPipeline& pipeline) {
     static std::mutex mutex;
-    static std::unordered_set<u64> noted;
-    static bool loaded = false;
+    static std::unordered_map<std::filesystem::path, std::unordered_set<u64>> noted_by_path;
     const auto id_of = [](const AheadPipeline& p) {
         // A tessellated draw's hull and domain programs are part of what it is.
         const u64 hull = p.key.stage_hashes[u32(Shader::SwStage::TessellationControl)];
@@ -808,8 +807,13 @@ void NotePipeline(const std::filesystem::path& path, const AheadPipeline& pipeli
                                     p.vertex ^ p.pixel << 1 ^ hull << 2 ^ domain << 3);
     };
     std::scoped_lock lock{mutex};
-    if (!loaded) {
-        loaded = true;
+    std::error_code ec;
+    if (const auto parent = path.parent_path(); !parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    auto [it, created] = noted_by_path.try_emplace(path);
+    auto& noted = it->second;
+    if (created) {
         for (const auto& known : ReadNotedPipelines(path)) {
             noted.insert(id_of(known));
         }
@@ -826,6 +830,16 @@ void NotePipeline(const std::filesystem::path& path, const AheadPipeline& pipeli
     file.write(reinterpret_cast<const char*>(&pipeline.vertex), sizeof(pipeline.vertex));
     file.write(reinterpret_cast<const char*>(&pipeline.pixel), sizeof(pipeline.pixel));
     file.write(reinterpret_cast<const char*>(&pipeline.key), sizeof(pipeline.key));
+}
+
+size_t MergeNotedPipelines(const std::filesystem::path& dst, const std::filesystem::path& src) {
+    const auto before = ReadNotedPipelines(dst).size();
+    const auto incoming = ReadNotedPipelines(src);
+    for (const auto& pipeline : incoming) {
+        NotePipeline(dst, pipeline);
+    }
+    const auto after = ReadNotedPipelines(dst).size();
+    return after >= before ? after - before : 0;
 }
 
 std::vector<AheadPipeline> ReadNotedPipelines(const std::filesystem::path& path) {

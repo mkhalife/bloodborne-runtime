@@ -44,6 +44,27 @@ ShaderModule::ShaderModule(std::vector<u32> spirv_, u64 hash_)
 
 ShaderModule::~ShaderModule() = default;
 
+bool ShaderModule::OwnsAny(const std::unordered_set<const CompiledShader*>& refs) const {
+    if (refs.empty()) {
+        return false;
+    }
+    if ((plain && refs.contains(plain.get())) || (rect && refs.contains(rect.get()))) {
+        return true;
+    }
+    std::scoped_lock lock{variant_mutex};
+    for (const auto& [_, shader] : variants) {
+        if (shader && refs.contains(shader.get())) {
+            return true;
+        }
+    }
+    for (const auto& [_, shader] : zeroed) {
+        if (shader && refs.contains(shader.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// The threads compiling new modules ahead of their pipelines (Prefetch).
 struct PipelineFactory::ShaderThreads {
     explicit ShaderThreads(PipelineFactory& factory) {
@@ -69,6 +90,29 @@ struct PipelineFactory::ShaderThreads {
         }
         cv.notify_one();
     }
+    bool Drain() {
+        std::unique_lock lock{mutex};
+        int still = 0;
+        size_t last_queued = modules.size();
+        size_t last_active = active;
+        while (!modules.empty() || active > 0) {
+            if (idle_cv.wait_for(lock, std::chrono::milliseconds(100),
+                                 [this] { return modules.empty() && active == 0; })) {
+                return true;
+            }
+            const size_t q = modules.size();
+            const size_t a = active;
+            still = (q == last_queued && a == last_active) ? still + 1 : 0;
+            last_queued = q;
+            last_active = a;
+            if (still >= 100) {
+                std::printf("Shader prefetch: %zu queued, %zu active after 10 s; going on\n", q, a);
+                std::fflush(stdout);
+                return false;
+            }
+        }
+        return true;
+    }
     void Run(PipelineFactory& factory) {
         Common::SetCurrentThreadName("bb:ShaderPre");
         for (;;) {
@@ -81,17 +125,28 @@ struct PipelineFactory::ShaderThreads {
                 }
                 module = std::move(modules.front());
                 modules.pop_front();
+                ++active;
             }
             @autoreleasepool {
                 factory.Plain(*module, "prefetch");
+                module.reset();
+            }
+            {
+                std::scoped_lock lock{mutex};
+                --active;
+                if (modules.empty() && active == 0) {
+                    idle_cv.notify_all();
+                }
             }
         }
     }
 
     std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable idle_cv;
     std::deque<std::shared_ptr<const ShaderModule>> modules;
     std::vector<std::thread> workers;
+    size_t active = 0;
     bool stop = false;
 };
 
@@ -118,6 +173,10 @@ void PipelineFactory::Prefetch(std::shared_ptr<const ShaderModule> module) {
     } else {
         ++bb_list_shaders_done; // the compile step waits for every module it made to report
     }
+}
+
+bool PipelineFactory::DrainPrefetch() {
+    return shader_threads ? shader_threads->Drain() : true;
 }
 
 const CompiledShader* PipelineFactory::Plain(const ShaderModule& module, const char* what) {

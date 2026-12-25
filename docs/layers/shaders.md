@@ -9,9 +9,15 @@ them once, ahead of time, rather than replace them by hand.
 ## What we did
 
 - **A compile step** in the launcher's recompiler settings: off by default, it builds shaders and
-  pipelines from the player's own game files, with nothing recorded and nothing shipped. Its
-  marker (`pipelines-ahead.complete`) records the macOS build and the Mac model, and the step
-  runs again when either changes, because Metal's pipeline archive is started over then.
+  pipelines from the player's own game files (nothing shipped). Full-plan mode writes
+  `pipelines-ahead.complete`; seen-only mode (`BB_SHADER_COMPILE=seen`) warms from
+  `pipelines-seen.bin`, saves warmed pipelines into `pipelines.binaryarchive` with a `warm` floor
+  tag in `.count`, and writes `pipelines-ahead-seen.complete` when `BuildPlanned` succeeds (at
+  least one pipeline built and failed or missing-shader entries do not exceed `max(2, 5%)`) and
+  either the archive is saved and reloaded with no add failures, every warmed pipeline already hit
+  the loaded archive, or `BB_METAL_ARCHIVE=0` is set (left unwritten under
+  `MTL_SHADER_VALIDATION=1`). Both markers record the OS build and hardware model so the step runs
+  again when either changes, because Metal's pipeline archive is started over then.
 - **Pipelines from the engine's rules:** which targets, blends and vertex formats each pass uses.
   Model passes take their blends from the engine's own state tables: five material modes (opaque,
   alpha, multiply, add, subtract) in the group each pass's draw flags choose, and the point-light

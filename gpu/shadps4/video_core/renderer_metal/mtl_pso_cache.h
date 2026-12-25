@@ -10,6 +10,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_set>
 
 #include "common/types.h"
 #include "video_core/renderer_metal/mtl_shader.h"
@@ -241,20 +242,45 @@ public:
     /// since the last write.
     ///
     /// Flush: waits for a write in flight, then writes now if pipelines are pending and the write
-    /// is not deferred. While a loaded archive's replacement threshold (half the `.count` sidecar,
-    /// or 64 descriptors if no sidecar exists and the file is at least 1 MiB) is not yet met,
-    /// writes are deferred without clearing pending pipelines unless 64 descriptors accumulate with
-    /// fewer than 10% served from the archive (a stale archive). Returns true when nothing was
+    /// is not deferred. For a normal archive, writes are deferred without clearing pending
+    /// pipelines until the replacement threshold (half the `.count` sidecar, or 64 descriptors if
+    /// no sidecar exists and the file is at least 1 MiB) is met, unless 64 descriptors accumulate
+    /// with fewer than 10% served from the archive (a stale archive). For a warm archive
+    /// (`.count` tagged `warm`), the threshold is the full `.count` value and the stale-archive
+    /// override is disabled. Returns true when nothing was
     /// pending, when the write was deferred, or when the write succeeded; false when the write
     /// failed. The destructor and bbgpu_flush_caches (bbgpu.h; called before _Exit in
     /// bbgpu_window_loop and on iOS background entry) run Flush. A write cut short by process exit
     /// leaves the old file intact (temp file + rename).
     bool Flush();
+    /// Pauses the background archive writer and Flush() while warming pipelines into the archive so
+    /// all warmed descriptors are written once at FinishWarmArchive(). Call before play starts.
+    void BeginWarmArchive();
+    /// Resumes the background writer, writes the archive once if pending (bypassing ShouldDefer so
+    /// a completed warm-up is not discarded), reloads the freshly written file into `archive` for
+    /// immediate lookup, persists the full replacement floor with a `warm` tag in `.count`, and
+    /// clears all retained warm descriptors (SharedLibrary's static MTLLibrary map stays resident).
+    /// When every warmed pipeline already hit the loaded archive, updates `.count` with the
+    /// `warm` tag without rewriting or reloading. Call before concurrent pipeline builds begin
+    /// (updates `archive_loaded`). Returns true only when an archive is active on disk covering
+    /// the warmed pipelines (false when disabled, empty, incomplete, any descriptor failed to add,
+    /// or writing/reloading failed).
+    bool FinishWarmArchive(bool complete = true);
+    /// True when the Metal binary archive is active on this PsoCache.
+    bool ArchiveEnabled() const;
+    /// Descriptor count stored in the `.count` sidecar beside `archive_path` (0 if missing).
+    u64 ArchiveDescriptorCount() const;
+    /// Raw CompiledShader pointers currently referenced by live cached pipelines.
+    std::unordered_set<const CompiledShader*> ReferencedShaders() const;
 
     /// Set on a thread of the ahead-of-time compile: a render pipeline is built into Metal's own
-    /// cache and released, neither kept here nor added to the binary archive (one holding every
-    /// pipeline stops the game for over a minute when it loads).
+    /// cache and released, not kept in this map. Unless `warming_to_archive` is also set, it is
+    /// not added to the binary archive either (one holding every pipeline stops the game for over
+    /// a minute when it loads).
     static inline thread_local bool warming = false;
+    /// While `warming`: also record descriptors so FinishWarmArchive() saves them to the binary
+    /// archive (used for the bounded seen-pipeline warm-up).
+    static inline thread_local bool warming_to_archive = false;
     /// While warming: why the last render pipeline failed (Metal's error), for the step's summary.
     static inline thread_local std::string warm_error;
 
@@ -295,7 +321,7 @@ private:
     Counters counters;
     std::unique_ptr<Impl> impl;
 
-    bool WriteArchive(); ///< one write if pipelines are pending; the caller holds the flush lock
+    bool WriteArchive(bool warm_flush = false); ///< caller holds flush_mutex
     void WriterLoop();
 };
 

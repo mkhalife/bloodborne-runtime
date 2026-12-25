@@ -524,6 +524,36 @@ add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_sup
 target_include_directories(upscaler-support-test PRIVATE shim)
 target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 
+add_executable(pipeline-ahead-seen-test EXCLUDE_FROM_ALL ../tests/test_pipeline_ahead_seen.cpp
+    shadps4/video_core/renderer_vulkan/vk_pipeline_ahead.cpp)
+target_include_directories(pipeline-ahead-seen-test PRIVATE shim shadps4 third_party/gcn/include)
+target_link_libraries(pipeline-ahead-seen-test PRIVATE Vulkan::Headers fmt::fmt Boost::headers
+    magic_enum::magic_enum PkgConfig::XXHASH)
+target_compile_options(pipeline-ahead-seen-test PRIVATE -UNDEBUG -Wall -Wextra)
+
+if (APPLE)
+    add_executable(mtl-warm-archive-test EXCLUDE_FROM_ALL ../tests/test_mtl_warm_archive.mm
+        shadps4/video_core/renderer_metal/mtl_pso_cache.mm
+        shadps4/video_core/renderer_metal/mtl_compiled_shader.mm
+        shadps4/video_core/renderer_metal/mtl_device.mm
+        shadps4/video_core/renderer_metal/mtl_order.cpp
+        shadps4/video_core/renderer_metal/vk_to_mtl.mm
+        shadps4/video_core/renderer_vulkan/liverpool_to_vk.cpp
+        shadps4/video_core/amdgpu/pixel_format.cpp
+        shim/common/logging/log.cpp)
+    set_source_files_properties(../tests/test_mtl_warm_archive.mm
+        shadps4/video_core/renderer_metal/mtl_pso_cache.mm
+        shadps4/video_core/renderer_metal/mtl_compiled_shader.mm
+        shadps4/video_core/renderer_metal/mtl_device.mm
+        shadps4/video_core/renderer_metal/vk_to_mtl.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-UVK_USE_PLATFORM_METAL_EXT;-Wno-unguarded-availability-new")
+    target_compile_definitions(mtl-warm-archive-test PRIVATE BB_METAL_BACKEND=1)
+    target_include_directories(mtl-warm-archive-test PRIVATE shim shadps4 third_party/gcn/include)
+    target_link_libraries(mtl-warm-archive-test PRIVATE Vulkan::Headers fmt::fmt Boost::headers
+        magic_enum::magic_enum PkgConfig::XXHASH "-framework Metal" "-framework Foundation")
+    target_compile_options(mtl-warm-archive-test PRIVATE -UNDEBUG)
+endif()
+
 # What ctest runs, and what bash build.sh --test builds: neither launches the game nor needs a
 # Vulkan device.
 #
@@ -535,7 +565,10 @@ target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 if (BUILD_TESTING)
     set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test pacer-wait-test metal-memory-accounting-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
-        cp-decoder-test settings-test trophy-queue-test upscaler-support-test)
+        cp-decoder-test settings-test trophy-queue-test upscaler-support-test pipeline-ahead-seen-test)
+    if (APPLE)
+        list(APPEND BBGPU_TESTS mtl-warm-archive-test)
+    endif()
     if (BB_NET)
         list(APPEND BBGPU_TESTS thd-sign-in-check-test)
     endif()

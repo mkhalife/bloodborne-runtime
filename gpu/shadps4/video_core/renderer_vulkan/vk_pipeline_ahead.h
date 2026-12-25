@@ -32,6 +32,8 @@ std::vector<TessStages> TessellationSets(const ShaderScan& scan);
 
 /// Adds a pipeline a session built or loaded to the player's list, once.
 void NotePipeline(const std::filesystem::path& path, const AheadPipeline& pipeline);
+/// Merges entries from `src` into `dst` (skipping duplicates); returns how many were added.
+size_t MergeNotedPipelines(const std::filesystem::path& dst, const std::filesystem::path& src);
 /// The player's list; empty when it is missing or from another version.
 std::vector<AheadPipeline> ReadNotedPipelines(const std::filesystem::path& path);
 /// How many different states `seen` holds.

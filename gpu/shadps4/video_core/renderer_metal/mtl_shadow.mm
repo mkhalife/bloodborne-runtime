@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "common/path_util.h"
 #include "shader_recompiler/runtime_info.h"
@@ -64,7 +65,9 @@ struct State {
     std::unordered_map<u64, std::shared_ptr<std::vector<u32>>> spirv;      ///< by VkShaderModule
     std::unordered_map<u64, std::shared_ptr<Metal::ShaderModule>> modules; ///< by VkShaderModule
     /// Metal PSOs hold compiled shader pointers beyond a Vulkan module handle's lifetime.
-    /// Keep one module per distinct SPIR-V, even when Vulkan reuses a handle.
+    /// Keep one module per distinct SPIR-V, even when Vulkan reuses a handle. PruneWarmModules
+    /// removes unreferenced wrappers after CompileAheadWork while preserving any module referenced
+    /// by live Vulkan handles or live PsoCache entries.
     std::unordered_map<u64, std::vector<std::shared_ptr<Metal::ShaderModule>>> module_cache;
 
     std::atomic<u32> graphics_ok{}, graphics_failed{}, compute_ok{}, compute_failed{};
@@ -254,8 +257,24 @@ void Graphics(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::Shader
     }
 }
 
+struct WarmScope {
+    bool prev_warming;
+    bool prev_to_archive;
+    explicit WarmScope(bool to_archive)
+        : prev_warming{Metal::PsoCache::warming},
+          prev_to_archive{Metal::PsoCache::warming_to_archive} {
+        Metal::PsoCache::warming = true;
+        Metal::PsoCache::warming_to_archive = to_archive;
+    }
+    ~WarmScope() {
+        Metal::PsoCache::warming = prev_warming;
+        Metal::PsoCache::warming_to_archive = prev_to_archive;
+    }
+};
+
 bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModule> modules,
-          std::span<const bool> has_stage, std::span<const VertexInput> inputs, std::string* why) {
+          std::span<const bool> has_stage, std::span<const VertexInput> inputs, std::string* why,
+          bool to_archive) {
     @autoreleasepool {
         auto& s = Get();
         std::array<const Metal::ShaderModule*, Vulkan::MaxShaderStages> stages{};
@@ -272,9 +291,8 @@ bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModu
         for (const auto& in : inputs) {
             attributes.push_back({in.location, in.per_instance, in.divisor});
         }
-        Metal::PsoCache::warming = true;
+        const WarmScope scope{to_archive};
         const Metal::GraphicsPsos psos = s.factory.BuildGraphics(key, stages, attributes, false);
-        Metal::PsoCache::warming = false;
         if (!psos.render && why) *why = psos.error;
         return psos.render != nullptr;
     }
@@ -288,11 +306,55 @@ bool WarmCompute(vk::ShaderModule module) {
             return false;
         }
         std::string why;
-        Metal::PsoCache::warming = true;
+        const WarmScope scope{false};
         const Metal::ComputePipeline* pipeline = s.factory.BuildCompute(Vulkan::ComputePipelineKey{0}, *metal, why);
-        Metal::PsoCache::warming = false;
         return pipeline != nullptr;
     }
+}
+
+void BeginWarmArchive() {
+    Get().pso.BeginWarmArchive();
+}
+
+bool FinishWarmArchive(bool complete) {
+    return Get().pso.FinishWarmArchive(complete);
+}
+
+bool ArchiveEnabled() {
+    return Get().pso.ArchiveEnabled();
+}
+
+u64 ArchiveDescriptorCount() {
+    return Get().pso.ArchiveDescriptorCount();
+}
+
+size_t PruneWarmModules() {
+    auto& s = Get();
+    if (!s.factory.DrainPrefetch()) {
+        return 0;
+    }
+    const auto pso_refs = s.pso.ReferencedShaders();
+    size_t pruned = 0;
+    std::scoped_lock lock{s.mutex};
+    std::unordered_set<const Metal::ShaderModule*> live;
+    live.reserve(s.modules.size());
+    for (const auto& [_, mod] : s.modules) {
+        live.insert(mod.get());
+    }
+    for (auto it = s.module_cache.begin(); it != s.module_cache.end();) {
+        auto& vec = it->second;
+        const size_t before = vec.size();
+        std::erase_if(vec, [&](const std::shared_ptr<Metal::ShaderModule>& m) {
+            return !live.contains(m.get()) && !m->OwnsAny(pso_refs);
+        });
+        pruned += before - vec.size();
+        if (vec.empty()) {
+            it = s.module_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return pruned;
 }
 
 void Compute(const Vulkan::ComputePipelineKey& key, vk::ShaderModule module,

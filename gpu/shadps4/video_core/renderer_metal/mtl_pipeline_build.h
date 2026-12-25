@@ -15,6 +15,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,8 @@ public:
     [[nodiscard]] u64 Hash() const noexcept {
         return hash;
     }
+    /// True when any compiled form owned by this module is in `refs`.
+    [[nodiscard]] bool OwnsAny(const std::unordered_set<const CompiledShader*>& refs) const;
 
 private:
     friend class PipelineFactory;
@@ -98,6 +101,9 @@ public:
     /// compile side by side. BuildGraphics and BuildCompute wait for what is unfinished, or
     /// compile it themselves if no thread has reached it. BB_SHADER_PREFETCH=0: off.
     void Prefetch(std::shared_ptr<const ShaderModule> module);
+    /// Waits until every queued or running prefetch compile finishes and releases its module.
+    /// Returns true if all prefetch work drained, or false after 10 s without progress.
+    bool DrainPrefetch();
 
     /// The pipelines of a draw with `key`. `modules` by Shader::SwStage (null: the stage is not
     /// used). `attributes` in the fetch shader's order (the order of key.vertex_buffer_formats).
