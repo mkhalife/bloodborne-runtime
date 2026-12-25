@@ -120,8 +120,11 @@ void OcclusionQueries::Resolve() {
     }
     auto& stream = buffer_cache.GetStreamBuffer();
     const u64 entries_size = entries.size() * sizeof(EventEntry);
+    // occlusion_resolve.comp's Event starts with a uvec2, which requires 8-byte offset alignment
+    // on Metal even though the Metal backend reports a storage_min_alignment of 4.
     const u64 entries_offset =
-        stream.Copy(entries.data(), entries_size, device.GetCapabilities().storage_min_alignment);
+        stream.Copy(entries.data(), entries_size,
+                    std::max<u64>(device.GetCapabilities().storage_min_alignment, 8));
     const bool clear_total = !total_cleared;
     total_cleared = true;
     namespace Backend = VideoCore::Backend;
