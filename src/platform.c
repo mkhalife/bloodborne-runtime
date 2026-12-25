@@ -147,7 +147,6 @@ uint32_t bb_guest_tls_displacement(void) { return 0; }
 #include <pthread/qos.h>
 #include <objc/objc.h>
 #include <mach/mach.h>
-#include <dispatch/dispatch.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 /* iOS (proof of concept) has no <mach/mach_vm.h>; its vm_* calls take 64-bit addresses on arm64. */
@@ -173,16 +172,8 @@ int bb_list_threads(BbThreadTime *out, int max) {
             out[n].id=ident.thread_id;
             out[n].cpu_ns=ext.pth_user_time+ext.pth_system_time;
             snprintf(out[n].name,sizeof(out[n].name),"%s",ext.pth_name);
-#if !TARGET_OS_IPHONE
-            /* A dispatch worker has no name: its queue's label names it (Metal's queues live as
-             * long as the device; the queue pointer is read without faulting). */
-            uint64_t queue=0;
-            if (!out[n].name[0] && ident.dispatch_qaddr &&
-                bb_read_memory(&queue,(uintptr_t)ident.dispatch_qaddr,sizeof(queue))==sizeof(queue) && queue) {
-                const char *label=dispatch_queue_get_label((dispatch_queue_t)(uintptr_t)queue);
-                if (label) snprintf(out[n].name,sizeof(out[n].name),"q:%s",label);
-            }
-#endif
+            /* Use ext.pth_name only: reading another thread's unretained dispatch_qaddr
+             * and calling dispatch_queue_get_label races with queue teardown. */
             ++n;
         }
         mach_port_deallocate(mach_task_self(),threads[i]);
