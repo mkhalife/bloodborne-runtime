@@ -50,13 +50,18 @@ void Compute(const Vulkan::ComputePipelineKey& key, vk::ShaderModule module, vk:
 bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModule> modules,
           std::span<const bool> has_stage, std::span<const VertexInput> inputs,
           std::string* why = nullptr, bool to_archive = false);
-bool WarmCompute(vk::ShaderModule module);
+bool WarmCompute(vk::ShaderModule module, bool to_archive = false);
 void BeginWarmArchive();
 bool FinishWarmArchive(bool complete = true);
+/// Protects a loaded warm archive from being overwritten by play flushes during a skipped-warm-up
+/// session (newly noted pipelines are merged on the next warm-up launch; unnoted geometry and
+/// fixed-quad pipelines wait for a later warm-up).
+void SetWarmArchiveProtected(bool protected_);
 bool ArchiveEnabled();
 u64 ArchiveDescriptorCount();
 /// Drains shader prefetch threads and removes Metal shader modules no longer referenced by any
-/// live Vulkan shader handle or live PsoCache pipeline entry. Returns how many modules were pruned.
+/// live Vulkan shader handle or live PsoCache pipeline entry. Returns how many modules were pruned
+/// (0 without pruning if DrainPrefetch() times out after 10 s without progress).
 size_t PruneWarmModules();
 /// Around the game pipelines' vkCreate*Pipelines: the layer's generic translation skips them.
 struct GameBuildScope {
@@ -78,13 +83,14 @@ inline bool Warm(const Vulkan::GraphicsPipelineKey&, std::span<const vk::ShaderM
                  bool = false) {
     return false;
 }
-inline bool WarmCompute(vk::ShaderModule) {
+inline bool WarmCompute(vk::ShaderModule, bool = false) {
     return false;
 }
 inline void BeginWarmArchive() {}
 inline bool FinishWarmArchive(bool = true) {
     return false;
 }
+inline void SetWarmArchiveProtected(bool) {}
 inline bool ArchiveEnabled() {
     return false;
 }

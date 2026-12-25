@@ -643,23 +643,31 @@ In `all` mode, each pipeline is built into Metal's own cache and released: it is
 memory nor put in the binary archive. Nothing is shipped.
 
 In `seen` mode (`BB_SHADER_COMPILE=seen`; `BB_PIPELINE_SEED=<file>` merges a seed list first), only
-programs referenced by `pipelines-seen.bin` are translated and warmed, and the warmed pipeline
-descriptors are written to `pipelines.binaryarchive` (persisting the full replacement floor with a
-`warm` tag in `.count`) and reloaded before play. Its marker (`pipelines-ahead-seen.complete`) is
-written when `BuildPlanned` succeeds (at least one pipeline built and failed or missing-shader
-entries do not exceed `max(2, 5%)`) and either `FinishWarmArchive()` saves and reloads the archive
-with no add failures, every warmed pipeline already hit the loaded archive (tagging `.count` with
-`warm`), or `BB_METAL_ARCHIVE=0` is explicitly set (left unwritten under `MTL_SHADER_VALIDATION=1`).
-It reruns when `pipelines-seen.bin` grows, the shader version or OS/hardware changes, the archive
-flag toggles, or the archive is missing or below the recorded descriptor count. Warm module wrappers
-not referenced by live handles or cached PSOs and warm descriptors are cleared after every mode
-(`SharedLibrary`'s static `MTLLibrary` map stays resident).
+graphics, tessellation, and compute programs with recorded binding specs (up to 16 buffers and 16
+images; raw format/type bitfields and cube mask stored in `ComputeSeenSpec`) from
+`pipelines-seen.bin` are translated and warmed into `pipelines.binaryarchive`, without the
+speculative compute format sweep.
+Descriptors are deduplicated before writing and counting (with labels cleared so `WarmUp()`,
+`BuildPlanned()`, `WarmCompute()`, and live play match), kept across later play writes in the same
+session, and protected from play writes on skipped-warm-up sessions. The full replacement floor is
+persisted with a `warm` tag in `.count`. Its marker (`pipelines-ahead-seen.complete`) is written
+when graphics succeed (when any graphics are noted: at least one built and failed, missing-shader,
+or missing-form entries do not exceed `max(2, 5%)`), seen compute programs succeed (when any are
+noted: missing/failed programs do not exceed `max(2, 5%)`), at least one pipeline built overall,
+and either `FinishWarmArchive()` saves and reloads the archive with no add failures, every warmed
+pipeline already hit the loaded archive (tagging `.count` with `warm`), or `BB_METAL_ARCHIVE=0` is
+explicitly set (left unwritten under `MTL_SHADER_VALIDATION=1`). It reruns when `pipelines-seen.bin`
+grows, the shader version or OS/hardware changes, the archive flag toggles, or the archive is
+missing or below the recorded descriptor count. Warm module wrappers not referenced by live handles
+or cached PSOs are cleared after every mode unless `DrainPrefetch()` times out (`SharedLibrary`'s
+static `MTLLibrary` map stays resident).
 
-With the setting on, each pipeline a session builds is still noted in the cache's
-`pipelines-seen.bin` (`BB_PIPELINE_NOTE=1` also records without compiling ahead) and added to the
-next plan; `all` mode returns when four new states have been seen, so that what the rules miss is
-still built. `BB_PIPELINE_PLAN_CHECK=<file of noted pipelines>`
-(with `BB_SHADER_COMPILE=1`) prints how many of those the rules alone plan, then exits: 295 of the
+With the setting on, each graphics pipeline a session builds is still noted in the cache's
+`pipelines-seen.bin` (and compute programs with up to 16 buffers/images; `BB_PIPELINE_NOTE=1` also
+records without compiling ahead) and graphics pipelines are added to the next plan; `all` mode
+returns when four new graphics states have been seen, so that what the rules miss is still built.
+`BB_PIPELINE_PLAN_CHECK=<file of noted pipelines>` (with `BB_SHADER_COMPILE=1`) prints how many of
+the graphics pipelines the rules alone plan, then exits: 295 of the
 308 of one Clinic session. Unused colour slots hold stale registers that no backend reads, and the
 check ignores them.
 

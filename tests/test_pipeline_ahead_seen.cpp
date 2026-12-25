@@ -76,6 +76,41 @@ int main() {
     assert(Vulkan::MergeNotedPipelines(dst, bad) == 0);
     assert(Vulkan::ReadNotedPipelines(dst).size() == 3);
 
+    // 4. Compute sentinel entries (vertex == 0, pixel == program hash): round-trip exact
+    // ComputeSeenSpec bindings, deduplicate identical specs, keep distinct binding specs for the
+    // same program hash separate, and stay excluded from CountStates.
+    Vulkan::ComputeSeenSpec spec1{};
+    spec1.magic = 1;
+    spec1.num_buffers = 1;
+    spec1.num_images = 1;
+    spec1.buffers[0] = {16, 14, 7, 0x4567, 0, 0};
+    spec1.images[0] = {1, 10, 0, 0x4567, 9, 0};
+    Vulkan::ComputeSeenSpec spec2 = spec1;
+    spec2.images[0].data_format = 14;
+    spec2.cubes_mask = 1ull;
+    Vulkan::AheadPipeline cs1{}, cs2{}, cs3{};
+    Vulkan::WriteComputeSpec(cs1, 0x9999, spec1);
+    Vulkan::WriteComputeSpec(cs2, 0x9999, spec2);
+    Vulkan::WriteComputeSpec(cs3, 0xAAAA, spec1);
+    assert(!Vulkan::IsCompute(a));
+    assert(Vulkan::IsCompute(cs1) && Vulkan::IsCompute(cs2) && Vulkan::IsCompute(cs3));
+    const u32 states_before_cs = Vulkan::CountStates(read_dst);
+    Vulkan::NotePipeline(dst, cs1);
+    Vulkan::NotePipeline(dst, cs1); // identical spec deduplicated
+    Vulkan::NotePipeline(dst, cs2); // same program hash, different binding spec -> kept
+    Vulkan::NotePipeline(src, cs3);
+    assert(Vulkan::MergeNotedPipelines(dst, src) == 1);
+    read_dst = Vulkan::ReadNotedPipelines(dst);
+    assert(read_dst.size() == 6);
+    assert(Vulkan::IsCompute(read_dst[3]) && read_dst[3].pixel == 0x9999);
+    const auto r1 = Vulkan::ReadComputeSpec(read_dst[3]);
+    assert(r1.magic == 1 && r1.buffers[0].stride == 16 && r1.buffers[0].data_format == 14 &&
+           r1.images[0].data_format == 10 && r1.cubes_mask == 0);
+    const auto r2 = Vulkan::ReadComputeSpec(read_dst[4]);
+    assert(r2.magic == 1 && r2.images[0].data_format == 14 && r2.cubes_mask == 1ull);
+    assert(Vulkan::IsCompute(read_dst[5]) && read_dst[5].pixel == 0xAAAA);
+    assert(Vulkan::CountStates(read_dst) == states_before_cs);
+
     fs::remove_all(root, ec);
     std::printf("pipeline-ahead-seen-test: OK\n");
     return 0;

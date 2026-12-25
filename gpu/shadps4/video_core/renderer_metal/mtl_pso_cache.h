@@ -242,7 +242,9 @@ public:
     /// since the last write.
     ///
     /// Flush: waits for a write in flight, then writes now if pipelines are pending and the write
-    /// is not deferred. For a normal archive, writes are deferred without clearing pending
+    /// is not deferred. On a skipped-warm-up seen session (SetWarmArchiveProtected(true)), writes
+    /// are deferred regardless of descriptor count. Otherwise, for a normal archive, writes are
+    /// deferred without clearing pending
     /// pipelines until the replacement threshold (half the `.count` sidecar, or 64 descriptors if
     /// no sidecar exists and the file is at least 1 MiB) is met, unless 64 descriptors accumulate
     /// with fewer than 10% served from the archive (a stale archive). For a warm archive
@@ -258,14 +260,18 @@ public:
     void BeginWarmArchive();
     /// Resumes the background writer, writes the archive once if pending (bypassing ShouldDefer so
     /// a completed warm-up is not discarded), reloads the freshly written file into `archive` for
-    /// immediate lookup, persists the full replacement floor with a `warm` tag in `.count`, and
-    /// clears all retained warm descriptors (SharedLibrary's static MTLLibrary map stays resident).
+    /// immediate lookup, and persists the full replacement floor with a `warm` tag in `.count`.
     /// When every warmed pipeline already hit the loaded archive, updates `.count` with the
-    /// `warm` tag without rewriting or reloading. Call before concurrent pipeline builds begin
-    /// (updates `archive_loaded`). Returns true only when an archive is active on disk covering
-    /// the warmed pipelines (false when disabled, empty, incomplete, any descriptor failed to add,
-    /// or writing/reloading failed).
+    /// `warm` tag without rewriting or reloading. On success, retains the deduplicated descriptors
+    /// so later play writes in the same session keep all warmed pipelines alongside new ones; on
+    /// failure, clears them. Call before concurrent pipeline builds begin (updates
+    /// `archive_loaded`). Returns true only when an archive is active on disk covering the warmed
+    /// pipelines (false when disabled, empty, incomplete, any descriptor failed to add, or
+    /// writing/reloading failed).
     bool FinishWarmArchive(bool complete = true);
+    /// When true, defers play-time archive writes during a session that skipped warm-up so a
+    /// partial zone visit cannot replace a warmed archive.
+    void SetWarmArchiveProtected(bool protected_);
     /// True when the Metal binary archive is active on this PsoCache.
     bool ArchiveEnabled() const;
     /// Descriptor count stored in the `.count` sidecar beside `archive_path` (0 if missing).

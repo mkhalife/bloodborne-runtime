@@ -39,6 +39,7 @@ vertex float4 v_main(uint vid [[vertex_id]]) {
 fragment float4 f_main() {
     return float4(0.25, 0.5, 0.75, 1.0);
 }
+kernel void c_main() {}
 )";
 
 int main() {
@@ -61,7 +62,8 @@ int main() {
         assert(lib != nil);
         id<MTLFunction> vfn = [lib newFunctionWithName:@"v_main"];
         id<MTLFunction> ffn = [lib newFunctionWithName:@"f_main"];
-        assert(vfn != nil && ffn != nil);
+        id<MTLFunction> cfn = [lib newFunctionWithName:@"c_main"];
+        assert(vfn != nil && ffn != nil && cfn != nil);
 
         Metal::CompiledShader vs;
         vs.stage = Metal::ShaderStage::Vertex;
@@ -74,6 +76,13 @@ int main() {
         fs_shader.entry = "f_main";
         fs_shader.library = (__bridge_retained void*)lib;
         fs_shader.function = (__bridge_retained void*)ffn;
+
+        Metal::CompiledShader cs_shader;
+        cs_shader.stage = Metal::ShaderStage::Compute;
+        cs_shader.entry = "c_main";
+        cs_shader.local_size = {1, 1, 1};
+        cs_shader.library = (__bridge_retained void*)lib;
+        cs_shader.function = (__bridge_retained void*)cfn;
 
         Vulkan::GraphicsPipelineKey key{};
         key.num_color_attachments = 1;
@@ -118,10 +127,13 @@ int main() {
             assert(refs.contains(&vs) && refs.contains(&fs_shader));
         }
         {
-            // Warm with a second distinct color format (RGBA16F vs RGBA8) so written_count=2.
+            // Warm the same render state twice under different labels (stage_hashes) to verify
+            // descriptor deduplication, plus a second distinct format (RGBA16F) and a compute kernel.
             Metal::Device device;
             Metal::PsoCache cache{device, cache_dir};
             assert(cache.ArchiveLoaded());
+            Vulkan::GraphicsPipelineKey key_dup = key;
+            key_dup.stage_hashes[u32(Shader::SwStage::Vertex)] = 0x1234;
             Vulkan::GraphicsPipelineKey key2 = key;
             key2.color_buffers[0].data_format = AmdGpu::DataFormat::Format16_16_16_16;
             key2.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
@@ -129,54 +141,70 @@ int main() {
             Metal::PsoCache::warming = true;
             Metal::PsoCache::warming_to_archive = true;
             assert(cache.GetRenderPipeline(key, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key_dup, &vs, &fs_shader, {}) != nullptr);
             assert(cache.GetRenderPipeline(key2, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetComputePipeline(Vulkan::ComputePipelineKey{0x42}, &cs_shader) != nullptr);
             Metal::PsoCache::warming = false;
             Metal::PsoCache::warming_to_archive = false;
             assert(cache.FinishWarmArchive());
             assert(cache.GetCounters().archive_writes.load() == 1);
-            assert(cache.ArchiveDescriptorCount() == 2);
-            // Compile 1 brand-new pipeline (recorded.count == 1 < min_replace == 2): must defer!
+            // Expect 3 unique descriptors (key deduped, key2, compute), not 4.
+            assert(cache.ArchiveDescriptorCount() == 3);
+            // Compile 1 brand-new pipeline: because FinishWarmArchive retained the 3 warmed
+            // descriptors, Flush() writes all 4 (preserving key, key2, and compute).
             Vulkan::GraphicsPipelineKey key3 = key;
             key3.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32_32_32;
             key3.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
             assert(cache.GetRenderPipeline(key3, &vs, &fs_shader, {}) != nullptr);
             assert(cache.Flush());
-            assert(cache.GetCounters().archive_writes.load() == 1);
+            assert(cache.GetCounters().archive_writes.load() == 2);
+            assert(cache.ArchiveDescriptorCount() == 4);
         }
         {
-            // Third cache instance loads the `2 warm` archive from disk: full floor must persist!
+            // Third cache instance loads the `4 warm` archive from disk: full floor persists and
+            // SetWarmArchiveProtected(true) defers play writes even after recording 4 descriptors.
             Metal::Device device;
             Metal::PsoCache cache{device, cache_dir};
             assert(cache.ArchiveLoaded());
-            assert(cache.ArchiveDescriptorCount() == 2);
+            assert(cache.ArchiveDescriptorCount() == 4);
+            cache.SetWarmArchiveProtected(true);
+            Vulkan::GraphicsPipelineKey key2 = key;
+            key2.color_buffers[0].data_format = AmdGpu::DataFormat::Format16_16_16_16;
+            key2.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
             Vulkan::GraphicsPipelineKey key3 = key;
             key3.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32_32_32;
             key3.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+            Vulkan::GraphicsPipelineKey key4 = key;
+            key4.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32;
+            key4.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+            assert(cache.GetRenderPipeline(key, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key2, &vs, &fs_shader, {}) != nullptr);
             assert(cache.GetRenderPipeline(key3, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key4, &vs, &fs_shader, {}) != nullptr);
             assert(cache.Flush());
             assert(cache.GetCounters().archive_writes.load() == 0);
-            assert(cache.ArchiveDescriptorCount() == 2);
+            assert(cache.ArchiveDescriptorCount() == 4);
         }
         {
-            // Fourth cache instance loads the `2 warm` archive: warming an unarchived format
-            // (`Format32_32_32_32`, forcing a miss) with complete=false must return false and
-            // leave the existing 2-entry archive intact.
+            // Fourth cache instance loads the `4 warm` archive: warming an unarchived format
+            // (`Format32_32`, forcing a miss) with complete=false must return false and leave the
+            // existing 4-entry archive intact.
             Metal::Device device;
             Metal::PsoCache cache{device, cache_dir};
             assert(cache.ArchiveLoaded());
-            assert(cache.ArchiveDescriptorCount() == 2);
+            assert(cache.ArchiveDescriptorCount() == 4);
             cache.BeginWarmArchive();
-            Vulkan::GraphicsPipelineKey key3 = key;
-            key3.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32_32_32;
-            key3.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+            Vulkan::GraphicsPipelineKey key4 = key;
+            key4.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32;
+            key4.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
             Metal::PsoCache::warming = true;
             Metal::PsoCache::warming_to_archive = true;
-            assert(cache.GetRenderPipeline(key3, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key4, &vs, &fs_shader, {}) != nullptr);
             Metal::PsoCache::warming_to_archive = false;
             Metal::PsoCache::warming = false;
             assert(!cache.FinishWarmArchive(/*complete=*/false));
             assert(cache.GetCounters().archive_writes.load() == 0);
-            assert(cache.ArchiveDescriptorCount() == 2);
+            assert(cache.ArchiveDescriptorCount() == 4);
         }
 
         fs::remove_all(cache_dir, ec);

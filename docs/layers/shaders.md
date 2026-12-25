@@ -10,12 +10,16 @@ them once, ahead of time, rather than replace them by hand.
 
 - **A compile step** in the launcher's recompiler settings: off by default, it builds shaders and
   pipelines from the player's own game files (nothing shipped). Full-plan mode writes
-  `pipelines-ahead.complete`; seen-only mode (`BB_SHADER_COMPILE=seen`) warms from
-  `pipelines-seen.bin`, saves warmed pipelines into `pipelines.binaryarchive` with a `warm` floor
-  tag in `.count`, and writes `pipelines-ahead-seen.complete` when `BuildPlanned` succeeds (at
-  least one pipeline built and failed or missing-shader entries do not exceed `max(2, 5%)`) and
-  either the archive is saved and reloaded with no add failures, every warmed pipeline already hit
-  the loaded archive, or `BB_METAL_ARCHIVE=0` is set (left unwritten under
+  `pipelines-ahead.complete`; seen-only mode (`BB_SHADER_COMPILE=seen`) warms graphics,
+  tessellation, and compute binding specs (up to 16 buffers/images, raw format/type bitfields and
+  cube mask) from `pipelines-seen.bin` (without speculative compute format sweeps), saves deduplicated descriptors into `pipelines.binaryarchive` with a
+  `warm` floor tag in `.count` (retaining warmed descriptors for same-session play writes and
+  deferring play writes on skipped-warm-up runs), and writes `pipelines-ahead-seen.complete` when
+  graphics succeed (when any graphics are noted: at least one built and failed, missing-shader, or
+  missing-form entries do not exceed `max(2, 5%)`), seen compute programs succeed (when any are
+  noted: missing/failed programs do not exceed `max(2, 5%)`), at least one pipeline built overall,
+  and either the archive is saved and reloaded with no add failures, every warmed pipeline already
+  hit the loaded archive, or `BB_METAL_ARCHIVE=0` is set (left unwritten under
   `MTL_SHADER_VALIDATION=1`). Both markers record the OS build and hardware model so the step runs
   again when either changes, because Metal's pipeline archive is started over then.
 - **Pipelines from the engine's rules:** which targets, blends and vertex formats each pass uses.

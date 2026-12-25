@@ -696,6 +696,73 @@ void PipelineCache::NoteForCompile(const PipelineSelection& selection) {
                   .key = key});
 }
 
+void PipelineCache::NoteComputeForCompile(const Shader::Info& info) {
+    static const bool wanted = [] {
+        if (ParseShaderCompileMode() != ShaderCompileMode::Off) {
+            return true;
+        }
+        const char* note = std::getenv("BB_PIPELINE_NOTE");
+        return note && *note && note[0] != '0';
+    }();
+    if (!wanted || !device.GetCapabilities().free_colour || info.pgm_hash == 0) {
+        return;
+    }
+    if (info.buffers.size() > ComputeSeenSpec::MaxBindings ||
+        info.images.size() > ComputeSeenSpec::MaxBindings) {
+        return; // partial binding specs would translate the wrong compute shader
+    }
+    const bool has_formatted_buffer = std::ranges::any_of(
+        info.buffers, [](const auto& buffer) { return buffer.is_formatted; });
+    if (info.FlatUserData().empty() && (has_formatted_buffer || !info.images.empty())) {
+        return;
+    }
+    ComputeSeenSpec spec{};
+    spec.magic = 1;
+    const size_t nbuf = info.buffers.size();
+    const size_t nimg = info.images.size();
+    spec.num_buffers = u8(nbuf);
+    spec.num_images = u8(nimg);
+    for (size_t i = 0; i < nbuf; ++i) {
+        if (!info.buffers[i].is_formatted) {
+            continue;
+        }
+        const AmdGpu::Buffer b = info.buffers[i].GetSharp(info);
+        if (!b.Valid()) {
+            continue;
+        }
+        // Store raw GCN format bitfields so replay applies RemapSwizzle/MapNumberConversion once.
+        spec.buffers[i] = {
+            .stride = u16(std::min<u32>(b.GetStride(), 0xffffu)),
+            .data_format = u8(b.data_format),
+            .num_format = u8(b.num_format),
+            .swizzle = u16((u32(b.dst_sel_x) << 12) | (u32(b.dst_sel_y) << 8) |
+                           (u32(b.dst_sel_z) << 4) | u32(b.dst_sel_w)),
+        };
+    }
+    for (size_t i = 0; i < nimg; ++i) {
+        const AmdGpu::Image img = info.images[i].GetSharp(info);
+        if (!img.Valid()) {
+            continue;
+        }
+        // Store raw GCN format/type bitfields and IsCube() (GetType() collapses Cube to 2DArray).
+        spec.images[i] = {
+            .stride = 1,
+            .data_format = u8(img.data_format),
+            .num_format = u8(img.num_format),
+            .swizzle = u16((u32(img.dst_sel_x) << 12) | (u32(img.dst_sel_y) << 8) |
+                           (u32(img.dst_sel_z) << 4) | u32(img.dst_sel_w)),
+            .image_type = u8(img.type),
+        };
+        if (img.IsCube()) {
+            spec.cubes_mask |= (1ull << i);
+        }
+    }
+    AheadPipeline entry{};
+    WriteComputeSpec(entry, info.pgm_hash, spec);
+    NotePipeline(Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "pipelines-seen.bin",
+                 entry);
+}
+
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
@@ -782,6 +849,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             device, profile, compute_key, *sel.infos[0],
             sel.modules[0], sdata, false);
         RegisterPipelineData(compute_key, sdata);
+        if (it.value() && it.value()->Handle()) {
+            NoteComputeForCompile(*sel.infos[0]);
+        }
         ++num_new_pipelines;
 
         if (EmulatorSettings.IsShaderCollect()) {
@@ -1444,6 +1514,7 @@ static struct {
 } list_shape;
 static const Shader::Info::ListBinding* list_buffers{};
 static const Shader::Info::ListBinding* list_images{};
+static const u64* list_cubes_override{};
 /// A program's SPIR-V for each number class of its vertex attributes (0 float, 1 signed, 2
 /// unsigned) it was translated with; pixel programs have one, with no attributes.
 static std::unordered_map<u64, std::vector<std::pair<std::vector<u8>, u64>>> program_spirv;
@@ -1495,7 +1566,7 @@ static u64 list_last_spirv = 0;
 /// Builds the planned pipelines on half the cores. In archive mode every planned pipeline is
 /// visited so FinishWarmArchive writes the complete set; otherwise previously recorded entries are
 /// skipped and a stopped run resumes. Returns true when at least one planned pipeline built and
-/// failed or missing-shader entries do not exceed max(2, 5%).
+/// failed, missing-shader, or missing-form entries do not exceed max(2, 5%).
 static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
                          const std::unordered_map<u64, vk::ShaderModule>& modules,
                          bool to_archive) {
@@ -1508,6 +1579,9 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
         std::unordered_set<u64> ids;
         ids.reserve(planned.size());
         for (const auto& pipeline : planned) {
+            if (IsCompute(pipeline)) {
+                continue;
+            }
             const u64 hull = pipeline.key.stage_hashes[u32(SwStage::TessellationControl)];
             const u64 domain = pipeline.key.stage_hashes[u32(SwStage::TessellationEval)];
             const u64 id = XXH3_64bits_withSeed(&pipeline.key, sizeof(pipeline.key),
@@ -1661,10 +1735,10 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
     }
     std::fflush(stdout);
     const u32 built_count = made.load();
-    const u32 bad = failed.load() + no_shader.load();
-    // Tolerate a small number of permanently unbuildable or missing-shader entries (up to 5%,
-    // minimum 2) while rejecting widespread failures so a mostly failed warm-up neither overwrites
-    // a good archive nor writes the completion marker.
+    const u32 bad = failed.load() + no_shader.load() + no_form.load();
+    // Tolerate a small number of permanently unbuildable, missing-shader, or missing-form entries
+    // (up to 5%, minimum 2) while rejecting widespread failures so a mostly failed warm-up neither
+    // overwrites a good archive nor writes the completion marker.
     return built_count > 0 && bad <= std::max<u32>(2, (built_count + bad) / 20);
 }
 
@@ -1778,6 +1852,7 @@ __attribute__((noinline)) int PipelineCache::TranslateForCompile(HwStage hw, SwS
     guess.list_swizzle = list_format[3];
     guess.list_buffers = list_buffers;
     guess.list_images = list_images;
+    guess.list_cubes = list_cubes_override;
     guess.tess_override = list_tess;
     Shader::Backend::Bindings next{};
     if (sw != SwStage::Compute) {
@@ -1863,6 +1938,7 @@ void PipelineCache::CompileAhead() {
             if (cur_archive_flag >= 0 && version == Serialization::ShaderBinaryVersion &&
                 system == current && seen.size() <= built_count &&
                 marker_archive_flag == cur_archive_flag && archive_ok) {
+                MetalShadow::SetWarmArchiveProtected(true);
                 return;
             }
             if (built_count && system != current) {
@@ -1925,9 +2001,17 @@ void PipelineCache::CompileAheadWork() {
         return;
     }
     std::unordered_set<u64> needed_programs;
+    std::unordered_map<u64, std::vector<ComputeSeenSpec>> needed_compute;
     if (seen_mode) {
         needed_programs.reserve(seen.size() * 2);
         for (const auto& p : seen) {
+            if (IsCompute(p)) {
+                const auto spec = ReadComputeSpec(p);
+                if (spec.magic == 1) {
+                    needed_compute[p.pixel].push_back(spec);
+                }
+                continue;
+            }
             if (p.vertex) needed_programs.insert(p.vertex);
             if (p.pixel) needed_programs.insert(p.pixel);
             if (const u64 hull = p.key.stage_hashes[u32(SwStage::TessellationControl)]) {
@@ -1976,6 +2060,63 @@ void PipelineCache::CompileAheadWork() {
         }
         if (kind == 4) {
             if (seen_mode) {
+                const auto it = needed_compute.find(hash);
+                if (it == needed_compute.end()) {
+                    continue;
+                }
+                const std::span<const u32> code{blob.data() + offset / 4, length / 4};
+                ++programs;
+                for (const auto& spec : it->second) {
+                    Shader::RuntimeInfo rt{};
+                    rt.Initialize(HwStage::Compute, SwStage::Compute);
+                    rt.props.num_user_data = (rsrc2 >> 1) & 0x1f;
+                    rt.props.num_allocated_vgprs = (rsrc1 & 0x3f) * 4;
+                    rt.props.fp_round_mode32 = AmdGpu::FpRoundMode((rsrc1 >> 12) & 3);
+                    rt.props.fp_round_mode16_64 = AmdGpu::FpRoundMode((rsrc1 >> 14) & 3);
+                    rt.props.fp_denorm_mode32 = AmdGpu::FpDenormMode((rsrc1 >> 16) & 3);
+                    rt.props.fp_denorm_mode16_64 = AmdGpu::FpDenormMode((rsrc1 >> 18) & 3);
+                    rt.hw.cs.workgroup_size = {z_format, col, en};
+                    rt.hw.cs.tgid_enable = {bool(rsrc2 >> 7 & 1), bool(rsrc2 >> 8 & 1),
+                                            bool(rsrc2 >> 9 & 1)};
+                    const Shader::ShaderParams params{
+                        .user_data = std::span<const u32, Shader::ShaderParams::NumShaderUserData>{
+                            zero_ud.data(), Shader::ShaderParams::NumShaderUserData},
+                        .code = code,
+                        .hash = hash,
+                    };
+                    std::array<Shader::Info::ListBinding, Shader::Info::ListBindings> by_buf{};
+                    std::array<Shader::Info::ListBinding, Shader::Info::ListBindings> by_img{};
+                    if (spec.magic == 1) {
+                        for (size_t i = 0; i < ComputeSeenSpec::MaxBindings; ++i) {
+                            const auto& b = spec.buffers[i];
+                            by_buf[i] = {b.stride, b.data_format, b.num_format, b.swizzle,
+                                         b.image_type};
+                            const auto& im = spec.images[i];
+                            by_img[i] = {im.stride, im.data_format, im.num_format, im.swizzle,
+                                         im.image_type};
+                        }
+                        list_buffers = by_buf.data();
+                        list_images = by_img.data();
+                        // Always pass the recorded cube mask (even 0) so replay does not fall back
+                        // to list_found_cubes heuristics.
+                        list_cubes_override = &spec.cubes_mask;
+                        list_format = {};
+                        list_image = 0;
+                    } else {
+                        continue; // skip legacy hash-only compute entries (no binding spec)
+                    }
+                    watch_ticket.fetch_add(1);
+                    const int why = TranslateForCompile(HwStage::Compute, SwStage::Compute, params,
+                                                        rt, code, nullptr, nullptr);
+                    list_buffers = nullptr;
+                    list_images = nullptr;
+                    list_cubes_override = nullptr;
+                    list_format = {};
+                    list_image = 0;
+                    if (why != 0) {
+                        ++(why == 2 ? asserts : why == 3 ? exceptions : faults);
+                    }
+                }
                 continue;
             }
             // Compute: every register is in the header; the formats are tried.
@@ -2303,18 +2444,32 @@ void PipelineCache::CompileAheadWork() {
 #endif
     const bool warm_seen_only = seen_mode || is_ios;
     const bool to_archive = seen_mode;
-    std::vector<AheadPipeline> planned = warm_seen_only ? seen : PlanPipelines(scan, seen);
-    std::printf("Pipeline compile: %zu seen, %zu planned (%s%s)\n", seen.size(), planned.size(),
-                warm_seen_only ? "seen only" : "full plan",
+    std::vector<AheadPipeline> planned;
+    if (warm_seen_only) {
+        planned.reserve(seen.size());
+        for (const auto& p : seen) {
+            if (!IsCompute(p)) {
+                planned.push_back(p);
+            }
+        }
+    } else {
+        planned = PlanPipelines(scan, seen);
+    }
+    std::printf("Pipeline compile: %zu seen (%zu graphics, %zu compute), %zu planned (%s%s)\n",
+                seen.size(),
+                std::ranges::count_if(seen, [](const AheadPipeline& p) { return !IsCompute(p); }),
+                std::ranges::count_if(seen, [](const AheadPipeline& p) { return IsCompute(p); }),
+                planned.size(), warm_seen_only ? "seen only" : "full plan",
                 to_archive ? ", writing binary archive" : "");
     std::fflush(stdout);
     // Pipelines need every shader's module; Metal's cache makes the compiled ones quick.
-    const bool need_modules = !planned.empty();
+    const bool need_modules = !planned.empty() || !needed_compute.empty();
     bb_list_shaders_done.store(u32(std::ranges::count_if(
         list_spirv, [&](u64 hash) { return compiled.contains(hash); })));
     bb_list_shaders_total.store(u32(list_spirv.size()));
     std::vector<VideoCore::Backend::ShaderHandle> modules;
     std::unordered_map<u64, vk::ShaderModule> native_modules;
+    std::vector<std::pair<u64, vk::ShaderModule>> compute_modules;
     constexpr u32 most_waiting = 64;
     const u32 already = bb_list_shaders_done.load();
     u32 submitted = already;
@@ -2340,7 +2495,11 @@ void PipelineCache::CompileAheadWork() {
         }
         modules.push_back(MakeShader(shader.spirv, GetShaderName(shader.stage, shader.program, 0)));
         if (shader.stage == HwStage::Compute) {
-            MetalShadow::WarmCompute(NativeModule(modules.back()));
+            if (to_archive) {
+                compute_modules.emplace_back(shader.spirv_hash, NativeModule(modules.back()));
+            } else {
+                MetalShadow::WarmCompute(NativeModule(modules.back()), false);
+            }
         }
         submitted += !known;
         native_modules[shader.spirv_hash] = NativeModule(modules.back());
@@ -2363,7 +2522,46 @@ void PipelineCache::CompileAheadWork() {
     if (to_archive) {
         MetalShadow::BeginWarmArchive();
     }
-    const bool build_ok = BuildPlanned(planned, CountStates(seen), native_modules, to_archive);
+    u32 compute_made = 0, compute_failed = 0;
+    std::unordered_set<u64> compute_spirv_built;
+    if (to_archive && !compute_modules.empty()) {
+        const auto cs_start = std::chrono::steady_clock::now();
+        for (const auto& [spv_hash, mod] : compute_modules) {
+            if (MetalShadow::WarmCompute(mod, /*to_archive=*/true)) {
+                ++compute_made;
+                compute_spirv_built.insert(spv_hash);
+            } else {
+                ++compute_failed;
+            }
+        }
+        std::printf("Pipeline compile (compute): %u built, %u failed, %.1f s\n", compute_made,
+                    compute_failed,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - cs_start)
+                        .count());
+        std::fflush(stdout);
+    }
+    size_t cs_built = 0;
+    for (const auto& [prog, _] : needed_compute) {
+        if (const auto it = program_spirv.find(prog); it != program_spirv.end()) {
+            if (std::ranges::any_of(it->second, [&](const auto& entry) {
+                    return compute_spirv_built.contains(entry.second);
+                })) {
+                ++cs_built;
+            }
+        }
+    }
+    // Outside seen mode, always call BuildPlanned even on an empty plan so it still writes
+    // pipelines-ahead.complete.
+    const bool gfx_ok =
+        (!to_archive || !planned.empty())
+            ? BuildPlanned(planned, CountStates(seen), native_modules, to_archive)
+            : true;
+    // Judge seen compute per program and treat missing seen compute programs as failures.
+    const size_t cs_total = needed_compute.size();
+    const size_t cs_bad = cs_total >= cs_built ? cs_total - cs_built : 0;
+    const bool cs_ok = cs_total == 0 || cs_bad <= std::max<size_t>(2, cs_total / 20);
+    const bool any_built = (!planned.empty() && gfx_ok) || cs_built > 0;
+    const bool build_ok = any_built && gfx_ok && cs_ok;
     if (to_archive) {
         const bool archive_on = MetalShadow::ArchiveEnabled();
         const bool saved = MetalShadow::FinishWarmArchive(build_ok);

@@ -863,6 +863,9 @@ std::vector<AheadPipeline> ReadNotedPipelines(const std::filesystem::path& path)
 u32 CountStates(std::span<const AheadPipeline> seen) {
     std::unordered_set<std::string> states;
     for (const auto& pipeline : seen) {
+        if (IsCompute(pipeline)) {
+            continue;
+        }
         states.insert(StateOf(pipeline.key));
     }
     return u32(states.size());
@@ -877,6 +880,9 @@ std::vector<AheadPipeline> PlanPipelines(const ShaderScan& scan, std::span<const
     std::unordered_map<std::string, Counts> fine;
     FormatTable formats;
     for (const auto& pipeline : seen) {
+        if (IsCompute(pipeline)) {
+            continue;
+        }
         if (const auto vertex = shaders.find(pipeline.vertex); vertex != shaders.end()) {
             formats.Learn(*vertex->second, pipeline.key);
         }
@@ -1079,11 +1085,19 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
     for (const auto& pipeline : planned) {
         exact.insert(whole(pipeline));
     }
-    const auto found = std::count_if(seen.begin(), seen.end(), [&](const AheadPipeline& pipeline) {
-        return exact.contains(whole(pipeline));
-    });
-    std::printf("Plan check: %zu planned; of %zu seen, %zu found\n", planned.size(), seen.size(),
-                size_t(found));
+    size_t gfx_seen = 0;
+    size_t found = 0;
+    for (const auto& pipeline : seen) {
+        if (IsCompute(pipeline)) {
+            continue;
+        }
+        ++gfx_seen;
+        if (exact.contains(whole(pipeline))) {
+            ++found;
+        }
+    }
+    std::printf("Plan check: %zu planned; of %zu seen, %zu found\n", planned.size(), gfx_seen,
+                found);
     // Each one not planned, with what the plan has for its shaders: the rule that misses it.
     std::unordered_map<u64, const ScannedShader*> by_hash;
     for (const auto& shader : scan.shaders) {
@@ -1097,7 +1111,7 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
         planned_states.emplace(pipeline.vertex, pipeline.pixel, StateOf(pipeline.key));
     }
     for (const auto& raw : seen) {
-        if (exact.contains(whole(raw))) {
+        if (IsCompute(raw) || exact.contains(whole(raw))) {
             continue;
         }
         const auto pipeline = clean(raw);

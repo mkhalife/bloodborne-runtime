@@ -165,8 +165,8 @@ struct PsoCache::Impl {
     u64 loaded_archive_bytes{};   ///< size of `archive_path` on disk
     u64 min_replace{};            ///< minimum descriptors required to replace a warm archive
     u64 last_written_count{};     ///< descriptors written by the most recent WriteArchive()
-    NSMutableArray* recorded = [NSMutableArray array]; ///< one descriptor per PSO key and stage
-    u64 recorded_hits{};          ///< descriptors served from the loaded archive this session
+    NSMutableOrderedSet* recorded = [NSMutableOrderedSet orderedSet]; ///< deduplicated descriptors
+    u64 recorded_hits{};          ///< unique descriptors served from the loaded archive
     bool shrink_guard_logged{};   ///< logged warm-archive deferral once since the last write
     u64 unwritten{};              ///< pipelines compiled since the last successful write
     /// The last write attempt (or the cache's creation): the writer waits its interval after it.
@@ -174,7 +174,9 @@ struct PsoCache::Impl {
     std::chrono::steady_clock::time_point last_compile = std::chrono::steady_clock::now();
     bool stop{};                  ///< the writer thread ends
     bool warm_in_progress{};      ///< BeginWarmArchive..FinishWarmArchive pauses WriterLoop/Flush
-    bool warm_archive_active{};   ///< archive was saved by FinishWarmArchive (no stale shrink)
+    bool warm_archive_active{};   ///< archive is warm-tagged (loaded, saved, or confirmed all-hits)
+    bool warm_populated_this_run{}; ///< FinishWarmArchive succeeded and retained warm descriptors
+    bool warm_archive_protected{}; ///< defer play writes on skipped-warm-up seen sessions
     std::condition_variable writer_cv;
     std::thread writer;           ///< PsoCache::WriterLoop
     std::mutex flush_mutex;       ///< one write at a time (writer thread or Flush)
@@ -247,6 +249,9 @@ id<MTLBinaryArchive> LoadArchiveFromDisk(id<MTLDevice> device,
 } // namespace
 
 bool PsoCache::Impl::ShouldDefer() const {
+    if (warm_archive_protected && !warm_populated_this_run) {
+        return true;
+    }
     if (min_replace == 0 || recorded.count >= min_replace) {
         return false;
     }
@@ -570,8 +575,8 @@ bool PsoCache::FinishWarmArchive(bool complete) {
             }
             if (reload_ok && impl->last_written_count > 0) {
                 archive_loaded = true;
-                // After warm-up clears `recorded`, persist and enforce the full written floor
-                // without stale-archive override so later play cannot shrink the warmed archive.
+                // Persist and enforce the full written floor without stale-archive override across
+                // restarts; retaining `recorded` below keeps warmed descriptors in later play writes.
                 impl->warm_archive_active = true;
                 impl->min_replace = std::max(impl->min_replace, impl->last_written_count);
                 ok = complete && no_add_failures;
@@ -587,10 +592,15 @@ bool PsoCache::FinishWarmArchive(bool complete) {
             impl->min_replace = std::max(impl->min_replace, cur_count);
             ok = true;
         }
-        // Drop every warm descriptor unconditionally so warm-up retains no descriptor references
-        // (SharedLibrary's static map stays resident).
-        [impl->recorded removeAllObjects];
-        impl->recorded_hits = 0;
+        if (ok) {
+            // Keep deduplicated warm descriptors so later play writes in this session preserve
+            // every warmed pipeline alongside newly compiled ones (SharedLibrary stays resident).
+            impl->warm_populated_this_run = true;
+        } else {
+            [impl->recorded removeAllObjects];
+            impl->recorded_hits = 0;
+            impl->warm_populated_this_run = false;
+        }
         impl->unwritten = 0;
         impl->shrink_guard_logged = false;
         impl->last_write = Clock::now();
@@ -598,8 +608,13 @@ bool PsoCache::FinishWarmArchive(bool complete) {
     return ok;
 }
 
+void PsoCache::SetWarmArchiveProtected(bool protected_) {
+    std::scoped_lock lock{impl->archive_mutex};
+    impl->warm_archive_protected = protected_;
+}
+
 bool PsoCache::WriteArchive(bool warm_flush) {
-    NSArray* descriptors = nil;
+    NSOrderedSet* descriptors = nil;
     u64 unwritten = 0;
     {
         std::scoped_lock lock{impl->archive_mutex};
@@ -614,12 +629,20 @@ bool PsoCache::WriteArchive(bool warm_flush) {
         if (!warm_flush && impl->ShouldDefer()) {
             if (!impl->shrink_guard_logged) {
                 impl->shrink_guard_logged = true;
-                std::printf("Metal binary archive: keeping existing %.1f MiB archive until session "
-                            "reaches %llu descriptors (%llu so far, %llu pending)\n",
-                            impl->loaded_archive_bytes / (1024.0 * 1024.0),
-                            static_cast<unsigned long long>(impl->min_replace),
-                            static_cast<unsigned long long>(impl->recorded.count),
-                            static_cast<unsigned long long>(impl->unwritten));
+                if (impl->warm_archive_protected && !impl->warm_populated_this_run) {
+                    std::printf("Metal binary archive: keeping existing %.1f MiB warm archive "
+                                "(protected for skipped warm-up; %llu so far, %llu pending)\n",
+                                impl->loaded_archive_bytes / (1024.0 * 1024.0),
+                                static_cast<unsigned long long>(impl->recorded.count),
+                                static_cast<unsigned long long>(impl->unwritten));
+                } else {
+                    std::printf("Metal binary archive: keeping existing %.1f MiB archive until "
+                                "session reaches %llu descriptors (%llu so far, %llu pending)\n",
+                                impl->loaded_archive_bytes / (1024.0 * 1024.0),
+                                static_cast<unsigned long long>(impl->min_replace),
+                                static_cast<unsigned long long>(impl->recorded.count),
+                                static_cast<unsigned long long>(impl->unwritten));
+                }
                 std::fflush(stdout);
             }
             return true;
@@ -653,7 +676,15 @@ bool PsoCache::WriteArchive(bool warm_flush) {
                 ++counters.archive_add_failures;
                 ++add_failures;
                 if (first_add_error.empty()) {
-                    first_add_error = fmt::format("{}: {}", [[descriptor label] UTF8String] ?: "?",
+                    NSString* label = [descriptor label];
+                    if (label.length == 0) {
+                        if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
+                            label = [[descriptor vertexFunction] name];
+                        } else {
+                            label = [[descriptor computeFunction] name];
+                        }
+                    }
+                    first_add_error = fmt::format("{}: {}", [label UTF8String] ?: "?",
                                                   FirstLine(ns_error));
                 }
             }
@@ -750,14 +781,16 @@ id CreateWithArchive(PsoCache::Impl& impl, bool archive_loaded, Descriptor* desc
         return nil;
     }
     if (impl.archive) {
+        // Canonicalize label so identical Metal states from WarmUp, BuildPlanned, and live play
+        // match (Metal asserts against nil labels).
+        descriptor.label = @"";
         [record addObject:descriptor];
     }
     return state;
 }
 
-/// Keeps the descriptors of a pipeline new in the cache for the archive writes (called once per
-/// PSO key, so the list holds no duplicates); `compiled`: not all from the archive, so the
-/// archive file lacks it.
+/// Keeps unique descriptors of a pipeline for archive writes; `compiled`: not all from the
+/// archive, so the archive file lacks it.
 void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled, u64 archive_hits) {
     if (!impl.archive || descriptors.count == 0) {
         return;
@@ -766,14 +799,20 @@ void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled, u
     {
         std::scoped_lock lock{impl.archive_mutex};
         const bool was_deferred = impl.ShouldDefer();
-        [impl.recorded addObjectsFromArray:descriptors];
-        impl.recorded_hits += archive_hits;
-        if (compiled) {
+        u64 added = 0;
+        for (id descriptor in descriptors) {
+            if (![impl.recorded containsObject:descriptor]) {
+                [impl.recorded addObject:descriptor];
+                ++added;
+            }
+        }
+        impl.recorded_hits += std::min(archive_hits, added);
+        if (compiled && added > 0) {
             impl.last_compile = Clock::now();
             ++impl.unwritten;
         }
         const bool now_deferred = impl.ShouldDefer();
-        wake = (compiled && !now_deferred) ||
+        wake = (compiled && added > 0 && !now_deferred) ||
                (impl.unwritten > 0 && was_deferred && !now_deferred);
     }
     if (wake) {
@@ -1139,6 +1178,9 @@ const ComputePipeline* PsoCache::GetComputePipeline(const Vulkan::ComputePipelin
 
     if (warming) {
         warm_error = pipeline->state ? std::string{} : error;
+        if (warming_to_archive && pipeline->state) {
+            RecordPipeline(*impl, record, !from_archive, from_archive ? record.count : 0);
+        }
         static const ComputePipeline built{};
         return pipeline->state ? &built : nullptr;
     }

@@ -267,6 +267,7 @@ private:
     struct PendingPipeline;
     bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
     void NoteForCompile(const PipelineSelection& selection);
+    void NoteComputeForCompile(const Shader::Info& info);
     const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> pending_graphics;
     u64 async_started = 0, async_skipped = 0, async_waited = 0; ///< statistics

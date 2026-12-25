@@ -298,7 +298,7 @@ bool Warm(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::ShaderModu
     }
 }
 
-bool WarmCompute(vk::ShaderModule module) {
+bool WarmCompute(vk::ShaderModule module, bool to_archive) {
     @autoreleasepool {
         auto& s = Get();
         const Metal::ShaderModule* metal = s.Module(module);
@@ -306,7 +306,7 @@ bool WarmCompute(vk::ShaderModule module) {
             return false;
         }
         std::string why;
-        const WarmScope scope{false};
+        const WarmScope scope{to_archive};
         const Metal::ComputePipeline* pipeline = s.factory.BuildCompute(Vulkan::ComputePipelineKey{0}, *metal, why);
         return pipeline != nullptr;
     }
@@ -318,6 +318,10 @@ void BeginWarmArchive() {
 
 bool FinishWarmArchive(bool complete) {
     return Get().pso.FinishWarmArchive(complete);
+}
+
+void SetWarmArchiveProtected(bool protected_) {
+    Get().pso.SetWarmArchiveProtected(protected_);
 }
 
 bool ArchiveEnabled() {
