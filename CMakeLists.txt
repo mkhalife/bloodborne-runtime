@@ -352,6 +352,11 @@ if (BUILD_TESTING)
     target_compile_options(memcpy-blocks-test PRIVATE -std=c11 ${BB_WARNINGS})
     target_include_directories(memcpy-blocks-test PRIVATE src bbcpu/src)
     list(APPEND BB_TESTS memcpy-blocks-test)
+    if (APPLE)
+        add_executable(thread-qos-test EXCLUDE_FROM_ALL tests/test_thread_qos.c src/platform.c)
+        target_link_libraries(thread-qos-test PRIVATE bb-c)
+        list(APPEND BB_TESTS thread-qos-test)
+    endif()
 
     foreach(test IN LISTS BB_TESTS)
         target_compile_options(${test} PRIVATE -UNDEBUG) # the tests are asserts

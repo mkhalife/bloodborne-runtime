@@ -204,8 +204,9 @@ void bb_thread_qos(pthread_attr_t *attributes);
 /* The calling thread's scheduling class as a number (Apple's qos_class_t; 0 elsewhere). */
 unsigned bb_thread_qos_self(void);
 /* Apple: selects a per-thread QoS class for a named guest thread when BB_SELECTIVE_QOS=1
- * (default on iOS), keeping critical frame threads on P-cores while moving workers/background
- * threads (FMOD, Core.Res.*, Havok/GX workers) to lower classes / E-cores. */
+ * (default on iOS), keeping GXRender and FMOD interactive, frame/loading workers (Havok/GX
+ * workers, cloth, character, FD4JobWorker, EzWorkPool, CSChrBackInitialize, FrpgSaveLoadMan,
+ * Core.Res.) at BB_WORKER_QOS (default), and background services at BB_BG_QOS (utility). */
 void bb_guest_thread_qos_attr(pthread_attr_t *attributes, const char *name);
 void bb_guest_thread_qos_self(const char *name);
 /* Fills the buffer with random bytes; 0 on success. */

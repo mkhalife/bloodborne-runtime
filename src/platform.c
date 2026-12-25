@@ -424,7 +424,10 @@ static qos_class_t guest_thread_qos_class(const char *name) {
         return parse_qos_env("BB_HAVOK_QOS",parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT));
     }
     if (name && (strncmp(name,"GXWorker",8)==0 || strncmp(name,"SpCloth",7)==0 ||
-                 strncmp(name,"CSCloth",7)==0 || strncmp(name,"CSChrThread",11)==0)) {
+                 strncmp(name,"CSCloth",7)==0 || strncmp(name,"CSChrThread",11)==0 ||
+                 strncmp(name,"FD4JobWorker",12)==0 || strncmp(name,"EzWorkPool",10)==0 ||
+                 strncmp(name,"CSChrBackInitialize",19)==0 ||
+                 strncmp(name,"FrpgSaveLoadMan",15)==0 || strncmp(name,"Core.Res.",9)==0)) {
         return parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT);
     }
     return parse_qos_env("BB_BG_QOS",QOS_CLASS_UTILITY);
