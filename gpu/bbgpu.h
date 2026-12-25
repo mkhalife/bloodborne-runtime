@@ -78,7 +78,8 @@ int bbgpu_free_camera(void);
 void bbgpu_patch_image(unsigned char *image, uint64_t size);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
-/* Flush any unwritten Metal binary archive entries to disk. Safe to call from any thread. */
+/* Flush any unwritten Metal binary archive entries to disk (unless deferred to preserve a larger
+ * warm archive). Safe to call from any thread. */
 void bbgpu_flush_caches(void);
 #ifdef __cplusplus
 }

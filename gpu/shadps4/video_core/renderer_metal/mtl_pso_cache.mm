@@ -162,7 +162,11 @@ struct PsoCache::Impl {
     // archive built from the descriptors of all pipelines this session created or took from it.
     id<MTLBinaryArchive> archive; ///< the archive loaded at startup (or an empty one); nil: none
     std::mutex archive_mutex;     ///< guards the members up to `stop`
+    u64 loaded_archive_bytes{};   ///< size of `archive_path` on disk
+    u64 min_replace{};            ///< minimum descriptors required to replace a warm archive
     NSMutableArray* recorded = [NSMutableArray array]; ///< one descriptor per PSO key and stage
+    u64 recorded_hits{};          ///< pipelines served from the loaded archive this session
+    bool shrink_guard_logged{};   ///< logged warm-archive deferral once since the last write
     u64 unwritten{};              ///< pipelines compiled since the last successful write
     /// The last write attempt (or the cache's creation): the writer waits its interval after it.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
@@ -172,7 +176,57 @@ struct PsoCache::Impl {
     std::thread writer;           ///< PsoCache::WriterLoop
     std::mutex flush_mutex;       ///< one write at a time (writer thread or Flush)
     std::string last_error;       ///< guarded by flush_mutex: logged once per distinct error
+
+    bool ShouldDefer() const;
 };
+
+namespace {
+constexpr u64 kWarmArchiveMinBytes = 1ull << 20;   ///< 1 MiB fallback when no .count sidecar exists
+constexpr u64 kMinReplaceFallbackDescriptors = 64; ///< fallback floor for legacy warm archives
+constexpr u64 kStaleReplaceDescriptors = 32;       ///< descriptors before majority-miss override
+
+std::filesystem::path CountPath(const std::filesystem::path& archive_path) {
+    return std::filesystem::path{archive_path}.concat(".count");
+}
+
+u64 ReadCount(const std::filesystem::path& path) {
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        return 0;
+    }
+    unsigned long long count = 0;
+    const int ok = std::fscanf(f, "%llu", &count);
+    std::fclose(f);
+    return ok == 1 ? u64(count) : 0;
+}
+
+void WriteCount(const std::filesystem::path& path, u64 count) {
+    std::error_code ec;
+    const std::filesystem::path temp = path.string() + ".tmp";
+    std::FILE* f = std::fopen(temp.c_str(), "w");
+    if (!f) {
+        return;
+    }
+    const int wrote = std::fprintf(f, "%llu\n", static_cast<unsigned long long>(count));
+    const int closed = std::fclose(f);
+    if (wrote > 0 && closed == 0) {
+        std::filesystem::rename(temp, path, ec);
+    }
+    if (wrote <= 0 || closed != 0 || ec) {
+        std::filesystem::remove(temp, ec);
+    }
+}
+} // namespace
+
+bool PsoCache::Impl::ShouldDefer() const {
+    if (min_replace == 0 || recorded.count >= min_replace) {
+        return false;
+    }
+    if (recorded.count >= kStaleReplaceDescriptors && recorded_hits * 2 < recorded.count) {
+        return false;
+    }
+    return true;
+}
 
 #if TARGET_OS_IOS
 constexpr auto kWriteInterval = std::chrono::seconds{60};
@@ -248,11 +302,13 @@ PsoCache::PsoCache(Device& device_, std::filesystem::path cache_dir)
         // wrote), so nothing here can catch it. A marker kept while loading says so on the next
         // start, which then begins a new archive.
         const auto loading_marker = std::filesystem::path{archive_path}.concat(".loading");
+        const auto count_path = CountPath(archive_path);
         if (std::filesystem::exists(loading_marker, ec)) {
             LOG_WARNING(Render, "Metal binary archive {}: the last start ended while loading it, "
                                 "starting a new one",
                         archive_path.string());
             std::filesystem::remove(archive_path, ec);
+            std::filesystem::remove(count_path, ec);
             std::filesystem::remove(loading_marker, ec);
         }
         const bool exists = std::filesystem::exists(archive_path, ec);
@@ -272,11 +328,20 @@ PsoCache::PsoCache(Device& device_, std::filesystem::path cache_dir)
         std::filesystem::remove(loading_marker, ec);
         if (archive && exists) {
             archive_loaded = true;
+            std::error_code size_ec;
+            const auto sz = std::filesystem::file_size(archive_path, size_ec);
+            impl->loaded_archive_bytes = size_ec ? 0 : sz;
+            const u64 prev_count = ReadCount(count_path);
+            impl->min_replace = prev_count > 0 ? prev_count / 2
+                              : impl->loaded_archive_bytes >= kWarmArchiveMinBytes
+                                    ? kMinReplaceFallbackDescriptors
+                                    : 0;
         } else if (!archive && exists) {
             // Another device or OS build, or a damaged file: start over.
             LOG_WARNING(Render, "Metal binary archive {} unusable ({}), starting a new one",
                         archive_path.string(), FirstLine(error));
             std::filesystem::remove(archive_path, ec);
+            std::filesystem::remove(count_path, ec);
             descriptor.url = nil;
             error = nil;
             archive = [impl->mtl_device newBinaryArchiveWithDescriptor:descriptor error:&error];
@@ -313,20 +378,23 @@ void PsoCache::WriterLoop() {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif
     std::unique_lock lock{impl->archive_mutex};
+    const auto can_write = [&] { return impl->unwritten > 0 && !impl->ShouldDefer(); };
     while (true) {
-        // Flush after the tier interval (and kQuietDebounce) once any pipeline is unwritten.
-        impl->writer_cv.wait(lock, [&] { return impl->stop || impl->unwritten > 0; });
+        // Flush after the tier interval (and kQuietDebounce) once any pipeline is unwritten
+        // and the write is not deferred to preserve a larger warm archive.
+        impl->writer_cv.wait(lock, [&] { return impl->stop || can_write(); });
         if (impl->stop) {
             return;
         }
         // Everything compiled until then goes into one write (the destructor and
-        // bbgpu_flush_caches write the rest). Small iOS trickle batches wait kTrickleWriteInterval
-        // so one stray compile does not rewrite the entire binary archive every minute mid-play.
+        // bbgpu_flush_caches run Flush too, which also defers while ShouldDefer() is true).
+        // Small iOS trickle batches wait kTrickleWriteInterval so one stray compile does not
+        // rewrite the entire binary archive every minute mid-play.
         for (;;) {
-            const u64 seen_unwritten = impl->unwritten;
-            if (seen_unwritten == 0) {
-                break; // Flush() already wrote everything while we waited
+            if (!can_write()) {
+                break; // Flush() wrote everything, or the warm-archive guard deferred writes
             }
+            const u64 seen_unwritten = impl->unwritten;
             const auto interval =
                 seen_unwritten >= kMinWriteBatch ? kWriteInterval : kTrickleWriteInterval;
             const auto due = std::max(
@@ -337,10 +405,14 @@ void PsoCache::WriterLoop() {
                 break;
             }
             impl->writer_cv.wait_until(
-                lock, due, [&] { return impl->stop || impl->unwritten != seen_unwritten; });
+                lock, due,
+                [&] { return impl->stop || !can_write() || impl->unwritten != seen_unwritten; });
             if (impl->stop) {
                 return;
             }
+        }
+        if (!can_write()) {
+            continue;
         }
         lock.unlock();
         {
@@ -364,12 +436,29 @@ bool PsoCache::WriteArchive() {
         if (!impl->archive || impl->unwritten == 0) {
             return true;
         }
+        // Preserve a warm archive across short sessions (e.g. title-screen background flushes);
+        // unwritten stays pending until ShouldDefer() clears.
+        if (impl->ShouldDefer()) {
+            if (!impl->shrink_guard_logged) {
+                impl->shrink_guard_logged = true;
+                std::printf("Metal binary archive: keeping existing %.1f MiB archive until session "
+                            "reaches %llu descriptors (%llu so far, %llu pending)\n",
+                            impl->loaded_archive_bytes / (1024.0 * 1024.0),
+                            static_cast<unsigned long long>(impl->min_replace),
+                            static_cast<unsigned long long>(impl->recorded.count),
+                            static_cast<unsigned long long>(impl->unwritten));
+                std::fflush(stdout);
+            }
+            return true;
+        }
         descriptors = [impl->recorded copy];
         unwritten = impl->unwritten;
     }
     const auto write_start = std::chrono::steady_clock::now();
     std::string error, first_add_error;
     u64 add_failures = 0;
+    u64 written_count = 0;
+    u64 new_bytes = 0;
     @autoreleasepool {
         NSError* ns_error = nil;
         id<MTLBinaryArchive> fresh =
@@ -405,11 +494,19 @@ bool PsoCache::WriteArchive() {
                 serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:temp.c_str()]]
                          error:&ns_error];
             if (ok) {
+                std::error_code rm_ec;
+                std::filesystem::remove(CountPath(archive_path), rm_ec);
                 std::filesystem::rename(temp, archive_path, ec);
             }
             if (!ok || ec) {
                 error = ok ? ec.message() : FirstLine(ns_error);
                 std::filesystem::remove(temp, ec);
+            } else {
+                written_count = descriptors.count - add_failures;
+                WriteCount(CountPath(archive_path), written_count);
+                std::error_code size_ec;
+                const auto sz = std::filesystem::file_size(archive_path, size_ec);
+                new_bytes = size_ec ? 0 : sz;
             }
         }
     }
@@ -431,12 +528,15 @@ bool PsoCache::WriteArchive() {
     }
     ++counters.archive_writes;
     impl->unwritten -= unwritten;
+    impl->loaded_archive_bytes = new_bytes;
+    impl->min_replace = written_count / 2;
+    impl->shrink_guard_logged = false;
     // One line per write (scheduled by WriterLoop or triggered by Flush): whether the archive
     // serves the session (hits) or pipelines still compile.
     // The duration grows with the session's pipeline count (every write re-adds them all).
     std::printf("Metal binary archive: wrote %llu pipelines in %.0f ms; this session %llu from the "
                 "archive, %llu compiled (render %.1f ms, compute %.1f ms in all)\n",
-                static_cast<unsigned long long>(descriptors.count - add_failures),
+                static_cast<unsigned long long>(written_count),
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                           write_start)
                     .count(),
@@ -486,15 +586,22 @@ void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled) {
     if (!impl.archive || descriptors.count == 0) {
         return;
     }
+    bool wake = false;
     {
         std::scoped_lock lock{impl.archive_mutex};
+        const bool was_deferred = impl.ShouldDefer();
         [impl.recorded addObjectsFromArray:descriptors];
         if (compiled) {
             impl.last_compile = Clock::now();
+            ++impl.unwritten;
+        } else {
+            ++impl.recorded_hits;
         }
-        impl.unwritten += compiled;
+        const bool now_deferred = impl.ShouldDefer();
+        wake = (compiled && !now_deferred) ||
+               (impl.unwritten > 0 && was_deferred && !now_deferred);
     }
-    if (compiled) {
+    if (wake) {
         impl.writer_cv.notify_one(); // the writer thread; this thread never writes
     }
 }

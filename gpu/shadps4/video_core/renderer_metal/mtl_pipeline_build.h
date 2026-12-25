@@ -82,7 +82,7 @@ public:
     /// `cache_dir`: the MSL disk cache and the binary archive (empty:
     /// ShaderCompiler::DefaultCacheDir()).
     explicit PipelineFactory(Device& device, std::filesystem::path cache_dir = {});
-    ~PipelineFactory(); // the PSO cache writes the binary archive
+    ~PipelineFactory(); // the PSO cache flushes the binary archive unless deferred
 
     PipelineFactory(const PipelineFactory&) = delete;
     PipelineFactory& operator=(const PipelineFactory&) = delete;
