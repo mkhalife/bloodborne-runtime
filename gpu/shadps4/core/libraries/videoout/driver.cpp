@@ -909,13 +909,21 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     // bbport: frame limit (see EmulatorSettings::GetFrameLimit). A request waits in the queue
     // until its slot; slots advance by one period (no drift) but never lag behind by more.
-    // With the frame rate hooks (bbport 0.6) the game's own pacer waits for the limit, live.
-    const u32 frame_limit = BbFrameRate::Unlocked() ? 0 : EmulatorSettings.GetFrameLimit();
-    const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
-                                          : std::chrono::nanoseconds(0);
+    // With the frame rate hooks (bbport 0.6) the game's own pacer waits for limits >= 30 FPS.
+    // PatchImage() may run after this thread starts, so Unlocked() is read every tick.
+    const u32 configured_limit = EmulatorSettings.GetFrameLimit();
+    const bool uncapped_vblank = EmulatorSettings.IsUncappedVblank();
+    // With a frame limit or uncapped vblank, present queued flips as soon as their slot allows
+    // instead of waiting for the next vblank tick.
+    const bool immediate_flips = configured_limit != 0 || uncapped_vblank;
+    const auto frame_period = configured_limit
+                                  ? std::chrono::nanoseconds(1000000000 / configured_limit)
+                                  : std::chrono::nanoseconds(0);
     auto next_flip = std::chrono::steady_clock::now();
+    bool handoff_logged = false;
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+                EmulatorSettings.GetVblankFrequency(),
+                (BbFrameRate::Unlocked() && configured_limit >= 30) ? 0 : configured_limit);
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -926,15 +934,26 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         return {};
     };
-
-    // bbport: with a frame limit or the uncapped presets a queued flip is presented as soon as
-    // it arrives and its slot allows (no limit: at once), between vblanks, instead of on the
-    // next vblank tick.
-    const bool immediate_flips = frame_limit != 0 || EmulatorSettings.IsUncappedVblank();
+    const auto advance_next_flip = [&](u32 limit, std::chrono::steady_clock::time_point now) {
+        if (limit != 0) {
+            next_flip = std::max(next_flip + frame_period, now - frame_period);
+        }
+    };
 
     while (!token.stop_requested()) {
         timer.Start();
-        const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
+        const auto tick_deadline = immediate_flips
+                                       ? std::chrono::steady_clock::now() + vblank_period
+                                       : std::chrono::steady_clock::time_point{};
+        const bool hooks_unlocked = BbFrameRate::Unlocked();
+        // BbFrameRate clamps limits to 30..480 FPS; keep the present limiter for 1..29 FPS.
+        const bool pacer_handles_limit = hooks_unlocked && configured_limit >= 30;
+        const u32 frame_limit = pacer_handles_limit ? 0 : configured_limit;
+        if (pacer_handles_limit && !handoff_logged) {
+            handoff_logged = true;
+            std::printf("VideoOut: frame limit %u FPS handed off to game pacer\n",
+                        configured_limit);
+        }
 
         if (DebugState.IsGuestThreadsPaused()) {
             DrawLastFrame();
@@ -944,12 +963,13 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = frame_limit ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         const bool flip_slot = !frame_limit || now >= next_flip;
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
-            if (request && frame_limit) {
-                next_flip = std::max(next_flip + frame_period, now - frame_period);
+            if (request) {
+                advance_next_flip(frame_limit, now);
             }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
@@ -1001,16 +1021,17 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     break; // next vblank
                 }
             }
-            if (std::chrono::steady_clock::now() < next_flip) {
+            if (frame_limit != 0 && std::chrono::steady_clock::now() < next_flip) {
                 if (next_flip >= tick_deadline) {
                     break;
                 }
                 std::this_thread::sleep_until(next_flip);
             }
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = frame_limit ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
             const auto request = receive_request();
             if (request) {
-                next_flip = std::max(next_flip + frame_period, now - frame_period);
+                advance_next_flip(frame_limit, now);
                 Flip(request);
                 FRAME_END;
             }
