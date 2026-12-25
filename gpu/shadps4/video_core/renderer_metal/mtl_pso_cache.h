@@ -233,21 +233,22 @@ public:
     /// kWriteInterval (10 s off iOS; 60 s on iOS for 16+ unwritten pipelines, 300 s on iOS for
     /// 1-15 unwritten pipelines) after the last write or cache creation, plus kQuietDebounce on iOS
     /// (10 s after the last compile unless 64+ pipelines are pending), then writes everything
-    /// pending. A write is a fresh archive of every pipeline this session created or took from
-    /// the archive (Metal cannot serialize one archive again after additions that reuse its
-    /// functions), atomically (temp file + rename); pipelines of the old file this session never
-    /// used are left out. The descriptor count is saved beside the file (`.count`). A crash, or a
-    /// clean exit while deferred, loses unwritten pipelines since the last write.
+    /// pending (unless deferred by the shrink guard below). A write is a fresh archive of every
+    /// pipeline this session created or took from the archive (Metal cannot serialize one archive
+    /// again after additions that reuse its functions), atomically (temp file + rename); pipelines
+    /// of the old file this session never used are left out. The descriptor count is saved beside
+    /// the file (`.count`). A crash, or a clean exit while deferred, loses unwritten pipelines
+    /// since the last write.
     ///
     /// Flush: waits for a write in flight, then writes now if pipelines are pending and the write
     /// is not deferred. While a loaded archive's replacement threshold (half the `.count` sidecar,
     /// or 64 descriptors if no sidecar exists and the file is at least 1 MiB) is not yet met,
-    /// writes are deferred without clearing pending pipelines unless 32 descriptors accumulate with
-    /// fewer than half served from the archive (a stale archive). Returns true when nothing was pending, when the write
-    /// was deferred, or when the write succeeded; false when the write failed. The destructor and
-    /// bbgpu_flush_caches (bbgpu.h; called before _Exit in bbgpu_window_loop and on iOS background
-    /// entry) run Flush. A write cut short by process exit leaves the old file intact (temp file
-    /// + rename).
+    /// writes are deferred without clearing pending pipelines unless 64 descriptors accumulate with
+    /// fewer than 10% served from the archive (a stale archive). Returns true when nothing was
+    /// pending, when the write was deferred, or when the write succeeded; false when the write
+    /// failed. The destructor and bbgpu_flush_caches (bbgpu.h; called before _Exit in
+    /// bbgpu_window_loop and on iOS background entry) run Flush. A write cut short by process exit
+    /// leaves the old file intact (temp file + rename).
     bool Flush();
 
     /// Set on a thread of the ahead-of-time compile: a render pipeline is built into Metal's own

@@ -165,7 +165,7 @@ struct PsoCache::Impl {
     u64 loaded_archive_bytes{};   ///< size of `archive_path` on disk
     u64 min_replace{};            ///< minimum descriptors required to replace a warm archive
     NSMutableArray* recorded = [NSMutableArray array]; ///< one descriptor per PSO key and stage
-    u64 recorded_hits{};          ///< pipelines served from the loaded archive this session
+    u64 recorded_hits{};          ///< descriptors served from the loaded archive this session
     bool shrink_guard_logged{};   ///< logged warm-archive deferral once since the last write
     u64 unwritten{};              ///< pipelines compiled since the last successful write
     /// The last write attempt (or the cache's creation): the writer waits its interval after it.
@@ -183,7 +183,7 @@ struct PsoCache::Impl {
 namespace {
 constexpr u64 kWarmArchiveMinBytes = 1ull << 20;   ///< 1 MiB fallback when no .count sidecar exists
 constexpr u64 kMinReplaceFallbackDescriptors = 64; ///< fallback floor for legacy warm archives
-constexpr u64 kStaleReplaceDescriptors = 32;       ///< descriptors before majority-miss override
+constexpr u64 kStaleReplaceDescriptors = 64;       ///< descriptors before stale-archive override
 
 std::filesystem::path CountPath(const std::filesystem::path& archive_path) {
     return std::filesystem::path{archive_path}.concat(".count");
@@ -222,7 +222,7 @@ bool PsoCache::Impl::ShouldDefer() const {
     if (min_replace == 0 || recorded.count >= min_replace) {
         return false;
     }
-    if (recorded.count >= kStaleReplaceDescriptors && recorded_hits * 2 < recorded.count) {
+    if (recorded.count >= kStaleReplaceDescriptors && recorded_hits * 10 < recorded.count) {
         return false;
     }
     return true;
@@ -582,7 +582,7 @@ id CreateWithArchive(PsoCache::Impl& impl, bool archive_loaded, Descriptor* desc
 /// Keeps the descriptors of a pipeline new in the cache for the archive writes (called once per
 /// PSO key, so the list holds no duplicates); `compiled`: not all from the archive, so the
 /// archive file lacks it.
-void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled) {
+void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled, u64 archive_hits) {
     if (!impl.archive || descriptors.count == 0) {
         return;
     }
@@ -591,11 +591,10 @@ void RecordPipeline(PsoCache::Impl& impl, NSArray* descriptors, bool compiled) {
         std::scoped_lock lock{impl.archive_mutex};
         const bool was_deferred = impl.ShouldDefer();
         [impl.recorded addObjectsFromArray:descriptors];
+        impl.recorded_hits += archive_hits;
         if (compiled) {
             impl.last_compile = Clock::now();
             ++impl.unwritten;
-        } else {
-            ++impl.recorded_hits;
         }
         const bool now_deferred = impl.ShouldDefer();
         wake = (compiled && !now_deferred) ||
@@ -888,7 +887,7 @@ const RenderPipeline* PsoCache::GetRenderPipeline(const Vulkan::GraphicsPipeline
     std::unique_lock lock{impl->mutex};
     const auto [it, inserted] = impl->render.try_emplace(map_key, std::move(pipeline));
     if (inserted && it->second->state) {
-        RecordPipeline(*impl, record, !from_archive);
+        RecordPipeline(*impl, record, !from_archive, from_archive ? record.count : 0);
     }
     if (!inserted) {
         --counters.render_pipelines; // another thread built it first; this one is dropped
@@ -980,7 +979,7 @@ const ComputePipeline* PsoCache::GetComputePipeline(const Vulkan::ComputePipelin
     std::unique_lock lock{impl->mutex};
     const auto [it, inserted] = impl->compute.try_emplace(map_key, std::move(pipeline));
     if (inserted && it->second->state) {
-        RecordPipeline(*impl, record, !from_archive);
+        RecordPipeline(*impl, record, !from_archive, from_archive ? record.count : 0);
     }
     if (!inserted) {
         --counters.compute_pipelines;
@@ -998,7 +997,7 @@ namespace {
 bool MakeKernel(PsoCache::Impl& impl, bool archive_loaded, TessKernel& kernel,
                 const CompiledShader& shader, NSString* label,
                 MTLStageInputOutputDescriptor* stage_in, NSMutableArray* record,
-                bool& from_archive, std::string& error) {
+                bool& from_archive, u64& hit_count, std::string& error) {
     kernel.shader = &shader;
     kernel.function = (__bridge_retained void*)(__bridge id)shader.function;
     MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
@@ -1016,6 +1015,9 @@ bool MakeKernel(PsoCache::Impl& impl, bool archive_loaded, TessKernel& kernel,
         },
         record, archived, error);
     from_archive = from_archive && archived;
+    if (archived) {
+        ++hit_count;
+    }
     if (!state) {
         return false;
     }
@@ -1112,6 +1114,7 @@ const TessellationPipeline* PsoCache::GetTessellationPipeline(
     auto pipeline = std::make_unique<TessellationPipeline>();
     std::string error;
     bool from_archive = true;
+    u64 kernel_hits = 0;
     u64 elapsed_us = 0;
     NSMutableArray* record = [NSMutableArray array]; ///< the kernels' descriptors for the archive
     @autoreleasepool {
@@ -1182,7 +1185,7 @@ const TessellationPipeline* PsoCache::GetTessellationPipeline(
                                      index_type];
                 if (!MakeKernel(*impl, archive_loaded, pipeline->vertex[index_type],
                                 *input.vertex[index_type], label, stage_in[index_type],
-                                record, from_archive, error)) {
+                                record, from_archive, kernel_hits, error)) {
                     break;
                 }
             }
@@ -1193,7 +1196,7 @@ const TessellationPipeline* PsoCache::GetTessellationPipeline(
                 stringWithFormat:@"tess hs %#llx",
                                  (unsigned long long)key.stage_hashes[u32(Shader::SwStage::TessellationControl)]];
             if (!MakeKernel(*impl, archive_loaded, pipeline->control, tcs, label, nil, record,
-                            from_archive, error)) {
+                            from_archive, kernel_hits, error)) {
                 break;
             }
             elapsed_us = UsSince(start);
@@ -1213,7 +1216,7 @@ const TessellationPipeline* PsoCache::GetTessellationPipeline(
     std::unique_lock lock{impl->mutex};
     const auto [it, inserted] = impl->tessellation.try_emplace(map_key, std::move(pipeline));
     if (inserted && it->second->render) {
-        RecordPipeline(*impl, record, !from_archive); // the kernels; the render part records itself
+        RecordPipeline(*impl, record, !from_archive, kernel_hits); // the kernels; the render part records itself
     }
     if (!inserted) {
         --counters.tessellation_pipelines; // another thread built it first; this one is dropped
@@ -1316,6 +1319,7 @@ const GeometryPipeline* PsoCache::GetGeometryPipeline(const Vulkan::GraphicsPipe
     auto pipeline = std::make_unique<GeometryPipeline>();
     std::string error;
     bool from_archive = true;
+    u64 kernel_hits = 0;
     u64 elapsed_us = 0;
     NSMutableArray* record = [NSMutableArray array]; ///< the kernels' descriptors for the archive
     @autoreleasepool {
@@ -1361,7 +1365,7 @@ const GeometryPipeline* PsoCache::GetGeometryPipeline(const Vulkan::GraphicsPipe
                                      index_type];
                 if (!MakeKernel(*impl, archive_loaded, pipeline->es[index_type],
                                 *input.es[index_type], label, stage_in[index_type], record,
-                                from_archive, error)) {
+                                from_archive, kernel_hits, error)) {
                     break;
                 }
             }
@@ -1372,7 +1376,7 @@ const GeometryPipeline* PsoCache::GetGeometryPipeline(const Vulkan::GraphicsPipe
                 stringWithFormat:@"gs %#llx",
                                  (unsigned long long)key.stage_hashes[u32(Shader::SwStage::Geometry)]];
             if (!MakeKernel(*impl, archive_loaded, pipeline->gs, gs, label, nil, record,
-                            from_archive, error)) {
+                            from_archive, kernel_hits, error)) {
                 break;
             }
             elapsed_us = UsSince(start);
@@ -1392,7 +1396,7 @@ const GeometryPipeline* PsoCache::GetGeometryPipeline(const Vulkan::GraphicsPipe
     std::unique_lock lock{impl->mutex};
     const auto [it, inserted] = impl->geometry.try_emplace(map_key, std::move(pipeline));
     if (inserted && it->second->render) {
-        RecordPipeline(*impl, record, !from_archive); // the kernels; the render part records itself
+        RecordPipeline(*impl, record, !from_archive, kernel_hits); // the kernels; the render part records itself
     }
     if (!inserted) {
         --counters.geometry_pipelines; // another thread built it first; this one is dropped
