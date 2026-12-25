@@ -624,6 +624,8 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
             const char* budget_env = std::getenv("BB_POOL_BUDGET_MB");
             pool_pieces.budget =
                 (budget_env && budget_env[0] ? std::strtoull(budget_env, nullptr, 10) : 2048) << 20;
+            BbStats::pool_imported_bytes.store(0, std::memory_order_relaxed);
+            BbStats::pool_pieces_active.store(true, std::memory_order_relaxed);
             std::printf("Guest memory: the pool (%llu MiB) imported in %llu MiB pieces as the GPU "
                         "reaches them, at most %llu MiB kept (BB_POOL_PIECE_MB=0: one import)\n",
                         static_cast<unsigned long long>(pool_size >> 20),
@@ -759,7 +761,10 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
     }
 }
 
-BufferCache::~BufferCache() = default;
+BufferCache::~BufferCache() {
+    BbStats::pool_pieces_active.store(false, std::memory_order_relaxed);
+    BbStats::pool_imported_bytes.store(0, std::memory_order_relaxed);
+}
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
     if (UnifiedGuestMemory()) {
@@ -3794,6 +3799,7 @@ std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last) {
     const Buffer* result = buffer.get();
     p.regions.emplace(start, PoolRegion{end, std::move(buffer), device.CurrentTick()});
     p.imported += (end - start) - replaced_bytes;
+    BbStats::pool_imported_bytes.store(p.imported, std::memory_order_relaxed);
     if (!replaced.empty()) {
         ++p.merges;
         // Page table entries into the replaced regions point at the new one; the old buffers
@@ -3868,6 +3874,7 @@ void BufferCache::EvictPoolRegions() {
     if (freed.empty()) {
         return;
     }
+    BbStats::pool_imported_bytes.store(p.imported, std::memory_order_relaxed);
     // The page table forgets them first: the next binding of that memory makes a region again.
     auto* table = reinterpret_cast<u64*>(bda_pagetable_buffer->mapped_data.data());
     u64 low = UINT64_MAX, high = 0;

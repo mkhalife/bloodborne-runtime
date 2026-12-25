@@ -14,6 +14,7 @@
 #include <vulkan/vulkan_metal.h>
 #include "video_core/renderer_vulkan/vk_instance.h"
 #if BB_METAL_BACKEND
+#include "video_core/renderer_metal/mtl_resources.h"
 #include "video_core/renderer_metal/mtl_vk_layer.h"
 #endif
 #endif
@@ -42,7 +43,12 @@ struct State {
     std::unordered_map<VkBuffer, id> metal_buffers; ///< buffers only Metal has (M4)
     std::unordered_map<VkImage, id> images;
     /// Removed objects, retained until the GPU completes the tick open at their removal.
-    std::deque<std::pair<id, u64>> retired;
+    struct Retired {
+        id object;
+        u64 tick;
+        u64 host_bytes;
+    };
+    std::deque<Retired> retired;
     u64 (*current_tick)(void*) = nullptr;
     u64 (*completed_tick)(void*) = nullptr;
     void* tick_context = nullptr;
@@ -106,12 +112,20 @@ void MarkDirtyOrCommit(State& s) {
 }
 
 /// Keeps a removed object alive past the command buffers already committed (see SetTicks).
-void Retire(State& s, id object) {
+void Retire(State& s, id object, bool is_metal_buffer) {
     if (!s.current_tick) {
         return;
     }
     Send(object, "retain");
-    s.retired.emplace_back(object, s.current_tick(s.tick_context));
+    u64 host_bytes = 0;
+#if BB_METAL_BACKEND
+    if (is_metal_buffer) {
+        host_bytes = MetalResources::DeferHostRelease(static_cast<const void*>(object));
+    }
+#else
+    (void)is_metal_buffer;
+#endif
+    s.retired.push_back({object, s.current_tick(s.tick_context), host_bytes});
 }
 
 void ReleaseCompleted(State& s) {
@@ -119,9 +133,15 @@ void ReleaseCompleted(State& s) {
         return;
     }
     const u64 completed = s.completed_tick(s.tick_context);
-    while (!s.retired.empty() && s.retired.front().second <= completed) {
-        Send(s.retired.front().first, "release");
+    while (!s.retired.empty() && s.retired.front().tick <= completed) {
+        const State::Retired entry = s.retired.front();
         s.retired.pop_front();
+        Send(entry.object, "release");
+#if BB_METAL_BACKEND
+        if (entry.host_bytes != 0) {
+            MetalResources::FinishHostRelease(entry.host_bytes);
+        }
+#endif
         ++s.released;
     }
 }
@@ -220,7 +240,7 @@ void RemoveMemory(VkDeviceMemory memory) {
     }
     SendObject(s.set, "removeAllocation:", it->second.first);
     MarkDirtyOrCommit(s);
-    Retire(s, it->second.first);
+    Retire(s, it->second.first, false);
     s.memories.erase(it);
     ReleaseCompleted(s);
 }
@@ -282,7 +302,7 @@ void RemoveMetalBuffer(VkBuffer key) {
     }
     SendObject(s.set, "removeAllocation:", it->second);
     MarkDirtyOrCommit(s);
-    Retire(s, it->second);
+    Retire(s, it->second, true);
     s.metal_buffers.erase(it);
     ReleaseCompleted(s);
 }
@@ -299,7 +319,7 @@ void RemoveImage(VkImage image) {
     }
     SendObject(s.set, "removeAllocation:", it->second);
     MarkDirtyOrCommit(s);
-    Retire(s, it->second);
+    Retire(s, it->second, false);
     s.images.erase(it);
     ReleaseCompleted(s);
 }

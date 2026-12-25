@@ -16,7 +16,7 @@
 #include <atomic>
 #include <mutex>
 #include <set>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "common/assert.h"
 #include "video_core/renderer_backend/device.h"
@@ -67,7 +67,7 @@ void Init(void* device) {
 // buffer itself (storage and CPU cache mode); buffers over host memory are remembered by object.
 std::array<std::atomic<u64>, kBufferKinds> live_buffers{}, live_buffer_bytes{};
 std::mutex wrapped_mutex;
-std::unordered_set<const void*> wrapped;
+std::unordered_map<const void*, bool> wrapped; ///< true: final release deferred to residency set
 
 int BufferKind(id<MTLBuffer> buffer) {
     if (buffer.storageMode == MTLStorageModePrivate) return 0;
@@ -119,7 +119,7 @@ Buffer WrapHostMemory(void* host, u64 size) {
     void* object = (__bridge_retained void*)buffer;
     {
         std::scoped_lock lock{wrapped_mutex};
-        wrapped.insert(object);
+        wrapped.emplace(object, false);
     }
     return {object, host};
 }
@@ -197,16 +197,49 @@ void Release(void* object) {
             live_textures.fetch_sub(1, std::memory_order_relaxed);
             live_texture_bytes.fetch_sub(resource.allocatedSize, std::memory_order_relaxed);
         } else if ([resource conformsToProtocol:@protocol(MTLBuffer)]) {
-            bool host = false;
+            bool is_host = false;
+            bool deferred = false;
             {
                 std::scoped_lock lock{wrapped_mutex};
-                host = wrapped.erase(object) != 0;
+                if (const auto it = wrapped.find(object); it != wrapped.end()) {
+                    is_host = true;
+                    deferred = it->second;
+                    wrapped.erase(it);
+                }
             }
-            id<MTLBuffer> buffer = (id<MTLBuffer>)resource;
-            CountBuffer(host ? 3 : BufferKind(buffer), buffer, -1);
+            if (!deferred) {
+                id<MTLBuffer> buffer = (id<MTLBuffer>)resource;
+                CountBuffer(is_host ? 3 : BufferKind(buffer), buffer, -1);
+            }
         }
         resource = nil;
     }
+}
+
+u64 LiveHostBufferBytes() {
+    return live_buffer_bytes[3].load(std::memory_order_relaxed);
+}
+
+u64 DeferHostRelease(const void* object) {
+    if (!object) {
+        return 0;
+    }
+    std::scoped_lock lock{wrapped_mutex};
+    const auto it = wrapped.find(object);
+    if (it == wrapped.end() || it->second) {
+        return 0;
+    }
+    it->second = true;
+    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)object;
+    return buffer.length;
+}
+
+void FinishHostRelease(u64 bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    live_buffers[3].fetch_sub(1, std::memory_order_relaxed);
+    live_buffer_bytes[3].fetch_sub(bytes, std::memory_order_relaxed);
 }
 
 void LiveTextures(u64* count, u64* bytes) {

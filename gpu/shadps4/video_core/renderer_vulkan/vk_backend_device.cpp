@@ -853,7 +853,8 @@ Backend::MemoryReport BackendDevice::ReportMemory() const {
         return {.total = instance.GetTotalMemoryBudget()};
     }
 #if BB_METAL_BACKEND
-    // With the Metal frame, Metal's own numbers (what MoltenVK reports), without a Vulkan call.
+    // With the Metal frame, Metal's usage (excluding retired/evicted PoolPieces wrappers) and
+    // working-set budget, without a Vulkan call.
     unsigned long long metal_used = 0, metal_budget = 0;
     if (MetalLayer::MemoryUsage(&metal_used, &metal_budget)) {
         static std::once_flag compared;

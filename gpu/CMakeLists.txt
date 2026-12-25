@@ -515,6 +515,10 @@ add_executable(pacer-wait-test EXCLUDE_FROM_ALL ../tests/test_pacer_wait.cpp)
 target_compile_options(pacer-wait-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(pacer-wait-test PRIVATE ..)
 
+add_executable(metal-memory-accounting-test EXCLUDE_FROM_ALL ../tests/test_metal_memory_accounting.cpp)
+target_include_directories(metal-memory-accounting-test PRIVATE shim)
+target_compile_options(metal-memory-accounting-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
 add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
     shim/bbport_settings.cpp)
 target_include_directories(upscaler-support-test PRIVATE shim)
@@ -529,7 +533,7 @@ target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 # Vulkan::UniqueImage now), translation-memory-test (BufferCopyShaderHash is gone). Their targets
 # stay, so a repair has somewhere to start.
 if (BUILD_TESTING)
-    set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test pacer-wait-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
+    set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test pacer-wait-test metal-memory-accounting-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
         cp-decoder-test settings-test trophy-queue-test upscaler-support-test)
     if (BB_NET)

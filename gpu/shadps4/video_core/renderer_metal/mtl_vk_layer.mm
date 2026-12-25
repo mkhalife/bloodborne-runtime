@@ -25,7 +25,9 @@
 // The Metal export types (this directory builds without VK_USE_PLATFORM_METAL_EXT: under ARC its
 // structs break vulkan.hpp; the C header alone is fine).
 #include <vulkan/vulkan_metal.h>
+#include "bbport_toggles.h"
 #include "video_core/renderer_metal/mtl_frame.h"
+#include "video_core/renderer_metal/mtl_resources.h"
 #include "video_core/renderer_metal/mtl_shadow.h"
 #include "video_core/renderer_vulkan/vk_metal_shadow.h"
 
@@ -1406,7 +1408,7 @@ bool WaitEvent(void* event, unsigned long long value, unsigned long long timeout
     return true;
 }
 
-bool MemoryUsage(unsigned long long* used, unsigned long long* budget) {
+bool RawMemoryUsage(unsigned long long* used, unsigned long long* budget) {
     if (!frame_enabled) {
         return false;
     }
@@ -1416,6 +1418,21 @@ bool MemoryUsage(unsigned long long* used, unsigned long long* budget) {
     }
     *used = device.currentAllocatedSize;
     *budget = device.recommendedMaxWorkingSetSize;
+    return true;
+}
+
+unsigned long long EffectiveMemoryUsage(unsigned long long raw_used) {
+    return BbStats::EffectiveMetalUsedBytes(
+        raw_used, MetalResources::LiveHostBufferBytes(),
+        BbStats::pool_imported_bytes.load(std::memory_order_relaxed),
+        BbStats::pool_pieces_active.load(std::memory_order_relaxed));
+}
+
+bool MemoryUsage(unsigned long long* used, unsigned long long* budget) {
+    if (!RawMemoryUsage(used, budget)) {
+        return false;
+    }
+    *used = EffectiveMemoryUsage(*used);
     return true;
 }
 

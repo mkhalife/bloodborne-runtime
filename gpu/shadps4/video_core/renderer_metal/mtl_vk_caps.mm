@@ -16,6 +16,7 @@
 
 #include "common/types.h"
 #include "video_core/renderer_metal/mtl_vk_caps.h"
+#include "video_core/renderer_metal/mtl_vk_layer.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace MetalCaps {
@@ -416,8 +417,14 @@ VKAPI_ATTR void VKAPI_CALL GetMemoryProperties2(VkPhysicalDevice, VkPhysicalDevi
             auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(s);
             std::memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
             std::memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
-            budget->heapBudget[0] = Device().recommendedMaxWorkingSetSize;
-            budget->heapUsage[0] = Device().currentAllocatedSize;
+            unsigned long long used = 0, heap_budget = 0;
+            if (MetalLayer::MemoryUsage(&used, &heap_budget)) {
+                budget->heapBudget[0] = heap_budget;
+                budget->heapUsage[0] = used;
+            } else {
+                budget->heapBudget[0] = Device().recommendedMaxWorkingSetSize;
+                budget->heapUsage[0] = Device().currentAllocatedSize;
+            }
         }
     }
 }

@@ -58,6 +58,14 @@ void LiveTextures(u64* count, u64* bytes);
 /// shared, shared write-combined, host memory used in place. Counts and allocated bytes.
 constexpr int kBufferKinds = 4;
 void LiveBuffers(u64 counts[kBufferKinds], u64 bytes[kBufferKinds]);
+/// Bytes of live host-wrapped buffers (kind 3), including any still retained by residency retire.
+u64 LiveHostBufferBytes();
+/// Transfers accounting of a host-wrapped buffer's release to the residency set's retired queue
+/// so LiveHostBufferBytes keeps counting it until the final release. Returns its byte length,
+/// or 0 if `object` is not a live host-wrapped buffer.
+u64 DeferHostRelease(const void* object);
+/// Completes a deferred release after the residency set releases its final retain.
+void FinishHostRelease(u64 bytes);
 #else
 inline bool Enabled() {
     return false;
@@ -80,6 +88,13 @@ constexpr int kBufferKinds = 4;
 inline void LiveBuffers(u64 counts[kBufferKinds], u64 bytes[kBufferKinds]) {
     for (int k = 0; k < kBufferKinds; ++k) counts[k] = bytes[k] = 0;
 }
+inline u64 LiveHostBufferBytes() {
+    return 0;
+}
+inline u64 DeferHostRelease(const void*) {
+    return 0;
+}
+inline void FinishHostRelease(u64) {}
 #endif
 
 } // namespace MetalResources

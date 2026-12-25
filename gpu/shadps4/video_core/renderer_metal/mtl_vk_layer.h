@@ -76,9 +76,12 @@ unsigned long long MetalOnlyBufferAddress(void* buffer);
 void* SemaphoreEvent(void* semaphore);
 unsigned long long EventValue(void* event);
 bool WaitEvent(void* event, unsigned long long value, unsigned long long timeout_ns = ~0ull);
-/// With the Metal frame: the GPU memory in use and the working-set budget of MoltenVK's Metal
-/// device (what MoltenVK's VK_EXT_memory_budget reports); false when the frame is off.
+/// With the Metal frame: the effective GPU memory in use (excluding aliased/retired PoolPieces
+/// wrappers still awaiting release) and the working-set budget; false when the frame is off.
+/// RawMemoryUsage reports MTLDevice.currentAllocatedSize unmodified for memory breakdowns.
 bool MemoryUsage(unsigned long long* used, unsigned long long* budget);
+bool RawMemoryUsage(unsigned long long* used, unsigned long long* budget);
+unsigned long long EffectiveMemoryUsage(unsigned long long raw_used);
 /// With the Metal frame (M4): an image only Metal has. Returns a placeholder VkImage for `texture`
 /// (id<MTLTexture>; the caller keeps its reference), registered with the Metal frame; null when
 /// the frame is off. Its views are made in Metal (vkCreateImageView with it returns a placeholder

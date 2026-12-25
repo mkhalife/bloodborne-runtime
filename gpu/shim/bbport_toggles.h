@@ -208,6 +208,23 @@ inline std::atomic<std::uint64_t> vram_idle_bytes{0}, vram_unmapped_bytes{0}, vr
 inline std::atomic<std::uint64_t> residency_chunk_count{0}, evacuations{0}, evac_kept_gpu{0}, evac_kept_other{0};
 /// Images the collector passed over (GPU-written, not evictable without memory pressure).
 inline std::atomic<std::uint64_t> gc_kept_images{0};
+/// PoolPieces live imported bytes and active flag: when PoolPieces is active, all
+/// WrapHostMemory buffers are pool regions, so (live_host_wrapped - pool_imported_bytes) is
+/// the retired/evicted wrapper overhead still counted by MTLDevice.currentAllocatedSize across
+/// PoolPieces::retired, DestroyBuffer DeferRelease, and the residency set's retired queue
+/// (and briefly a newly created region until pool_imported_bytes is updated).
+inline std::atomic<bool> pool_pieces_active{false};
+inline std::atomic<std::uint64_t> pool_imported_bytes{0};
+inline std::uint64_t EffectiveMetalUsedBytes(std::uint64_t raw_allocated,
+                                             std::uint64_t live_host_wrapped_bytes,
+                                             std::uint64_t imported_pool_bytes,
+                                             bool pieces_active) {
+    if (!pieces_active || live_host_wrapped_bytes <= imported_pool_bytes) {
+        return raw_allocated;
+    }
+    const std::uint64_t alias_bytes = live_host_wrapped_bytes - imported_pool_bytes;
+    return raw_allocated > alias_bytes ? raw_allocated - alias_bytes : 0;
+}
 struct WaitTimer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

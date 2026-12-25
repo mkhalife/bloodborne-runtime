@@ -381,21 +381,27 @@ static void PrintMemory() {
     }
 #if BB_METAL_BACKEND
     // The Metal renderer: what the Metal device holds (MoltenVK's objects included).
-    unsigned long long metal_used = 0, metal_budget = 0;
-    if (MetalLayer::MemoryUsage(&metal_used, &metal_budget)) {
+    unsigned long long metal_raw = 0, metal_budget = 0;
+    if (MetalLayer::RawMemoryUsage(&metal_raw, &metal_budget)) {
+        const unsigned long long metal_used = MetalLayer::EffectiveMemoryUsage(metal_raw);
         u64 textures = 0, texture_bytes = 0;
         MetalResources::LiveTextures(&textures, &texture_bytes);
         std::printf("Memory: Metal %llu MiB allocated of a %llu MiB working set; %llu textures "
-                    "made by the Metal backend live (%llu MiB)\n",
+                    "made by the Metal backend live (%llu MiB)",
                     metal_used >> 20, metal_budget >> 20, (unsigned long long)textures,
                     (unsigned long long)(texture_bytes >> 20));
+        if (metal_raw != metal_used) {
+            std::printf(" (%llu MiB raw)", metal_raw >> 20);
+        }
+        std::printf("\n");
         // What else it holds: the buffers the backend made, by kind, and the rest (MoltenVK's
-        // objects, the frame's own buffers, pipelines).
+        // objects, the frame's own buffers, pipelines). Uses metal_raw so retired/aliased host
+        // buffers still present in bytes[3] cancel out cleanly.
         u64 counts[MetalResources::kBufferKinds], bytes[MetalResources::kBufferKinds];
         MetalResources::LiveBuffers(counts, bytes);
         u64 buffers = 0;
         for (int k = 0; k < MetalResources::kBufferKinds; ++k) buffers += bytes[k];
-        const u64 rest = metal_used > texture_bytes + buffers ? metal_used - texture_bytes - buffers : 0;
+        const u64 rest = metal_raw > texture_bytes + buffers ? metal_raw - texture_bytes - buffers : 0;
         std::printf("Memory: Metal buffers live: private %llu MiB in %llu, shared %llu MiB in %llu, "
                     "write-combined %llu MiB in %llu; over guest memory %llu MiB in %llu; "
                     "the rest of Metal's count %llu MiB\n",
