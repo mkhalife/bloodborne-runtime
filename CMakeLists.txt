@@ -348,6 +348,10 @@ if (BUILD_TESTING)
         target_include_directories(libc-wide-test PRIVATE src)
         list(APPEND BB_TESTS libc-wide-test)
     endif()
+    add_executable(memcpy-blocks-test EXCLUDE_FROM_ALL tests/test_memcpy_blocks.c)
+    target_compile_options(memcpy-blocks-test PRIVATE -std=c11 ${BB_WARNINGS})
+    target_include_directories(memcpy-blocks-test PRIVATE src bbcpu/src)
+    list(APPEND BB_TESTS memcpy-blocks-test)
 
     foreach(test IN LISTS BB_TESTS)
         target_compile_options(${test} PRIVATE -UNDEBUG) # the tests are asserts

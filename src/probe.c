@@ -685,6 +685,7 @@ int main(int argc, char **argv) {
     runtime_game_lock_load(bb_image_base);
     runtime_crc64_load(bb_image_base);
     runtime_job_wait_load(bb_image_base);
+    runtime_memcpy_blocks_load(bb_image_base);
     if (!cpu_only) {
         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
