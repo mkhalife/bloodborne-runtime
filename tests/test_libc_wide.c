@@ -1,6 +1,7 @@
-/* Guard-page and correctness tests for the NEON wide-string routines in src/runtime_libc.c.
+/* Guard-page and correctness tests for the host libc routines in src/runtime_libc.c.
  * Places 1..8-wchar strings immediately before a PROT_NONE guard page and calls wcsncmp,
- * wmemchr, and wmemcmp with n = 64 so any over-read faults immediately. */
+ * wmemchr, and wmemcmp with n = 64 so any over-read faults immediately; also tests strncpy,
+ * memchr, and ASCII-only strcasecmp. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,8 +88,35 @@ int main(void) {
     assert(libc_wcsncmp(long_a, long_b, 64) > 0);
     assert(libc_wmemcmp(long_a, long_b, 64) > 0);
 
+    /* 3. Narrow string/memory helpers: strncpy, memchr, ASCII-only strcasecmp. */
+    char dst[16];
+    memset(dst, 'X', sizeof(dst));
+    assert(libc_strncpy(dst, "abc", 0) == dst && dst[0] == 'X');
+    assert(libc_strncpy(dst, "abc", 6) == dst);
+    assert(memcmp(dst, "abc\0\0\0X", 7) == 0);
+    memset(dst, 'X', sizeof(dst));
+    assert(libc_strncpy(dst, "abcdef", 3) == dst);
+    assert(memcmp(dst, "abcX", 4) == 0);
+
+    const unsigned char bytes[] = {0x00, 0x41, 0x80, 0xff, 0x41, 0x7f};
+    assert(libc_memchr(bytes, 0x80, 0) == NULL);
+    assert(libc_memchr(bytes, 0x41, sizeof(bytes)) == bytes + 1); /* returns first match */
+    assert(libc_memchr(bytes, 0x80, sizeof(bytes)) == bytes + 2);
+    assert(libc_memchr(bytes, 0xff, sizeof(bytes)) == bytes + 3);
+    assert(libc_memchr(bytes, 0x1ff, sizeof(bytes)) == bytes + 3);
+    assert(libc_memchr(bytes, 0x42, sizeof(bytes)) == NULL);
+
+    assert(libc_strcasecmp("", "") == 0);
+    assert(libc_strcasecmp("AbC_09Z", "aBc_09z") == 0);
+    assert(libc_strcasecmp("@", "`") != 0); /* just below 'A' */
+    assert(libc_strcasecmp("[", "{") != 0); /* just above 'Z' */
+    assert(libc_strcasecmp("ab", "abc") < 0);
+    assert(libc_strcasecmp("abc", "ab") > 0);
+    assert(libc_strcasecmp("\x80", "\x7f") > 0);
+    assert(libc_strcasecmp("\xc0", "\xe0") != 0); /* ASCII-only: high-bit bytes untouched */
+
     munmap(buf, page * 2);
     munmap(other_buf, page * 2);
-    puts("PASS: NEON wide-string guard-page and edge-case tests");
+    puts("PASS: host libc wide-string guard-page and narrow helper tests");
     return 0;
 }

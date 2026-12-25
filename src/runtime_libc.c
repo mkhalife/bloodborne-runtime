@@ -19,6 +19,18 @@ static inline int neon_page_safe(const void *p) { return ((uintptr_t)p & 0xfffu)
 typedef uint16_t wchar16;
 
 static ABI char *libc_strchr(const char *s, int c) { return strchr(s, c); }
+static ABI char *libc_strncpy(char *d, const char *s, uint64_t n) { return strncpy(d, s, n); }
+static ABI void *libc_memchr(const void *s, int c, uint64_t n) { return memchr(s, c, n); }
+/* ASCII-only case-insensitive compare (matches C locale without host locale dependence). */
+static ABI int32_t libc_strcasecmp(const char *a, const char *b) {
+    for (;; ++a, ++b) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb || !ca) return (int32_t)ca - (int32_t)cb;
+    }
+}
 static ABI uint64_t libc_wcslen(const wchar16 *s) {
     const wchar16 *p = s;
     while (*p) ++p;
@@ -190,7 +202,9 @@ static ABI float libc_fsin(float x, uint32_t qoff) {
 }
 
 static const RuntimeExport exports[] = {
-    {"strchr", libc_strchr}, {"wcslen", libc_wcslen}, {"wmemcpy", libc_wmemcpy}, {"wmemmove", libc_wmemmove},
+    {"strchr", libc_strchr}, {"strncpy", libc_strncpy}, {"memchr", libc_memchr},
+    {"strcasecmp", libc_strcasecmp},
+    {"wcslen", libc_wcslen}, {"wmemcpy", libc_wmemcpy}, {"wmemmove", libc_wmemmove},
     {"wcschr", libc_wcschr}, {"wcsrchr", libc_wcsrchr}, {"wcscpy", libc_wcscpy}, {"wcsncpy", libc_wcsncpy},
     {"wmemchr", libc_wmemchr}, {"wmemcmp", libc_wmemcmp}, {"wcscmp", libc_wcscmp}, {"wcsncmp", libc_wcsncmp},
     {"wmemset", libc_wmemset},
