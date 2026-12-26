@@ -214,3 +214,28 @@ preload them).
 
 Measuring tips: MoltenVK's GPU timestamps do not work and `ioreg`'s utilization overstates how
 busy the GPU is; use Metal System Traces.
+
+## Opt-in scheduling and thermal knobs
+
+All three default to unchanged behaviour so they can be A/B tested explicitly (on-device iPhone
+measurements pending):
+
+- `BB_FRAME_WORKER_QOS`: active only when `BB_SELECTIVE_QOS=1` (default `1` on iOS, `0` on
+  macOS). Sets the QoS class (`interactive`, `initiated`, `default`, `utility`, `background`) for
+  frame-critical workers (`GXWorker`, `SpCloth`, `CSCloth`, `CSChrThread`) and as the default for
+  `HavokWorker` (still overridden by `BB_HAVOK_QOS`). When unset, falls back to `BB_WORKER_QOS`
+  (`default`), leaving `FD4JobWorker`, `EzWorkPool`, `CSChrBackInitialize`, `FrpgSaveLoadMan`,
+  and `Core.Res.` in the `BB_WORKER_QOS` tier.
+- `BB_RT_THREADS=1`: active only when `FrameStep` is hooked (not `BB_FPS=30` or
+  `BB_FRAME_HOOKS=0`). Enables adaptive Mach `THREAD_TIME_CONSTRAINT_POLICY` on `bb:GameMain` and
+  `bb:VkRecorder` using a 32-frame rolling window (`max(1.25×p90, 1.10×peak)`, clamped to
+  `[1 ms, 0.90×period]`, 12.5% re-declaration hysteresis) over `max(target_period, measured_dt)`.
+  A utility watchdog restores `THREAD_STANDARD_POLICY` with precedence importance 15 if a
+  declared thread stalls for `max(8×period, 250 ms)`; post-stall ticks drop the stall sample and
+  re-baseline CPU time. Registration returns `-1` if the watchdog fails to start.
+- `BB_THERMAL_STEP_DOWN=1`: active only when `FrameStep` is hooked. Polls `NSProcessInfo` thermal
+  state once per second in `FrameStep()`. When `thermalState >= 2` (`serious`/`critical`), steps
+  the active frame-rate target down to `30 FPS`; restores the user target after 30 s continuously
+  at `nominal`/`fair` (restarting the calm window after any >5 s pause in `FrameStep()`).
+  `SetLimit()` sets a dirty flag consumed on the next `FrameStep()` when active (or updates
+  directly when off).

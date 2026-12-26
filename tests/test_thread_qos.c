@@ -24,6 +24,7 @@ static void clear_qos_env(void) {
     unsetenv("BB_SELECTIVE_QOS");
     unsetenv("BB_FMOD_QOS");
     unsetenv("BB_HAVOK_QOS");
+    unsetenv("BB_FRAME_WORKER_QOS");
     unsetenv("BB_WORKER_QOS");
     unsetenv("BB_BG_QOS");
     unsetenv("BB_THREAD_QOS");
@@ -76,6 +77,24 @@ int main(void) {
     assert(attr_qos("Core.Logging") == QOS_CLASS_BACKGROUND);
     assert(attr_qos("FaceGenMan") == QOS_CLASS_BACKGROUND);
     assert(attr_qos(NULL) == QOS_CLASS_BACKGROUND);
+
+    /* 2b. BB_FRAME_WORKER_QOS promotes frame-critical workers without moving asset/job workers. */
+    clear_qos_env();
+    assert(setenv("BB_SELECTIVE_QOS", "1", 1) == 0);
+    assert(setenv("BB_FRAME_WORKER_QOS", "initiated", 1) == 0);
+    assert(attr_qos("GXWorker0") == QOS_CLASS_USER_INITIATED);
+    assert(attr_qos("SpCloth0") == QOS_CLASS_USER_INITIATED);
+    assert(attr_qos("CSCloth0") == QOS_CLASS_USER_INITIATED);
+    assert(attr_qos("CSChrThread0") == QOS_CLASS_USER_INITIATED);
+    assert(attr_qos("HavokWorker0") == QOS_CLASS_USER_INITIATED);
+    assert(attr_qos("FD4JobWorker0") == QOS_CLASS_DEFAULT);
+    assert(attr_qos("EzWorkPool_0") == QOS_CLASS_DEFAULT);
+    assert(attr_qos("CSChrBackInitialize0") == QOS_CLASS_DEFAULT);
+    assert(attr_qos("FrpgSaveLoadMan") == QOS_CLASS_DEFAULT);
+    assert(attr_qos("Core.Res.0") == QOS_CLASS_DEFAULT);
+    assert(setenv("BB_HAVOK_QOS", "interactive", 1) == 0);
+    assert(attr_qos("HavokWorker0") == QOS_CLASS_USER_INTERACTIVE);
+    assert(attr_qos("GXWorker0") == QOS_CLASS_USER_INITIATED);
 
     /* 3. BB_SELECTIVE_QOS=0 falls back to BB_THREAD_QOS (BB_THREAD_QOS is cached on first call). */
     clear_qos_env();

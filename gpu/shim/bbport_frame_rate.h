@@ -19,4 +19,8 @@ bool Unlocked();
 /// community 60 FPS patch).
 void SetLimit(int fps);
 int Limit();
+/// Current target frame period in nanoseconds (for adaptive RT scheduling).
+std::uint64_t TargetPeriodNs();
+/// Monotonic count of main-loop FrameStep() ticks.
+std::uint64_t FrameCount();
 } // namespace BbFrameRate

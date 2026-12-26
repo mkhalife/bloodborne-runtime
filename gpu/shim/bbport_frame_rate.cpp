@@ -20,8 +20,10 @@
 #include "common/types.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
+#include "bbport_overlay.h"
 #include "bbport_pacer_wait.h"
 #include "bbport_settings.h"
+#include "bbport_thermal_step.h"
 #include "cpu/bbcpu.h"
 #include "platform.h"
 
@@ -76,11 +78,84 @@ struct alignas(64) Live {
 Live* live = nullptr;
 int base_rate = 0;               /// the launched mode's rate (with BB_FPS_LIMIT)
 std::atomic<int> live_limit{0};
+std::atomic<bool> limit_dirty{false};
+std::atomic<std::uint64_t> effective_period_ns{25'000'000ULL};
+std::atomic<std::uint64_t> measured_period_ns{25'000'000ULL};
+std::atomic<std::uint64_t> frame_count{0};
+ThermalStepState thermal_step{};
+std::uint64_t last_thermal_check_ns = 0;
+int last_effective_rate = 0;
+
+std::uint64_t MonotonicNsNow() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return std::uint64_t(ts.tv_sec) * 1'000'000'000ULL + std::uint64_t(ts.tv_nsec);
+}
+
+int UserRate() {
+    const int lim = live_limit.load(std::memory_order_relaxed);
+    return lim > 0 ? std::clamp(lim, 30, MaxRate) : base_rate;
+}
+
+void ApplyEffectiveRate(int rate) {
+    live->shortest = 1.0f / float(rate);
+    effective_period_ns.store(std::uint64_t(1'000'000'000ULL / std::uint64_t(rate)),
+                              std::memory_order_relaxed);
+    last_effective_rate = rate;
+}
+
+std::uint64_t CurrentRtPeriodNs() {
+    const std::uint64_t target = effective_period_ns.load(std::memory_order_relaxed);
+    const std::uint64_t measured = measured_period_ns.load(std::memory_order_relaxed);
+    return std::clamp<std::uint64_t>(std::max(target, measured), 2'083'333ULL, 50'000'000ULL);
+}
+
+bool ThermalStepEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_THERMAL_STEP_DOWN");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
+}
 
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
+    frame_count.fetch_add(1, std::memory_order_relaxed);
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
     float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, Frame30);
+    measured_period_ns.store(std::uint64_t(dt * 1.0e9f), std::memory_order_relaxed);
+    // Opt-in thermal-adaptive frame-rate step-down (BB_THERMAL_STEP_DOWN=1; default 0).
+    if (ThermalStepEnabled()) {
+        const std::uint64_t now_ns = MonotonicNsNow();
+        const bool dirty = limit_dirty.exchange(false, std::memory_order_acq_rel);
+        if (dirty || last_thermal_check_ns == 0 || now_ns - last_thermal_check_ns >= 1'000'000'000ULL) {
+            // If FrameStep paused >5 s (loading/suspend), restart the calm hysteresis window.
+            if (!dirty && last_thermal_check_ns != 0 && now_ns - last_thermal_check_ns > 5'000'000'000ULL) {
+                thermal_step.calm_since_ns = 0;
+            }
+            last_thermal_check_ns = now_ns;
+            const int user_rate = UserRate();
+            const int thermal = BbOverlay::ThermalState();
+            const bool was_active = thermal_step.Active();
+            const int eff_rate = thermal_step.Update(user_rate, thermal, now_ns);
+            if (eff_rate != last_effective_rate) {
+                const int prev = last_effective_rate > 0 ? last_effective_rate : user_rate;
+                ApplyEffectiveRate(eff_rate);
+                if (!was_active && thermal_step.Active()) {
+                    std::printf("Frame rate: thermal step-down %d -> %d FPS (thermal=%d)\n",
+                                prev, eff_rate, thermal);
+                } else if (was_active && !thermal_step.Active()) {
+                    std::printf("Frame rate: thermal recovery %d -> %d FPS (thermal=%d)\n",
+                                prev, eff_rate, thermal);
+                }
+            }
+        }
+    }
+    // Opt-in adaptive Mach THREAD_TIME_CONSTRAINT_POLICY on the main frame thread (BB_RT_THREADS=1).
+    static int rt_slot = bb_rt_register_current("bb:GameMain");
+    if (__builtin_expect(rt_slot >= 0, 0)) {
+        bb_rt_frame_tick(rt_slot, CurrentRtPeriodNs());
+    }
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
     // that fraction a frame, so frame-to-frame jitter of the measurement does not reach the
     // simulation (time stays right on average).
@@ -505,8 +580,8 @@ void PatchImage(unsigned char* image, std::uint64_t) {
     if (const char* limit = std::getenv("BB_FPS_LIMIT"); limit && std::atoi(limit) > 0) {
         rate = std::min(rate, std::clamp(std::atoi(limit), 30, MaxRate));
     }
-    live->shortest = 1.0f / float(rate);
     base_rate = rate;
+    ApplyEffectiveRate(rate);
     // The core first: without all three the game keeps its own frame rate.
     if (!(HookPacerMode() && HookPacerLate() && HookStep())) {
         std::printf("Frame rate: the game's frame pacer is not the expected code: 30 FPS\n");
@@ -547,11 +622,23 @@ void SetLimit(int fps) {
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
-    const int rate = fps > 0 ? std::clamp(fps, 30, MaxRate) : base_rate;
-    live->shortest = 1.0f / float(rate);
+    const int rate = UserRate();
+    if (ThermalStepEnabled()) {
+        // Let FrameStep apply the change on the very next frame so it remains the sole writer
+        // of live->shortest and last_effective_rate.
+        limit_dirty.store(true, std::memory_order_release);
+    } else {
+        ApplyEffectiveRate(rate);
+    }
     std::printf("Frame rate: limit %d FPS (live)\n", rate);
 }
 int Limit() {
     return live_limit.load(std::memory_order_relaxed);
+}
+std::uint64_t TargetPeriodNs() {
+    return CurrentRtPeriodNs();
+}
+std::uint64_t FrameCount() {
+    return frame_count.load(std::memory_order_relaxed);
 }
 } // namespace BbFrameRate

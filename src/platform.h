@@ -204,11 +204,18 @@ void bb_thread_qos(pthread_attr_t *attributes);
 /* The calling thread's scheduling class as a number (Apple's qos_class_t; 0 elsewhere). */
 unsigned bb_thread_qos_self(void);
 /* Apple: selects a per-thread QoS class for a named guest thread when BB_SELECTIVE_QOS=1
- * (default on iOS), keeping GXRender and FMOD interactive, frame/loading workers (Havok/GX
- * workers, cloth, character, FD4JobWorker, EzWorkPool, CSChrBackInitialize, FrpgSaveLoadMan,
- * Core.Res.) at BB_WORKER_QOS (default), and background services at BB_BG_QOS (utility). */
+ * (default on iOS): GXRender and FMOD stay interactive; frame-critical workers (GXWorker,
+ * SpCloth, CSCloth, CSChrThread) use BB_FRAME_WORKER_QOS (default: BB_WORKER_QOS, then default);
+ * HavokWorker uses BB_HAVOK_QOS (default: BB_FRAME_WORKER_QOS); background asset/job/save workers
+ * (FD4JobWorker, EzWorkPool, CSChrBackInitialize, FrpgSaveLoadMan, Core.Res.) use BB_WORKER_QOS
+ * (default); other threads use BB_BG_QOS (utility). */
 void bb_guest_thread_qos_attr(pthread_attr_t *attributes, const char *name);
 void bb_guest_thread_qos_self(const char *name);
+/* Apple opt-in adaptive Mach THREAD_TIME_CONSTRAINT_POLICY (BB_RT_THREADS=1; default 0).
+ * No-ops on non-Apple platforms and when BB_RT_THREADS != 1. */
+int bb_rt_register_current(const char *name);
+void bb_rt_unregister(int slot);
+void bb_rt_frame_tick(int slot, uint64_t period_ns);
 /* Fills the buffer with random bytes; 0 on success. */
 int bb_random(void *buffer, size_t size);
 /* Highest address of the calling thread's stack. */

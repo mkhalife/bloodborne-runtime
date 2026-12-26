@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "bbport_copy.h"
+#include "bbport_frame_rate.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
 #include "bbport_wait_trace.h"
@@ -963,6 +964,36 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
 #else
     BbThreads::MakeCritical();
 #endif
+    struct RtSlotGuard {
+        int slot = -1;
+        bool tried = false;
+        void TryRegister(const char* name) {
+            if (!tried) {
+                tried = true;
+                slot = bb_rt_register_current(name);
+            }
+        }
+        ~RtSlotGuard() {
+            if (slot >= 0) {
+                bb_rt_unregister(slot);
+            }
+        }
+    } rt_guard{};
+    u64 rt_last_frame = 0;
+    const auto maybe_rt_tick = [&] {
+        if (index == 0) {
+            const u64 f = BbFrameRate::FrameCount();
+            if (f != rt_last_frame) {
+                rt_last_frame = f;
+                if (!rt_guard.tried) {
+                    rt_guard.TryRegister("bb:VkRecorder");
+                }
+                if (rt_guard.slot >= 0) {
+                    bb_rt_frame_tick(rt_guard.slot, BbFrameRate::TargetPeriodNs());
+                }
+            }
+        }
+    };
     Worker& worker = *workers[index];
     std::vector<std::unique_ptr<RecordChunk>> ordered;
     const auto has_work = [&] {
@@ -1047,6 +1078,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             if (idle) {
                 recorder_idle_cv.notify_all();
             }
+            maybe_rt_tick();
             continue;
         }
         // The segment's command buffer is begun by the first chunk; it is ended at the
@@ -1069,6 +1101,7 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         if (idle) {
             recorder_idle_cv.notify_all();
         }
+        maybe_rt_tick();
     }
 }
 

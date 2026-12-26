@@ -357,6 +357,10 @@ if (BUILD_TESTING)
         target_link_libraries(thread-qos-test PRIVATE bb-c)
         list(APPEND BB_TESTS thread-qos-test)
     endif()
+    add_executable(rt-policy-test EXCLUDE_FROM_ALL tests/test_rt_policy.c)
+    target_compile_options(rt-policy-test PRIVATE -std=c11 ${BB_WARNINGS})
+    target_include_directories(rt-policy-test PRIVATE src)
+    list(APPEND BB_TESTS rt-policy-test)
 
     foreach(test IN LISTS BB_TESTS)
         target_compile_options(${test} PRIVATE -UNDEBUG) # the tests are asserts

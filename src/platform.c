@@ -93,6 +93,9 @@ void bb_thread_qos(pthread_attr_t *attributes) { (void)attributes; }
 unsigned bb_thread_qos_self(void) { return 0; }
 void bb_guest_thread_qos_attr(pthread_attr_t *attributes, const char *name) { (void)attributes; (void)name; }
 void bb_guest_thread_qos_self(const char *name) { (void)name; }
+int bb_rt_register_current(const char *name) { (void)name; return -1; }
+void bb_rt_unregister(int slot) { (void)slot; }
+void bb_rt_frame_tick(int slot, uint64_t period_ns) { (void)slot; (void)period_ns; }
 uintptr_t bb_thread_stack_top(void) {
     pthread_attr_t attr; void *base=NULL; size_t size=0;
     if (!pthread_getattr_np(pthread_self(),&attr)) { pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr); }
@@ -147,7 +150,11 @@ uint32_t bb_guest_tls_displacement(void) { return 0; }
 #include <pthread/qos.h>
 #include <objc/objc.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <stdatomic.h>
 #include <TargetConditionals.h>
+#include "bb_rt_policy.h"
 #if TARGET_OS_IPHONE
 /* iOS (proof of concept) has no <mach/mach_vm.h>; its vm_* calls take 64-bit addresses on arm64. */
 #define mach_vm_address_t vm_address_t
@@ -420,15 +427,19 @@ static qos_class_t guest_thread_qos_class(const char *name) {
     if (name && strncmp(name,"FMOD",4)==0) {
         return parse_qos_env("BB_FMOD_QOS",QOS_CLASS_USER_INTERACTIVE);
     }
+    const qos_class_t worker_qos=parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT);
+    const qos_class_t frame_worker_qos=parse_qos_env("BB_FRAME_WORKER_QOS",worker_qos);
     if (name && strncmp(name,"HavokWorker",11)==0) {
-        return parse_qos_env("BB_HAVOK_QOS",parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT));
+        return parse_qos_env("BB_HAVOK_QOS",frame_worker_qos);
     }
     if (name && (strncmp(name,"GXWorker",8)==0 || strncmp(name,"SpCloth",7)==0 ||
-                 strncmp(name,"CSCloth",7)==0 || strncmp(name,"CSChrThread",11)==0 ||
-                 strncmp(name,"FD4JobWorker",12)==0 || strncmp(name,"EzWorkPool",10)==0 ||
+                 strncmp(name,"CSCloth",7)==0 || strncmp(name,"CSChrThread",11)==0)) {
+        return frame_worker_qos;
+    }
+    if (name && (strncmp(name,"FD4JobWorker",12)==0 || strncmp(name,"EzWorkPool",10)==0 ||
                  strncmp(name,"CSChrBackInitialize",19)==0 ||
                  strncmp(name,"FrpgSaveLoadMan",15)==0 || strncmp(name,"Core.Res.",9)==0)) {
-        return parse_qos_env("BB_WORKER_QOS",QOS_CLASS_DEFAULT);
+        return worker_qos;
     }
     return parse_qos_env("BB_BG_QOS",QOS_CLASS_UTILITY);
 }
@@ -452,6 +463,210 @@ void bb_guest_thread_qos_self(const char *name) {
     pthread_set_qos_class_self_np(guest_thread_qos_class(name),0);
 }
 unsigned bb_thread_qos_self(void) { return (unsigned)qos_class_self(); }
+
+/* ---- Opt-in adaptive Mach THREAD_TIME_CONSTRAINT_POLICY (BB_RT_THREADS=1; default 0) ----
+ * Each registered frame-critical thread samples its per-frame CPU time and declares
+ * max(1.25*p90, 1.10*peak) clamped to [1 ms, 0.90*period]. A utility watchdog restores
+ * THREAD_STANDARD_POLICY + THREAD_PRECEDENCE_POLICY(15) if a declared thread stalls past
+ * max(8*period, 250 ms), preventing the kernel's fail-safe demotion to priority 0. */
+#define BB_RT_MAX_THREADS 8
+typedef struct RtSlot {
+    _Atomic int active;
+    _Atomic int declared;
+    _Atomic int needs_redeclare;
+    _Atomic uint64_t last_seen_ns;
+    _Atomic uint64_t period_ns;
+    thread_act_t port;
+    uint64_t tid;
+    uint64_t last_cpu_ns;
+    uint32_t decl_count;
+    uint32_t fail_count;
+    BbRtWindow win;
+    char name[32];
+} RtSlot;
+static RtSlot rt_slots[BB_RT_MAX_THREADS];
+static pthread_mutex_t rt_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t rt_wd_once=PTHREAD_ONCE_INIT;
+static mach_timebase_info_data_t rt_tb;
+static int rt_wd_ok;
+
+static uint32_t rt_ns_to_ticks(uint64_t ns) {
+    if (!rt_tb.numer || !rt_tb.denom) return 0;
+    const __uint128_t ticks=((__uint128_t)ns * rt_tb.denom) / rt_tb.numer;
+    return ticks > UINT32_MAX ? UINT32_MAX : (uint32_t)ticks;
+}
+
+static void rt_restore_standard(thread_act_t port) {
+    thread_standard_policy_data_t st={0};
+    thread_policy_set(port,THREAD_STANDARD_POLICY,(thread_policy_t)&st,THREAD_STANDARD_POLICY_COUNT);
+    /* Returning to standard drops QoS (cannot be re-applied with EPERM from another thread);
+     * importance 15 keeps priority near user-interactive instead of dropping to 31. */
+    thread_precedence_policy_data_t pr={15};
+    thread_policy_set(port,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&pr,THREAD_PRECEDENCE_POLICY_COUNT);
+}
+
+static int rt_restore_standard_if_same(const RtSlot *s) {
+    thread_identifier_info_data_t ii;
+    mach_msg_type_number_t ic=THREAD_IDENTIFIER_INFO_COUNT;
+    if (thread_info(s->port,THREAD_IDENTIFIER_INFO,(thread_info_t)&ii,&ic)==KERN_SUCCESS &&
+        ii.thread_id==s->tid) {
+        rt_restore_standard(s->port);
+        return 1;
+    }
+    return 0;
+}
+
+static void *rt_watchdog_main(void *unused) {
+    (void)unused;
+    pthread_setname_np("bb:RtWatchdog");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+    const struct timespec nap={0,100000000}; /* 100 ms */
+    for (;;) {
+        nanosleep(&nap,NULL);
+        const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        pthread_mutex_lock(&rt_lock);
+        for (int i=0;i<BB_RT_MAX_THREADS;++i) {
+            RtSlot *s=&rt_slots[i];
+            if (!atomic_load_explicit(&s->active,memory_order_relaxed)) continue;
+            if (!atomic_load_explicit(&s->declared,memory_order_relaxed)) continue;
+            const uint64_t seen=atomic_load_explicit(&s->last_seen_ns,memory_order_relaxed);
+            const uint64_t period=atomic_load_explicit(&s->period_ns,memory_order_relaxed);
+            if (!bb_rt_is_stalled(seen,now,period)) continue;
+            if (rt_restore_standard_if_same(s)) {
+                fprintf(stderr,"RT policy: %s stalled %.0f ms; restored standard policy\n",
+                        s->name,(double)(now-seen)/1e6);
+            }
+            atomic_store_explicit(&s->declared,0,memory_order_relaxed);
+            atomic_store_explicit(&s->needs_redeclare,1,memory_order_release);
+        }
+        pthread_mutex_unlock(&rt_lock);
+    }
+    return NULL;
+}
+
+static void rt_start_watchdog(void) {
+    mach_timebase_info(&rt_tb);
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)!=0) return;
+    pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr,256u*1024u);
+    if (pthread_create(&th,&attr,rt_watchdog_main,NULL)==0) rt_wd_ok=1;
+    pthread_attr_destroy(&attr);
+}
+
+static int rt_threads_enabled(void) {
+    static _Atomic int cached=-1;
+    int v=atomic_load_explicit(&cached,memory_order_relaxed);
+    if (__builtin_expect(v<0,0)) {
+        const char *env=getenv("BB_RT_THREADS");
+        v=(env && env[0]=='1' && env[1]=='\0') ? 1 : 0;
+        atomic_store_explicit(&cached,v,memory_order_relaxed);
+    }
+    return v;
+}
+
+int bb_rt_register_current(const char *name) {
+    if (!rt_threads_enabled()) return -1;
+    pthread_once(&rt_wd_once,rt_start_watchdog);
+    if (!rt_wd_ok || !rt_tb.numer || !rt_tb.denom) return -1;
+    uint64_t tid=0;
+    pthread_threadid_np(NULL,&tid);
+    const thread_act_t port=pthread_mach_thread_np(pthread_self());
+    int chosen=-1;
+    pthread_mutex_lock(&rt_lock);
+    for (int i=0;i<BB_RT_MAX_THREADS;++i) {
+        if (!atomic_load_explicit(&rt_slots[i].active,memory_order_relaxed)) {
+            RtSlot *s=&rt_slots[i];
+            memset(&s->win,0,sizeof(s->win));
+            s->port=port;
+            s->tid=tid;
+            s->last_cpu_ns=0;
+            s->decl_count=0;
+            s->fail_count=0;
+            snprintf(s->name,sizeof(s->name),"%s",name ? name : "rt");
+            atomic_store_explicit(&s->declared,0,memory_order_relaxed);
+            atomic_store_explicit(&s->needs_redeclare,0,memory_order_relaxed);
+            atomic_store_explicit(&s->last_seen_ns,0,memory_order_relaxed);
+            atomic_store_explicit(&s->period_ns,0,memory_order_relaxed);
+            atomic_store_explicit(&s->active,1,memory_order_release);
+            chosen=i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rt_lock);
+    if (chosen>=0) {
+        printf("RT policy: registered '%s' (slot %d)\n",rt_slots[chosen].name,chosen);
+    }
+    return chosen;
+}
+
+void bb_rt_unregister(int slot) {
+    if (slot<0 || slot>=BB_RT_MAX_THREADS) return;
+    pthread_mutex_lock(&rt_lock);
+    RtSlot *s=&rt_slots[slot];
+    if (atomic_load_explicit(&s->active,memory_order_relaxed)) {
+        if (atomic_load_explicit(&s->declared,memory_order_relaxed)) {
+            (void)rt_restore_standard_if_same(s);
+        }
+        atomic_store_explicit(&s->declared,0,memory_order_relaxed);
+        atomic_store_explicit(&s->active,0,memory_order_release);
+    }
+    pthread_mutex_unlock(&rt_lock);
+}
+
+void bb_rt_frame_tick(int slot, uint64_t period_ns) {
+    if (__builtin_expect(slot<0 || slot>=BB_RT_MAX_THREADS || period_ns==0,1)) return;
+    RtSlot *s=&rt_slots[slot];
+    if (!atomic_load_explicit(&s->active,memory_order_acquire)) return;
+    const uint64_t now_wall=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t now_cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    const uint64_t prev_seen=atomic_exchange_explicit(&s->last_seen_ns,now_wall,memory_order_relaxed);
+    atomic_store_explicit(&s->period_ns,period_ns,memory_order_relaxed);
+    const int redeclare=atomic_exchange_explicit(&s->needs_redeclare,0,memory_order_acq_rel);
+    if (s->last_cpu_ns==0 || redeclare || bb_rt_is_stalled(prev_seen,now_wall,period_ns)) {
+        /* Drop CPU time spanning a stall or first tick so one spike does not pin the window. */
+        if (redeclare || bb_rt_is_stalled(prev_seen,now_wall,period_ns)) {
+            bb_rt_window_reset_declaration(&s->win);
+        }
+        s->last_cpu_ns=now_cpu;
+        return;
+    }
+    const uint64_t delta_cpu=now_cpu>=s->last_cpu_ns ? (now_cpu-s->last_cpu_ns) : 0;
+    s->last_cpu_ns=now_cpu;
+    if (s->fail_count>=8) return;
+    const uint64_t comp_ns=bb_rt_window_update(&s->win,delta_cpu,period_ns);
+    if (comp_ns==0) return;
+    thread_time_constraint_policy_data_t p={
+        .period=rt_ns_to_ticks(period_ns),
+        .computation=rt_ns_to_ticks(comp_ns),
+        .constraint=rt_ns_to_ticks(period_ns),
+        .preemptible=1,
+    };
+    pthread_mutex_lock(&rt_lock);
+    if (!atomic_load_explicit(&s->active,memory_order_relaxed)) {
+        pthread_mutex_unlock(&rt_lock);
+        return;
+    }
+    const kern_return_t kr=thread_policy_set(s->port,THREAD_TIME_CONSTRAINT_POLICY,
+                                             (thread_policy_t)&p,
+                                             THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    atomic_store_explicit(&s->declared,kr==KERN_SUCCESS ? 1 : 0,memory_order_relaxed);
+    uint32_t fc=0;
+    if (kr==KERN_SUCCESS) {
+        s->fail_count=0;
+    } else {
+        fc=++s->fail_count;
+        atomic_store_explicit(&s->needs_redeclare,1,memory_order_release);
+    }
+    const uint32_t dc=++s->decl_count;
+    pthread_mutex_unlock(&rt_lock);
+    if ((kr==KERN_SUCCESS && dc<=4) || (kr!=KERN_SUCCESS && fc<=4)) {
+        printf("RT policy: %s period %.2f ms, comp %.2f ms (%s)\n",
+               s->name,(double)period_ns/1e6,(double)comp_ns/1e6,
+               kr==KERN_SUCCESS ? "set" : "failed");
+    }
+}
 void bb_latency_critical(void) {
     const char *lc=getenv("BB_LATENCY_CRITICAL");
     if (lc && lc[0]=='0') return;
