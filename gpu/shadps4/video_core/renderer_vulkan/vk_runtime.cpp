@@ -163,8 +163,13 @@ boost::container::small_vector<Out, 8> ConvertRegions(std::span<const In> in) {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const VideoCore::Backend::BufferCopy> copies) {
-    const auto regions = ConvertRegions<vk::BufferCopy>(copies);
-    CopyBuffer(src, dst, std::span<const vk::BufferCopy>{regions});
+    static std::vector<vk::BufferCopy> scratch;
+    scratch.clear();
+    scratch.reserve(copies.size());
+    for (const auto& region : copies) {
+        scratch.push_back(ToVk(region));
+    }
+    CopyBuffer(src, dst, std::span<const vk::BufferCopy>{scratch});
 }
 
 // bbport (BB_HOIST_COPIES): inside a render pass whose recorded draws did not touch the ranges
@@ -178,23 +183,24 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
     }
     static std::atomic<u64> hoisted{0}, conflicts{0}, unplaced{0};
     static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
-    bool any_nonzero = false;
-    for (const auto& copy : copies) {
-        if (copy.src_offset > UINT64_MAX - copy.size || copy.dst_offset > UINT64_MAX - copy.size) {
-            return false;
-        }
-        if (copy.size == 0) {
-            continue;
-        }
-        any_nonzero = true;
-        if (IsBufferAccessed(src, copy.src_offset, copy.size) ||
-            IsBufferAccessed(dst, copy.dst_offset, copy.size, true)) {
-            if (stats) ++conflicts;
-            return false;
-        }
+    const CopyRegionBounds bounds = ComputeCopyRegionBounds(copies);
+    if (bounds.overflow) {
+        return false;
     }
-    if (!any_nonzero) {
+    if (bounds.nonzero_count == 0) {
         return true;
+    }
+    if (global_write) {
+        if (stats) ++conflicts;
+        return false;
+    }
+    // Coarse bounding-box check avoids O(regions) BarrierTracker tree lookups when clean.
+    if (AnyCopyRegionOverlaps(
+            copies, bounds,
+            [&](u64 off, u64 sz) { return IsBufferAccessed(src, off, sz); },
+            [&](u64 off, u64 sz) { return IsBufferAccessed(dst, off, sz, true); })) {
+        if (stats) ++conflicts;
+        return false;
     }
     // Copies hoisted before the same pass share one command and one barrier (each command of
     // its own was a Metal blit pass: ~120 a frame), unless one touches what an earlier one wrote
@@ -204,18 +210,32 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
             vk::Buffer src, dst;
             std::vector<vk::BufferCopy> regions;
         };
+        std::vector<Copy> copies;
+    };
+    struct BatchTracking {
         struct BufferRange {
             vk::Buffer handle;
             u64 start, end; ///< [start, end)
         };
-        std::vector<Copy> copies;
         std::vector<BufferRange> written, read;
         /// bbport (BB_HOIST_INTERVAL_SETS, default on): per-buffer flat sorted interval sets
         /// for O(log n) overlap lookup per buffer; `sets` is fixed when the batch is made.
         PerBufferIntervalSets<vk::Buffer> written_set, read_set;
+        u64 trailing_bytes = 0;
         bool sets{};
+
+        void Clear(bool use_sets) {
+            sets = use_sets;
+            written.clear();
+            read.clear();
+            written_set.Clear();
+            read_set.Clear();
+            trailing_bytes = 0;
+        }
     };
     static std::shared_ptr<Batch> batch;
+    static BatchTracking tracking;
+    static const Runtime* batch_runtime = nullptr;
     static u64 batch_generation = ~0ull;
     // The batch grows over a whole pass: scanning every earlier range for each new copy grew
     // with the square of the hoisted copies (with exact read tracking nearly every copy-shader
@@ -237,8 +257,8 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
         const char* lim = std::getenv("BB_COPY_COMPUTE_MAX");
         return lim ? std::min<u64>(std::strtoull(lim, nullptr, 0), 1ull << 30) : 65536;
     }();
-    const auto overlaps = [](const std::vector<Batch::BufferRange>& ranges, vk::Buffer handle,
-                             u64 start, u64 end) {
+    const auto overlaps = [](const std::vector<BatchTracking::BufferRange>& ranges,
+                             vk::Buffer handle, u64 start, u64 end) {
         for (const auto& r : ranges) {
             if (r.handle == handle && start < r.end && r.start < end) return true;
         }
@@ -272,45 +292,92 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
         src_handle != dst_handle &&
         ((!both_mapped && src->cpu_addr == 0 && dst->cpu_addr == 0) || cpu_may_alias(src, dst) ||
          host_may_alias(src, dst));
-    bool joins = batch && batch_generation == scheduler.PassAnchorGeneration();
-    for (const auto& copy : copies) {
-        if (!joins) break;
-        if (copy.size == 0) continue;
-        const u64 s0 = copy.src_offset, s1 = s0 + copy.size;
-        const u64 d0 = copy.dst_offset, d1 = d0 + copy.size;
-        joins = batch->sets ? !batch->written_set.Overlaps(src_handle, s0, s1) &&
-                                  !batch->written_set.Overlaps(dst_handle, d0, d1) &&
-                                  !batch->read_set.Overlaps(dst_handle, d0, d1)
-                            : !overlaps(batch->written, src_handle, s0, s1) &&
-                                  !overlaps(batch->written, dst_handle, d0, d1) &&
-                                  !overlaps(batch->read, dst_handle, d0, d1);
+    bool joins = batch && batch_runtime == this &&
+                 batch_generation == scheduler.PassAnchorGeneration();
+    if (joins) {
+        if (tracking.sets) {
+            const FlatIntervalSet* w_src = tracking.written_set.FindSet(src_handle);
+            const FlatIntervalSet* w_dst =
+                (dst_handle == src_handle) ? w_src : tracking.written_set.FindSet(dst_handle);
+            const FlatIntervalSet* r_dst = tracking.read_set.FindSet(dst_handle);
+            const bool w_src_hit = w_src && w_src->Overlaps(bounds.src_min, bounds.src_max);
+            const bool w_dst_hit = w_dst && w_dst->Overlaps(bounds.dst_min, bounds.dst_max);
+            const bool r_dst_hit = r_dst && r_dst->Overlaps(bounds.dst_min, bounds.dst_max);
+            if (w_src_hit || w_dst_hit || r_dst_hit) {
+                if (bounds.nonzero_count == 1) {
+                    joins = false;
+                } else {
+                    for (const auto& copy : copies) {
+                        if (copy.size == 0) continue;
+                        const u64 s0 = copy.src_offset, s1 = s0 + copy.size;
+                        const u64 d0 = copy.dst_offset, d1 = d0 + copy.size;
+                        if ((w_src_hit && w_src->Overlaps(s0, s1)) ||
+                            (w_dst_hit && w_dst->Overlaps(d0, d1)) ||
+                            (r_dst_hit && r_dst->Overlaps(d0, d1))) {
+                            joins = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            const bool w_src_hit =
+                overlaps(tracking.written, src_handle, bounds.src_min, bounds.src_max);
+            const bool w_dst_hit =
+                overlaps(tracking.written, dst_handle, bounds.dst_min, bounds.dst_max);
+            const bool r_dst_hit =
+                overlaps(tracking.read, dst_handle, bounds.dst_min, bounds.dst_max);
+            if (w_src_hit || w_dst_hit || r_dst_hit) {
+                if (bounds.nonzero_count == 1) {
+                    joins = false;
+                } else {
+                    for (const auto& copy : copies) {
+                        if (copy.size == 0) continue;
+                        const u64 s0 = copy.src_offset, s1 = s0 + copy.size;
+                        const u64 d0 = copy.dst_offset, d1 = d0 + copy.size;
+                        if ((w_src_hit && overlaps(tracking.written, src_handle, s0, s1)) ||
+                            (w_dst_hit && overlaps(tracking.written, dst_handle, d0, d1)) ||
+                            (r_dst_hit && overlaps(tracking.read, dst_handle, d0, d1))) {
+                            joins = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    const auto note = [&](Batch& b) {
-        const auto regions = ConvertRegions<vk::BufferCopy>(copies);
-        AppendCoalescedCopies(b.copies, src_handle, dst_handle,
-                              std::span<const vk::BufferCopy>{regions}, !cross_handle_alias,
-                              max_grouped_regions, max_grouped_bytes);
-        for (const auto& copy : copies) {
-            if (copy.size == 0) continue;
-            const u64 r0 = copy.src_offset, r1 = r0 + copy.size;
-            const u64 w0 = copy.dst_offset, w1 = w0 + copy.size;
-            if (b.sets) {
-                b.read_set.Insert(src_handle, r0, r1);
-                b.written_set.Insert(dst_handle, w0, w1);
-            } else {
-                b.read.push_back({src_handle, r0, r1});
-                b.written.push_back({dst_handle, w0, w1});
+    const auto note_copies = [&](Batch& b, u64* trailing_bytes) {
+        AppendCoalescedCopiesConverted(
+            b.copies, src_handle, dst_handle, copies,
+            [](const VideoCore::Backend::BufferCopy& r) { return ToVk(r); }, !cross_handle_alias,
+            max_grouped_regions, max_grouped_bytes, trailing_bytes);
+    };
+    const auto note_tracking = [&](BatchTracking& t) {
+        if (t.sets) {
+            FlatIntervalSet& r_set = t.read_set.GetOrCreate(src_handle);
+            FlatIntervalSet& w_set = t.written_set.GetOrCreate(dst_handle);
+            for (const auto& copy : copies) {
+                if (copy.size == 0) continue;
+                r_set.Insert(copy.src_offset, copy.src_offset + copy.size);
+                w_set.Insert(copy.dst_offset, copy.dst_offset + copy.size);
+            }
+        } else {
+            for (const auto& copy : copies) {
+                if (copy.size == 0) continue;
+                t.read.push_back({src_handle, copy.src_offset, copy.src_offset + copy.size});
+                t.written.push_back({dst_handle, copy.dst_offset, copy.dst_offset + copy.size});
             }
         }
     };
     bool placed = false;
     if (joins) {
-        note(*batch);
+        note_copies(*batch, &tracking.trailing_bytes);
+        note_tracking(tracking);
         placed = true;
     } else {
         auto fresh = std::make_shared<Batch>();
-        fresh->sets = sets;
-        note(*fresh);
+        u64 fresh_trailing_bytes = 0;
+        note_copies(*fresh, &fresh_trailing_bytes);
         placed = scheduler.RecordBeforePass([fresh, enc = encoder](vk::CommandBuffer cmdbuf) {
             for (const auto& copy : fresh->copies) {
                 enc->CopyBuffer(cmdbuf, copy.src, copy.dst, copy.regions);
@@ -325,7 +392,11 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
                                                     .pMemoryBarriers = &barrier});
         });
         if (placed) {
+            tracking.Clear(sets);
+            tracking.trailing_bytes = fresh_trailing_bytes;
+            note_tracking(tracking);
             batch = std::move(fresh);
+            batch_runtime = this;
             batch_generation = scheduler.PassAnchorGeneration();
         }
     }
@@ -343,8 +414,13 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
 
 void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
                                  std::span<const VideoCore::Backend::BufferCopy> copies) {
-    const auto regions = ConvertRegions<vk::BufferCopy>(copies);
-    CopyFromGuestChunk(src, dst, std::span<const vk::BufferCopy>{regions});
+    static std::vector<vk::BufferCopy> scratch;
+    scratch.clear();
+    scratch.reserve(copies.size());
+    for (const auto& region : copies) {
+        scratch.push_back(ToVk(region));
+    }
+    CopyFromGuestChunk(src, dst, std::span<const vk::BufferCopy>{scratch});
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,

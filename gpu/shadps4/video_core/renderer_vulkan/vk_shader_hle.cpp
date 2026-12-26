@@ -54,7 +54,8 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     }();
 
     // The region table goes into the stream buffer (host writes, visible at submission).
-    thread_local std::vector<u32> regions;
+    // ExecuteShaderHLE runs strictly on the single GPU command thread; static avoids TLS lookup.
+    static std::vector<u32> regions;
     regions.resize(copies.size() * 4);
     for (size_t i = 0; i < copies.size(); ++i) {
         regions[i * 4 + 0] = static_cast<u32>((copies[i].src_offset - src_min) / 4);
