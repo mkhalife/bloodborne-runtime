@@ -126,7 +126,7 @@ BB_GAME_DIR=/path/to/your/game bash run.sh
 | `BB_SEMA_STATS=1` | Track guest semaphore acquired, signaled, timed-out, and contended counters (default 0; report prints 0 when off) |
 | `BB_TRACE_SEMA` | When set to any value (including `0`), log blocking guest semaphore waits (off by default) |
 | `BB_METAL_RENDER_WRITES=1` | Metal: declare guest-memory address buffers as writable in render passes as well as compute passes, and disable fenced ordering (default 0) |
-| `BB_HOIST_TESS=0/1`, `BB_HOIST_TESS_ALL=1` | Metal: defer tessellation-bearing render passes so VS+TCS compute kernels run before opening the render encoder instead of splitting the pass (default 1; `0` disables hoisting). `BB_HOIST_TESS_ALL=1` defers every render pass instead of only learned tessellation pass shapes |
+| `BB_HOIST_TESS=0/1`, `BB_HOIST_TESS_ALL=1` | Metal: defer tessellation-bearing render passes so VS+TCS compute kernels run before opening the render encoder instead of splitting the pass (default `1` in runtime, `0` in `bloodborne-ios/app/app_main.c`; `0` disables hoisting). `BB_HOIST_TESS_ALL=1` defers every render pass instead of only learned tessellation pass shapes |
 | `BB_TESS_INSTANCES=0/1` | Metal: encode instanced tessellated draws (`instance_count > 1`) in batched compute/scratch passes (default 1; `0` skips instanced tessellated draws) |
 | `BB_TESS_DIAG=1` | Metal: log periodic `[TessDiag]`, `[PassDiag]`, and `[TessHoist]` tessellation/hoisting counters every 5 s (off by default) |
 | `BB_DIRECT_SEGMENT=0/1` | With async submit and threaded recording enabled, give host-direct command recording (such as upscaler passes) its own segment from the calling thread's command pool instead of waiting on recording threads (default 1) |
