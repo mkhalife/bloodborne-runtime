@@ -27,6 +27,7 @@
 // Metal export types (this directory builds without VK_USE_PLATFORM_METAL_EXT).
 #include <vulkan/vulkan_metal.h>
 #include "common/types.h"
+#include "video_core/renderer_metal/mtl_depth_stencil.h"
 
 namespace MetalShadow {
 struct GraphicsEntry;
@@ -181,16 +182,28 @@ struct PendingPatch;
 struct EncoderCache {
     void* pipeline{};
     void* depth_stencil{};
+    Metal::DepthStencilKey last_ds_key{};
+    bool last_ds_valid{};
     u32 fill{~0u}, clip{~0u}, cull{~0u}, winding{~0u};
     u64 viewport_hash{}, scissor_hash{};
+    bool viewport_set{}, scissor_set{};
     u32 ref_front{~0u}, ref_back{~0u};
     float bias[3]{-1.0f, -1.0f, -1.0f};
     float blend[4]{-1.0f, -1.0f, -1.0f, -1.0f};
+    bool vs_push_dirty{true}, fs_push_dirty{true};
+    u32 vs_push_slot{~0u}, fs_push_slot{~0u};
     struct Slot {
         void* object{};
         u64 offset{};
     };
+    struct VbSlot {
+        void* object{};
+        u64 offset{};
+        u64 stride{};
+        bool valid{};
+    };
     std::array<Slot, 31> buffers[2]{};   ///< vertex, fragment
+    std::array<VbSlot, 31> vertex_buffers{};
     std::array<void*, 32> textures[2]{};
     std::array<void*, 16> samplers[2]{};
 };
@@ -244,7 +257,11 @@ struct Owned {
 
     // Bound state.
     std::shared_ptr<const MetalShadow::GraphicsEntry> graphics;
+    VkPipeline last_graphics_handle{VK_NULL_HANDLE};
+    u64 last_graphics_gen{~0ull};
     const Metal::ComputePipeline* compute_pipeline{};
+    VkPipeline last_compute_handle{VK_NULL_HANDLE};
+    u64 last_compute_gen{~0ull};
     bool graphics_bound{}; ///< a graphics pipeline was bound (even one without a Metal pipeline)
     std::array<u8, 256> push{};
     /// Push descriptors by (set << 16 | binding), per bind point.
@@ -263,6 +280,9 @@ struct Owned {
     // Dynamic state (as the Vulkan side set it).
     std::vector<VkViewport> viewports;
     std::vector<VkRect2D> scissors;
+    bool viewports_dirty{true};
+    bool scissors_dirty{true};
+    bool last_scissor_empty{false};
     VkCullModeFlags cull_mode{};
     VkFrontFace front_face{VK_FRONT_FACE_COUNTER_CLOCKWISE};
     bool depth_test{}, depth_write{};

@@ -74,7 +74,7 @@ struct State {
     std::atomic<u32> rect_lists{}, tessellated{}, geometry{}, no_spirv{};
     std::atomic<u32> seen{};
 
-    std::mutex pipelines_mutex;
+    std::shared_mutex pipelines_mutex;
     std::unordered_map<VkPipeline, std::shared_ptr<const GraphicsEntry>> graphics;
     std::unordered_map<VkPipeline, const Metal::ComputePipeline*> compute;
 
@@ -130,12 +130,18 @@ struct State {
     }
 };
 
+std::atomic<u64> pipelines_gen{1};
+
 State& Get() {
     static State state;
     return state;
 }
 
 } // namespace
+
+u64 PipelinesGeneration() noexcept {
+    return pipelines_gen.load(std::memory_order_acquire);
+}
 
 bool Enabled() {
     static const bool enabled = [] {
@@ -148,14 +154,14 @@ bool Enabled() {
 
 std::shared_ptr<const GraphicsEntry> FindGraphics(VkPipeline pipeline) {
     auto& s = Get();
-    std::scoped_lock lock{s.pipelines_mutex};
+    std::shared_lock lock{s.pipelines_mutex};
     auto it = s.graphics.find(pipeline);
     return it == s.graphics.end() ? nullptr : it->second;
 }
 
 const Metal::ComputePipeline* FindCompute(VkPipeline pipeline) {
     auto& s = Get();
-    std::scoped_lock lock{s.pipelines_mutex};
+    std::shared_lock lock{s.pipelines_mutex};
     auto it = s.compute.find(pipeline);
     return it == s.compute.end() ? nullptr : it->second;
 }
@@ -169,9 +175,11 @@ void Forget(VkPipeline pipeline) {
         return;
     }
     auto& s = Get();
-    std::scoped_lock lock{s.pipelines_mutex};
-    s.graphics.erase(pipeline);
-    s.compute.erase(pipeline);
+    std::unique_lock lock{s.pipelines_mutex};
+    const bool erased = s.graphics.erase(pipeline) || s.compute.erase(pipeline);
+    if (erased) {
+        pipelines_gen.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void RegisterModule(vk::ShaderModule module, std::span<const u32> spirv) {
@@ -248,10 +256,11 @@ void Graphics(const Vulkan::GraphicsPipelineKey& key, std::span<const vk::Shader
     s.tessellated += psos.tessellation ? 1 : 0;
     s.geometry += psos.geometry ? 1 : 0;
     {
-        std::scoped_lock lock{s.pipelines_mutex};
+        std::unique_lock lock{s.pipelines_mutex};
         s.graphics[VkPipeline(vk_pipeline)] = std::make_shared<GraphicsEntry>(GraphicsEntry{
             .render = psos.render, .tess = psos.tessellation, .geometry = psos.geometry,
             .rect_list = psos.rect_list});
+        pipelines_gen.fetch_add(1, std::memory_order_release);
     }
     s.Report();
     }
@@ -374,8 +383,9 @@ void Compute(const Vulkan::ComputePipelineKey& key, vk::ShaderModule module,
         return;
     }
     {
-        std::scoped_lock lock{s.pipelines_mutex};
+        std::unique_lock lock{s.pipelines_mutex};
         s.compute[VkPipeline(vk_pipeline)] = pipeline;
+        pipelines_gen.fetch_add(1, std::memory_order_release);
     }
     ++s.compute_ok;
     s.Report();
@@ -513,8 +523,9 @@ void ComputeCreated(const VkComputePipelineCreateInfo* info, VkPipeline pipeline
     const Metal::ComputePipeline* p = s.pso.GetComputePipeline(key, cs);
     NoteGeneric(p != nullptr, "compute pipeline state");
     if (p) {
-        std::scoped_lock lock{s.pipelines_mutex};
+        std::unique_lock lock{s.pipelines_mutex};
         s.compute[pipeline] = p;
+        pipelines_gen.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -692,8 +703,9 @@ void GraphicsCreated(const VkGraphicsPipelineCreateInfo* info, VkPipeline pipeli
         std::scoped_lock lock{generic_mutex};
         generic_pipelines.push_back(std::move(entry));
     }
-    std::scoped_lock lock{s.pipelines_mutex};
+    std::unique_lock lock{s.pipelines_mutex};
     s.graphics[pipeline] = std::make_shared<GraphicsEntry>(std::move(ge));
+    pipelines_gen.fetch_add(1, std::memory_order_release);
     NoteGeneric(true, "");
 }
 

@@ -44,6 +44,8 @@ struct GraphicsEntry {
 /// Null when the Vulkan pipeline has no Metal counterpart (yet).
 std::shared_ptr<const GraphicsEntry> FindGraphics(VkPipeline pipeline);
 const Metal::ComputePipeline* FindCompute(VkPipeline pipeline);
+/// Monotonic counter bumped whenever a pipeline entry is inserted or forgotten.
+u64 PipelinesGeneration() noexcept;
 void Forget(VkPipeline pipeline);
 /// Pipelines made outside the game's pipeline cache (host passes, detiling, copies): built from
 /// their Vulkan create infos. Not while GraphicsPipeline/ComputePipeline create theirs (GameBuildScope,

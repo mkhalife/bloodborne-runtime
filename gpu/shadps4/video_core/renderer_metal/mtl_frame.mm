@@ -106,15 +106,22 @@ GetMTLBuffer FindGetMTLBuffer() {
     return nullptr;
 }
 
-struct BufferRef {
+/// Strong reference held in `registered` (cleared only inside DeferOperationPastNext).
+struct RegisteredBuffer {
     id<MTLBuffer> buffer;
+    u64 offset{};
+};
+
+/// Unretained lookup result: the owning VkBuffer stays alive past active GPU ticks.
+struct BufferRef {
+    __unsafe_unretained id<MTLBuffer> buffer{};
     u64 offset{};
 };
 
 /// The MTLBuffer behind a VkBuffer and where the VkBuffer starts in it (MoltenVK suballocates
 /// buffers from device memory; the device address gives the offset), asked of MoltenVK.
-BufferRef ResolveFromDriver(VkBuffer buffer) {
-    BufferRef ref;
+RegisteredBuffer ResolveFromDriver(VkBuffer buffer) {
+    RegisteredBuffer ref;
     if (!buffer || !get_mtl_buffer) {
         return ref;
     }
@@ -139,7 +146,7 @@ BufferRef ResolveFromDriver(VkBuffer buffer) {
 /// they are destroyed (BufferGone): VMA destroys buffers without the dispatcher, so only the
 /// device can say when an entry is stale. Anything else is asked of MoltenVK on every use.
 std::shared_mutex registered_mutex;
-std::unordered_map<VkBuffer, BufferRef> registered;
+std::unordered_map<VkBuffer, RegisteredBuffer> registered;
 std::atomic<u64> registered_generation{0};
 
 inline size_t HandleHashSlot(uintptr_t handle, size_t shift) noexcept {
@@ -164,10 +171,11 @@ BufferRef ResolveBuffer(VkBuffer buffer) {
         std::shared_lock lock{registered_mutex};
         if (auto it = registered.find(buffer); it != registered.end()) {
             slot = {buffer, it->second.buffer, it->second.offset, generation};
-            return it->second;
+            return {it->second.buffer, it->second.offset};
         }
     }
-    return ResolveFromDriver(buffer);
+    const RegisteredBuffer ref = ResolveFromDriver(buffer);
+    return {(__bridge id<MTLBuffer>)(__bridge void*)ref.buffer, ref.offset};
 }
 
 id<MTLTexture> ExportTexture(VkImage image, VkImageView view) {
@@ -180,9 +188,12 @@ id<MTLTexture> ExportTexture(VkImage image, VkImageView view) {
     return texture.mtlTexture;
 }
 
-id<MTLSamplerState> SamplerOf(VkSampler sampler) {
+// Return void* rather than __unsafe_unretained id<...>: ARC ignores lifetime qualifiers on
+// return types and would otherwise retain/autorelease on every lookup. The owning Vk* objects
+// stay alive past active GPU ticks (DeferOperationPastNext).
+void* SamplerOf(VkSampler sampler) {
     if (!sampler) {
-        return nil;
+        return nullptr;
     }
     struct Entry {
         VkSampler key{};
@@ -193,20 +204,20 @@ id<MTLSamplerState> SamplerOf(VkSampler sampler) {
     const u64 gen = samplers_generation.load(std::memory_order_acquire);
     Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(sampler), 58)];
     if (slot.key == sampler && slot.gen == gen) {
-        return slot.val;
+        return (__bridge void*)slot.val;
     }
     std::shared_lock lock{samplers_mutex};
     const auto it = samplers.find(sampler);
-    id<MTLSamplerState> state = it == samplers.end() ? nil : it->second;
+    __unsafe_unretained id<MTLSamplerState> state = it == samplers.end() ? nil : it->second;
     if (state) {
         slot = {sampler, state, gen};
     }
-    return state;
+    return (__bridge void*)state;
 }
 
-id<MTLTexture> TextureOfView(VkImageView view) {
+void* TextureOfView(VkImageView view) {
     if (!view) {
-        return nil;
+        return nullptr;
     }
     struct Entry {
         VkImageView key{};
@@ -217,13 +228,13 @@ id<MTLTexture> TextureOfView(VkImageView view) {
     const u64 gen = views_generation.load(std::memory_order_acquire);
     Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 55)];
     if (slot.key == view && slot.gen == gen) {
-        return slot.val;
+        return (__bridge void*)slot.val;
     }
     {
         std::shared_lock lock{views_mutex};
         if (auto it = views.find(view); it != views.end()) {
             slot = {view, it->second, gen};
-            return it->second;
+            return (__bridge void*)it->second;
         }
     }
     id<MTLTexture> texture = ExportTexture(VK_NULL_HANDLE, view);
@@ -231,11 +242,12 @@ id<MTLTexture> TextureOfView(VkImageView view) {
         std::unique_lock lock{views_mutex};
         const auto [it, inserted] = views.try_emplace(view, texture);
         if (!inserted) {
-            return it->second;
+            return (__bridge void*)it->second;
         }
         slot = {view, texture, gen};
+        return (__bridge void*)it->second;
     }
-    return texture;
+    return nullptr;
 }
 
 /// Images' textures (M4): those only Metal has, and the device's MoltenVK images exported once.
@@ -244,9 +256,9 @@ std::shared_mutex images_mutex;
 std::unordered_map<VkImage, id<MTLTexture>> image_textures;
 std::atomic<u64> images_generation{0};
 
-id<MTLTexture> TextureOfImage(VkImage image) {
+void* TextureOfImage(VkImage image) {
     if (!image) {
-        return nil;
+        return nullptr;
     }
     // Copies, clears and blits name the same images over and over.
     thread_local VkImage cached_image = VK_NULL_HANDLE;
@@ -254,7 +266,7 @@ id<MTLTexture> TextureOfImage(VkImage image) {
     thread_local u64 cached_generation = ~0ull;
     const u64 generation = images_generation.load(std::memory_order_acquire);
     if (image == cached_image && generation == cached_generation) {
-        return cached_texture;
+        return (__bridge void*)cached_texture;
     }
     {
         std::shared_lock lock{images_mutex};
@@ -262,10 +274,10 @@ id<MTLTexture> TextureOfImage(VkImage image) {
             cached_image = image;
             cached_texture = it->second;
             cached_generation = generation;
-            return it->second;
+            return (__bridge void*)it->second;
         }
     }
-    return ExportTexture(image, VK_NULL_HANDLE);
+    return (__bridge void*)ExportTexture(image, VK_NULL_HANDLE);
 }
 
 // ---- Encoders ----
@@ -423,6 +435,9 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
     o.render = [o.cmd renderCommandEncoderWithDescriptor:o.pass_opened ? o.pass : o.pass_first];
     o.pass_opened = true;
     o.cache = {};
+    o.viewports_dirty = true;
+    o.scissors_dirty = true;
+    o.last_scissor_empty = false;
     if (o.render) {
         if (Fenced()) {
             FenceRenderStart(o);
@@ -484,13 +499,22 @@ void SetBuffer(Owned& o, Stage stage, __unsafe_unretained id<MTLBuffer> buffer, 
             }
             slot.offset = offset;
             if (stage == Stage::Vertex) {
+                o.cache.vertex_buffers[index].valid = false;
+                if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
                 [o.render setVertexBufferOffset:offset atIndex:index];
             } else {
+                if (index == o.cache.fs_push_slot) o.cache.fs_push_dirty = true;
                 [o.render setFragmentBufferOffset:offset atIndex:index];
             }
             return;
         }
         slot = {const_cast<void*>(object), offset};
+        if (stage == Stage::Vertex) {
+            o.cache.vertex_buffers[index].valid = false;
+            if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
+        } else {
+            if (index == o.cache.fs_push_slot) o.cache.fs_push_dirty = true;
+        }
     } else if (stage == Stage::Compute && index < o.compute_cache.buffers.size()) {
         auto& slot = o.compute_cache.buffers[index];
         if (slot.object == object) {
@@ -519,6 +543,12 @@ void SetBuffer(Owned& o, Stage stage, __unsafe_unretained id<MTLBuffer> buffer, 
 void SetBytes(Owned& o, Stage stage, const void* bytes, u64 length, u32 index) {
     if (stage != Stage::Compute && index < o.cache.buffers[0].size()) {
         o.cache.buffers[stage == Stage::Fragment][index] = {}; // bytes replace the buffer
+        if (stage == Stage::Vertex) {
+            o.cache.vertex_buffers[index].valid = false;
+            if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
+        } else {
+            if (index == o.cache.fs_push_slot) o.cache.fs_push_dirty = true;
+        }
     } else if (stage == Stage::Compute && index < o.compute_cache.buffers.size()) {
         o.compute_cache.buffers[index] = {};
     }
@@ -642,7 +672,22 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
         }
     }
     if (shader->uses_push_constants) {
-        SetBytes(o, stage, o.push.data(), o.push.size(), shader->push_constant_buffer);
+        const u32 slot = shader->push_constant_buffer;
+        if (stage == Stage::Vertex) {
+            if (o.cache.vs_push_dirty || o.cache.vs_push_slot != slot) {
+                SetBytes(o, stage, o.push.data(), o.push.size(), slot);
+                o.cache.vs_push_dirty = false;
+                o.cache.vs_push_slot = slot;
+            }
+        } else if (stage == Stage::Fragment) {
+            if (o.cache.fs_push_dirty || o.cache.fs_push_slot != slot) {
+                SetBytes(o, stage, o.push.data(), o.push.size(), slot);
+                o.cache.fs_push_dirty = false;
+                o.cache.fs_push_slot = slot;
+            }
+        } else {
+            SetBytes(o, stage, o.push.data(), o.push.size(), slot);
+        }
     }
     if (shader->buffer_size_buffer != ~0u) {
         SetBytes(o, stage, sizes.data(), sizeof(u32) * shader->num_buffers,
@@ -716,40 +761,53 @@ bool PrepareDraw(Owned& o) {
     }
 
     // Viewports and scissors (Metal: negative-height viewports keep Vulkan's y; scissors clamped).
-    std::array<MTLViewport, 16> viewports;
-    const u32 nv = u32(std::min<size_t>(o.viewports.size(), viewports.size()));
-    for (u32 i = 0; i < nv; ++i) {
-        const VkViewport& v = o.viewports[i];
-        const auto m = Metal::RasterUtil::ToMetalViewport(v.x, v.y, v.width, v.height, v.minDepth,
-                                                          v.maxDepth);
-        viewports[i] = {m.origin_x, m.origin_y, m.width, m.height, m.znear, m.zfar};
-    }
-    if (nv) {
-        const u64 hash = XXH3_64bits(viewports.data(), sizeof(MTLViewport) * nv) ^ nv;
-        if (c.viewport_hash != hash) {
-            c.viewport_hash = hash;
-            [enc setViewports:viewports.data() count:nv];
+    if (o.viewports_dirty) {
+        o.viewports_dirty = false;
+        std::array<MTLViewport, 16> viewports;
+        const u32 nv = u32(std::min<size_t>(o.viewports.size(), viewports.size()));
+        for (u32 i = 0; i < nv; ++i) {
+            const VkViewport& v = o.viewports[i];
+            const auto m = Metal::RasterUtil::ToMetalViewport(v.x, v.y, v.width, v.height,
+                                                              v.minDepth, v.maxDepth);
+            viewports[i] = {m.origin_x, m.origin_y, m.width, m.height, m.znear, m.zfar};
+        }
+        if (nv) {
+            const u64 hash = XXH3_64bits(viewports.data(), sizeof(MTLViewport) * nv) ^ nv;
+            if (!c.viewport_set || c.viewport_hash != hash) {
+                c.viewport_hash = hash;
+                c.viewport_set = true;
+                [enc setViewports:viewports.data() count:nv];
+            }
         }
     }
-    std::array<MTLScissorRect, 16> scissors;
-    const u32 ns = u32(std::min<size_t>(o.scissors.size(), scissors.size()));
-    for (u32 i = 0; i < ns; ++i) {
-        const VkRect2D& s = o.scissors[i];
-        Metal::RasterUtil::ScissorRect r;
-        if (!Metal::RasterUtil::ClampScissor(s.offset.x, s.offset.y, s.extent.width,
-                                             s.extent.height, o.target_width, o.target_height,
-                                             r)) {
-            ++stats.skipped_discard;
-            return false;
+    if (o.scissors_dirty) {
+        o.scissors_dirty = false;
+        o.last_scissor_empty = false;
+        std::array<MTLScissorRect, 16> scissors;
+        const u32 ns = u32(std::min<size_t>(o.scissors.size(), scissors.size()));
+        for (u32 i = 0; i < ns; ++i) {
+            const VkRect2D& s = o.scissors[i];
+            Metal::RasterUtil::ScissorRect r;
+            if (!Metal::RasterUtil::ClampScissor(s.offset.x, s.offset.y, s.extent.width,
+                                                 s.extent.height, o.target_width, o.target_height,
+                                                 r)) {
+                o.last_scissor_empty = true;
+                ++stats.skipped_discard;
+                return false;
+            }
+            scissors[i] = {r.x, r.y, r.width, r.height};
         }
-        scissors[i] = {r.x, r.y, r.width, r.height};
-    }
-    if (ns) {
-        const u64 hash = XXH3_64bits(scissors.data(), sizeof(MTLScissorRect) * ns) ^ ns;
-        if (c.scissor_hash != hash) {
-            c.scissor_hash = hash;
-            [enc setScissorRects:scissors.data() count:ns];
+        if (ns) {
+            const u64 hash = XXH3_64bits(scissors.data(), sizeof(MTLScissorRect) * ns) ^ ns;
+            if (!c.scissor_set || c.scissor_hash != hash) {
+                c.scissor_hash = hash;
+                c.scissor_set = true;
+                [enc setScissorRects:scissors.data() count:ns];
+            }
         }
+    } else if (o.last_scissor_empty) {
+        ++stats.skipped_discard;
+        return false;
     }
 
     // Depth and stencil.
@@ -772,9 +830,15 @@ bool PrepareDraw(Owned& o) {
     };
     ds.front = face(o.front);
     ds.back = face(o.back);
-    if (void* state = MetalShadow::DepthStencil(ds); state && c.depth_stencil != state) {
-        c.depth_stencil = state;
-        [enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)state];
+    if (!c.last_ds_valid || !(c.last_ds_key == ds)) {
+        if (void* state = MetalShadow::DepthStencil(ds)) {
+            c.last_ds_key = ds;
+            c.last_ds_valid = true;
+            if (c.depth_stencil != state) {
+                c.depth_stencil = state;
+                [enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)state];
+            }
+        }
     }
     if (ds.stencil_test && (c.ref_front != o.front.reference || c.ref_back != o.back.reference)) {
         c.ref_front = o.front.reference;
@@ -810,13 +874,25 @@ bool PrepareDraw(Owned& o) {
         if (slot.constant || !stride) {
             stride = 16;
         }
-        [enc setVertexBuffer:vb.buffer ? vb.buffer : null_buffer
-                      offset:vb.buffer ? vb.offset : 0
+        __unsafe_unretained id<MTLBuffer> buf = vb.buffer ? vb.buffer : null_buffer;
+        const u64 off = vb.buffer ? vb.offset : 0;
+        const void* obj = (__bridge void*)buf;
+        if (slot.slot < c.vertex_buffers.size()) {
+            auto& cached = c.vertex_buffers[slot.slot];
+            if (cached.valid && cached.object == obj && cached.offset == off &&
+                cached.stride == stride) {
+                continue;
+            }
+            cached = {const_cast<void*>(obj), off, stride, true};
+            c.buffers[0][slot.slot] = {}; // set with a stride: not a plain cached binding
+            if (slot.slot == c.vs_push_slot) {
+                c.vs_push_dirty = true;
+            }
+        }
+        [enc setVertexBuffer:buf
+                      offset:off
              attributeStride:stride
                      atIndex:slot.slot];
-        if (slot.slot < c.buffers[0].size()) {
-            c.buffers[0][slot.slot] = {}; // set with a stride: not a plain cached binding
-        }
     }
     return true;
 }
@@ -868,7 +944,7 @@ Block BlockOf(MTLPixelFormat f) {
     }
 }
 
-void BufferImageCopy(Owned& o, BufferRef buffer, id<MTLTexture> texture,
+void BufferImageCopy(Owned& o, BufferRef buffer, __unsafe_unretained id<MTLTexture> texture,
                      const VkBufferImageCopy& r, bool to_image) {
     MTLPixelFormat format = texture.pixelFormat;
     MTLBlitOption option = MTLBlitOptionNone;
@@ -923,7 +999,7 @@ void BufferImageCopy(Owned& o, BufferRef buffer, id<MTLTexture> texture,
 } // namespace
 
 id<MTLTexture> ImageTexture(VkImage image) {
-    return TextureOfImage(image);
+    return (__bridge id<MTLTexture>)TextureOfImage(image);
 }
 
 Stats& GetStats() {
@@ -1121,7 +1197,8 @@ void NoteSliceView(VkImageView view, const char* use) {
 void ImageViewCreated(VkImageView view, const VkImageViewCreateInfo* info) {
     const bool flat_view = info->viewType == VK_IMAGE_VIEW_TYPE_2D ||
                            info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    id<MTLTexture> image = flat_view ? TextureOfImage(info->image) : nil;
+    __unsafe_unretained id<MTLTexture> image =
+        flat_view ? (__bridge id<MTLTexture>)TextureOfImage(info->image) : nil;
     {
         std::unique_lock vlock{views_mutex};
         if (views.erase(view)) {
@@ -1133,7 +1210,8 @@ void ImageViewCreated(VkImageView view, const VkImageViewCreateInfo* info) {
     {
         // Which views MoltenVK still makes (images Metal does not make), once per kind.
         static std::set<std::pair<int, int>> kinds;
-        id<MTLTexture> base = flat_view ? image : TextureOfImage(info->image);
+        __unsafe_unretained id<MTLTexture> base =
+            flat_view ? image : (__bridge id<MTLTexture>)TextureOfImage(info->image);
         if (base && kinds.emplace(int(info->viewType), int(base.textureType)).second) {
             std::printf("Metal frame: a MoltenVK image (texture type %d, format %d) gets a view of "
                         "type %d\n",
@@ -1287,7 +1365,7 @@ bool MakeView(VkImageView view, const VkImageViewCreateInfo* info) {
 }
 
 void BufferMade(VkBuffer buffer) {
-    const BufferRef ref = ResolveFromDriver(buffer);
+    const RegisteredBuffer ref = ResolveFromDriver(buffer);
     if (!ref.buffer) {
         return;
     }
@@ -1389,9 +1467,11 @@ Attachment AttachmentOf(VkImageView view) {
             known = true;
         }
     }
-    id<MTLTexture> view_texture = TextureOfView(view);
+    __unsafe_unretained id<MTLTexture> view_texture =
+        (__bridge id<MTLTexture>)TextureOfView(view);
     if (known) {
-        id<MTLTexture> image = TextureOfImage(vi.image);
+        __unsafe_unretained id<MTLTexture> image =
+            (__bridge id<MTLTexture>)TextureOfImage(vi.image);
         if (image && (!view_texture || image.pixelFormat == view_texture.pixelFormat)) {
             return {image, vi.range.baseMipLevel, vi.range.baseArrayLayer};
         }
@@ -1471,6 +1551,9 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     }
     o.target_width = width;
     o.target_height = height;
+    o.viewports_dirty = true;
+    o.scissors_dirty = true;
+    o.last_scissor_empty = false;
     o.rendering = true;
     o.last_draw_tess = false;
     o.pass_first = rp;
@@ -1526,11 +1609,23 @@ void EndRendering(Owned& o) {
 }
 
 void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline) {
+    const u64 gen = MetalShadow::PipelinesGeneration();
     if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        if (pipeline == o.last_compute_handle && gen == o.last_compute_gen) {
+            return;
+        }
         o.compute_pipeline = MetalShadow::FindCompute(pipeline);
+        o.last_compute_handle = pipeline;
+        o.last_compute_gen = gen;
     } else {
+        if (pipeline == o.last_graphics_handle && gen == o.last_graphics_gen) {
+            o.graphics_bound = true;
+            return;
+        }
         o.graphics = MetalShadow::FindGraphics(pipeline);
         o.graphics_bound = true;
+        o.last_graphics_handle = pipeline;
+        o.last_graphics_gen = gen;
     }
 }
 
@@ -1606,7 +1701,8 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
                           write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                               ? "written or read as a storage image"
                               : "sampled");
-            __unsafe_unretained id<MTLTexture> tex = TextureOfView(write.pImageInfo[i].imageView);
+            __unsafe_unretained id<MTLTexture> tex =
+                (__bridge id<MTLTexture>)TextureOfView(write.pImageInfo[i].imageView);
             if ((__bridge void*)b.texture != (__bridge void*)tex) {
                 b.texture = tex;
             }
@@ -1619,7 +1715,8 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
             break;
         }
         case VK_DESCRIPTOR_TYPE_SAMPLER: {
-            __unsafe_unretained id<MTLSamplerState> samp = SamplerOf(write.pImageInfo[i].sampler);
+            __unsafe_unretained id<MTLSamplerState> samp =
+                (__bridge id<MTLSamplerState>)SamplerOf(write.pImageInfo[i].sampler);
             if ((__bridge void*)b.sampler != (__bridge void*)samp) {
                 b.sampler = samp;
             }
@@ -1633,8 +1730,10 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
         }
         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
             NoteSliceView(write.pImageInfo[i].imageView, "sampled");
-            __unsafe_unretained id<MTLTexture> tex = TextureOfView(write.pImageInfo[i].imageView);
-            __unsafe_unretained id<MTLSamplerState> samp = SamplerOf(write.pImageInfo[i].sampler);
+            __unsafe_unretained id<MTLTexture> tex =
+                (__bridge id<MTLTexture>)TextureOfView(write.pImageInfo[i].imageView);
+            __unsafe_unretained id<MTLSamplerState> samp =
+                (__bridge id<MTLSamplerState>)SamplerOf(write.pImageInfo[i].sampler);
             if ((__bridge void*)b.texture != (__bridge void*)tex) {
                 b.texture = tex;
             }
@@ -1657,7 +1756,12 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
 
 void PushConstants(Owned& o, u32 offset, u32 size, const void* values) {
     if (offset + size <= o.push.size()) {
+        if (std::memcmp(o.push.data() + offset, values, size) == 0) {
+            return;
+        }
         std::memcpy(o.push.data() + offset, values, size);
+        o.cache.vs_push_dirty = true;
+        o.cache.fs_push_dirty = true;
     }
 }
 
@@ -1685,11 +1789,21 @@ void BindIndexBuffer(Owned& o, VkBuffer buffer, VkDeviceSize offset, VkIndexType
 }
 
 void SetViewports(Owned& o, u32 count, const VkViewport* viewports) {
+    if (o.viewports.size() == count &&
+        (count == 0 || std::memcmp(o.viewports.data(), viewports, sizeof(VkViewport) * count) == 0)) {
+        return;
+    }
     o.viewports.assign(viewports, viewports + count);
+    o.viewports_dirty = true;
 }
 
 void SetScissors(Owned& o, u32 count, const VkRect2D* scissors) {
+    if (o.scissors.size() == count &&
+        (count == 0 || std::memcmp(o.scissors.data(), scissors, sizeof(VkRect2D) * count) == 0)) {
+        return;
+    }
     o.scissors.assign(scissors, scissors + count);
+    o.scissors_dirty = true;
 }
 
 namespace {
@@ -1717,10 +1831,16 @@ DrawSnap Snap(const Owned& o) {
 
 void Apply(Owned& o, DrawSnap&& s) {
     o.graphics = s.graphics;
+    o.last_graphics_handle = VK_NULL_HANDLE;
     o.push = s.push;
+    o.cache.vs_push_dirty = true;
+    o.cache.fs_push_dirty = true;
     o.graphics_bindings = std::move(s.bindings);
     o.viewports = std::move(s.viewports);
     o.scissors = std::move(s.scissors);
+    o.viewports_dirty = true;
+    o.scissors_dirty = true;
+    o.last_scissor_empty = false;
     o.cull_mode = s.cull_mode;
     o.front_face = s.front_face;
     o.depth_test = s.depth_test;
@@ -2118,8 +2238,8 @@ void DispatchIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset) {
 // left the GPU idle between encoders. 16 or 4 bytes per thread when aligned, else bytes;
 // overlapping regions and pending tessellation draws keep the blit. Resets o.compute_cache before
 // binding so subsequent dispatches do not reuse stale cached state.
-static bool BufferAsCompute(Owned& o, id<MTLBuffer> src, u64 src_base,
-                            id<MTLBuffer> dst, u64 dst_base, u32 count,
+static bool BufferAsCompute(Owned& o, __unsafe_unretained id<MTLBuffer> src, u64 src_base,
+                            __unsafe_unretained id<MTLBuffer> dst, u64 dst_base, u32 count,
                             const VkBufferCopy* regions, u8 fill) {
     static const bool on = [] {
         const char* env = std::getenv("BB_COPIES_AS_COMPUTE");
@@ -2290,7 +2410,8 @@ void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size
 }
 
 void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy* regions) {
-    id<MTLTexture> s = TextureOfImage(src), d = TextureOfImage(dst);
+    __unsafe_unretained id<MTLTexture> s = (__bridge id<MTLTexture>)TextureOfImage(src);
+    __unsafe_unretained id<MTLTexture> d = (__bridge id<MTLTexture>)TextureOfImage(dst);
     if (!s || !d) {
         return;
     }
@@ -2314,7 +2435,7 @@ void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy*
 void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
                        const VkBufferImageCopy* regions) {
     const BufferRef s = ResolveBuffer(src);
-    id<MTLTexture> d = TextureOfImage(dst);
+    __unsafe_unretained id<MTLTexture> d = (__bridge id<MTLTexture>)TextureOfImage(dst);
     if (!s.buffer || !d) {
         return;
     }
@@ -2325,7 +2446,7 @@ void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
 
 void CopyImageToBuffer(Owned& o, VkImage src, VkBuffer dst, u32 count,
                        const VkBufferImageCopy* regions) {
-    id<MTLTexture> s = TextureOfImage(src);
+    __unsafe_unretained id<MTLTexture> s = (__bridge id<MTLTexture>)TextureOfImage(src);
     const BufferRef d = ResolveBuffer(dst);
     if (!s || !d.buffer) {
         return;
@@ -2358,7 +2479,7 @@ void ForEachSubresource(id<MTLTexture> texture, u32 count, const VkImageSubresou
 
 void ClearColorImage(Owned& o, VkImage image, const VkClearColorValue* color, u32 count,
                      const VkImageSubresourceRange* ranges) {
-    id<MTLTexture> texture = TextureOfImage(image);
+    __unsafe_unretained id<MTLTexture> texture = (__bridge id<MTLTexture>)TextureOfImage(image);
     if (!texture) {
         return;
     }
@@ -2378,7 +2499,7 @@ void ClearColorImage(Owned& o, VkImage image, const VkClearColorValue* color, u3
 
 void ClearDepthStencilImage(Owned& o, VkImage image, const VkClearDepthStencilValue* value,
                             u32 count, const VkImageSubresourceRange* ranges) {
-    id<MTLTexture> texture = TextureOfImage(image);
+    __unsafe_unretained id<MTLTexture> texture = (__bridge id<MTLTexture>)TextureOfImage(image);
     if (!texture) {
         return;
     }
@@ -2475,8 +2596,8 @@ id<MTLRenderPipelineState> BlitPipeline(MTLPixelFormat format) {
 
 void BlitImage(Owned& o, VkImage src_image, VkImage dst_image, u32 count,
                const VkImageBlit* regions, VkFilter filter) {
-    id<MTLTexture> src = TextureOfImage(src_image);
-    id<MTLTexture> dst = TextureOfImage(dst_image);
+    __unsafe_unretained id<MTLTexture> src = (__bridge id<MTLTexture>)TextureOfImage(src_image);
+    __unsafe_unretained id<MTLTexture> dst = (__bridge id<MTLTexture>)TextureOfImage(dst_image);
     id<MTLRenderPipelineState> pipeline = dst ? BlitPipeline(dst.pixelFormat) : nil;
     if (!src || !dst || !pipeline) {
         return;

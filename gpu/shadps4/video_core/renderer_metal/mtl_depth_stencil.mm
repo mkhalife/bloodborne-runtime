@@ -6,8 +6,10 @@
 
 #include "video_core/renderer_metal/mtl_depth_stencil.h"
 
+#include <array>
+#include <atomic>
 #include <cstring>
-#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_object.h"
@@ -50,8 +52,10 @@ MTLStencilDescriptor* MakeStencil(const StencilFace& face) {
 } // namespace
 
 struct DepthStencilCache::Impl {
+    static inline std::atomic<u64> next_cache_id{1};
+    u64 cache_id = next_cache_id.fetch_add(1, std::memory_order_relaxed);
     id<MTLDevice> device;
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::unordered_map<DepthStencilKey, Object, KeyHash> states;
 };
 
@@ -62,7 +66,29 @@ DepthStencilCache::DepthStencilCache(Device& device) : impl{std::make_unique<Imp
 DepthStencilCache::~DepthStencilCache() = default;
 
 void* DepthStencilCache::Get(const DepthStencilKey& key) {
-    std::scoped_lock lock{impl->mutex};
+    // States are immutable and retained for the cache's lifetime, so raw pointers in the
+    // direct-mapped TLS cache stay valid as long as the owning cache id matches.
+    struct TlsEntry {
+        u64 cache_id{};
+        DepthStencilKey key{};
+        void* state{};
+    };
+    constexpr size_t kTlsSize = 32;
+    thread_local std::array<TlsEntry, kTlsSize> tls{};
+    const size_t idx = KeyHash{}(key) & (kTlsSize - 1);
+    TlsEntry& entry = tls[idx];
+    if (entry.cache_id == impl->cache_id && entry.state && entry.key == key) {
+        return entry.state;
+    }
+    {
+        std::shared_lock lock{impl->mutex};
+        if (auto it = impl->states.find(key); it != impl->states.end()) {
+            void* state = it->second.Get();
+            entry = {impl->cache_id, key, state};
+            return state;
+        }
+    }
+    std::unique_lock lock{impl->mutex};
     auto it = impl->states.find(key);
     if (it == impl->states.end()) {
         MTLDepthStencilDescriptor* d = [[MTLDepthStencilDescriptor alloc] init];
@@ -80,7 +106,9 @@ void* DepthStencilCache::Get(const DepthStencilKey& key) {
                  .emplace(key, Object::Adopt((__bridge_retained void*)state))
                  .first;
     }
-    return it->second.Get();
+    void* state = it->second.Get();
+    entry = {impl->cache_id, key, state};
+    return state;
 }
 
 } // namespace Metal
