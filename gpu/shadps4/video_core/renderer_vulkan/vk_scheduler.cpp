@@ -30,6 +30,9 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_threads.h"
+#if BB_METAL_BACKEND
+#include "video_core/renderer_metal/mtl_recorder.h"
+#endif
 
 #include <map>
 
@@ -1062,9 +1065,20 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
         }
         if (!ordered.empty()) {
+#if BB_METAL_BACKEND
+            Metal::WithAutoreleasePool(
+                [](void* ctx) {
+                    auto& tasks = *static_cast<std::vector<std::unique_ptr<RecordChunk>>*>(ctx);
+                    for (auto& task : tasks) {
+                        task->Execute({});
+                    }
+                },
+                &ordered);
+#else
             for (auto& task : ordered) {
                 task->Execute({});
             }
+#endif
             bool idle = false;
             {
                 std::scoped_lock lk{recorder_mutex};
@@ -1087,7 +1101,20 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         if (!cmdbuf) {
             cmdbuf = BeginCommandBuffer(*worker.pool);
         }
+#if BB_METAL_BACKEND
+        struct ExecCtx {
+            RecordChunk* chunk;
+            vk::CommandBuffer cmdbuf;
+        } exec_ctx{chunk.get(), cmdbuf};
+        Metal::WithAutoreleasePool(
+            [](void* ctx) {
+                auto* c = static_cast<ExecCtx*>(ctx);
+                c->chunk->Execute(c->cmdbuf);
+            },
+            &exec_ctx);
+#else
         chunk->Execute(cmdbuf);
+#endif
         bool idle = false;
         {
             std::scoped_lock lk{recorder_mutex};

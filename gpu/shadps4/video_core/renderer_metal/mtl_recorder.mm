@@ -20,6 +20,7 @@ namespace {
 namespace Backend = VideoCore::Backend;
 
 /// What CommitDrawState hands the encoder: the changed fields of the draw state.
+/// Viewports and scissors live out-of-line in the enclosing RecordChunk arena.
 struct DrawStateDelta {
     enum Bit : u32 {
         Viewports = 1u << 0,
@@ -44,18 +45,25 @@ struct DrawStateDelta {
         BlendConstants = 1u << 19,
     };
     u32 bits{};
-    Backend::Viewports viewports;
-    Backend::Scissors scissors;
-    bool depth_test{}, depth_write{}, depth_bias_enable{}, stencil_test{}, rasterizer_discard{};
+    u16 viewport_count{};
+    u16 scissor_count{};
+    const Backend::Viewport* viewports{};
+    const Backend::Rect2D* scissors{};
     Backend::CompareOp depth_compare{};
+    Backend::CullMode cull_mode{};
+    Backend::FrontFace front_face{};
     float depth_bias[3]{};
     Backend::StencilOps front_ops{}, back_ops{};
     u32 front_reference{}, back_reference{}, front_write_mask{}, back_write_mask{};
     u32 front_compare_mask{}, back_compare_mask{};
-    Backend::CullMode cull_mode{};
-    Backend::FrontFace front_face{};
     std::array<float, 4> blend_constants{};
+    u8 depth_test : 1{};
+    u8 depth_write : 1{};
+    u8 depth_bias_enable : 1{};
+    u8 stencil_test : 1{};
+    u8 rasterizer_discard : 1{};
 };
+static_assert(sizeof(DrawStateDelta) <= 128, "DrawStateDelta should stay compact");
 
 void SetFace(MetalFrame::Owned::Face& face, const Backend::StencilOps& ops) {
     face.fail = static_cast<VkStencilOp>(ops.fail_op);
@@ -69,20 +77,20 @@ void Apply(MetalFrame::Owned& o, const DrawStateDelta& d) {
     using B = DrawStateDelta;
     if (d.bits & B::Viewports) {
         static_assert(sizeof(Backend::Viewport) == sizeof(VkViewport));
-        MetalFrame::SetViewports(o, u32(d.viewports.size()),
-                                 reinterpret_cast<const VkViewport*>(d.viewports.data()));
+        MetalFrame::SetViewports(o, d.viewport_count,
+                                 reinterpret_cast<const VkViewport*>(d.viewports));
     }
     if (d.bits & B::Scissors) {
         static_assert(sizeof(Backend::Rect2D) == sizeof(VkRect2D));
-        MetalFrame::SetScissors(o, u32(d.scissors.size()),
-                                reinterpret_cast<const VkRect2D*>(d.scissors.data()));
+        MetalFrame::SetScissors(o, d.scissor_count,
+                                reinterpret_cast<const VkRect2D*>(d.scissors));
     }
-    if (d.bits & B::DepthTest) o.depth_test = d.depth_test;
-    if (d.bits & B::DepthWrite) o.depth_write = d.depth_write;
+    if (d.bits & B::DepthTest) o.depth_test = d.depth_test != 0;
+    if (d.bits & B::DepthWrite) o.depth_write = d.depth_write != 0;
     if (d.bits & B::DepthCompare) o.depth_compare = static_cast<VkCompareOp>(d.depth_compare);
-    if (d.bits & B::DepthBiasEnable) o.depth_bias_enable = d.depth_bias_enable;
+    if (d.bits & B::DepthBiasEnable) o.depth_bias_enable = d.depth_bias_enable != 0;
     if (d.bits & B::DepthBias) std::copy_n(d.depth_bias, 3, o.depth_bias);
-    if (d.bits & B::StencilTest) o.stencil_test = d.stencil_test;
+    if (d.bits & B::StencilTest) o.stencil_test = d.stencil_test != 0;
     if (d.bits & B::FrontOps) SetFace(o.front, d.front_ops);
     if (d.bits & B::BackOps) SetFace(o.back, d.back_ops);
     if (d.bits & B::FrontReference) o.front.reference = d.front_reference;
@@ -91,13 +99,15 @@ void Apply(MetalFrame::Owned& o, const DrawStateDelta& d) {
     if (d.bits & B::BackWriteMask) o.back.write_mask = d.back_write_mask;
     if (d.bits & B::FrontCompareMask) o.front.compare_mask = d.front_compare_mask;
     if (d.bits & B::BackCompareMask) o.back.compare_mask = d.back_compare_mask;
-    if (d.bits & B::RasterizerDiscard) o.rasterizer_discard = d.rasterizer_discard;
+    if (d.bits & B::RasterizerDiscard) o.rasterizer_discard = d.rasterizer_discard != 0;
     if (d.bits & B::CullMode) o.cull_mode = static_cast<VkCullModeFlags>(d.cull_mode);
     if (d.bits & B::FrontFace) o.front_face = static_cast<VkFrontFace>(d.front_face);
     if (d.bits & B::BlendConstants) {
         std::copy_n(d.blend_constants.data(), 4, o.blend_constants);
     }
 }
+
+thread_local u32 g_autorelease_pool_depth = 0;
 
 MetalFrame::Owned* Encoder(vk::CommandBuffer cmdbuf) {
     auto* o = MetalLayer::OwnedFor(static_cast<VkCommandBuffer>(cmdbuf));
@@ -111,14 +121,18 @@ MetalFrame::Owned* Encoder(vk::CommandBuffer cmdbuf) {
     return o;
 }
 
-/// Runs `encode(owned)` as the layer runs its encodings: counted, in an autorelease pool (the
-/// recording threads never drain one of their own).
+/// Runs `encode(owned)` as the layer runs its encodings: counted, relying on the recorder
+/// thread's per-chunk autorelease pool when active (or pushing a local one for direct callers).
 template <typename F>
 void Encode(vk::CommandBuffer cmdbuf, F&& encode) {
     if (auto* o = Encoder(cmdbuf)) {
         ++o->commands;
-        @autoreleasepool {
+        if (g_autorelease_pool_depth > 0) {
             encode(*o);
+        } else {
+            @autoreleasepool {
+                encode(*o);
+            }
         }
     }
 }
@@ -329,15 +343,31 @@ public:
         auto& dirty = s.dirty_state;
         using B = DrawStateDelta;
         DrawStateDelta d;
+        // Reserve space for both arrays + the trailing command once so RecordData pointers
+        // cannot be split across two RecordChunks.
+        size_t extra_bytes = 0;
+        if (dirty.viewports) {
+            extra_bytes += s.viewports.size() * sizeof(Backend::Viewport) + alignof(Backend::Viewport);
+        }
+        if (dirty.scissors) {
+            extra_bytes += s.scissors.size() * sizeof(Backend::Rect2D) + alignof(Backend::Rect2D);
+        }
+        if (extra_bytes && scheduler.IsRecordingDeferred()) {
+            scheduler.ReserveRecordData(extra_bytes);
+        }
         if (dirty.viewports) {
             dirty.viewports = false;
             d.bits |= B::Viewports;
-            d.viewports = s.viewports;
+            const auto span = scheduler.RecordData(std::span<const Backend::Viewport>{s.viewports});
+            d.viewports = span.data();
+            d.viewport_count = u16(span.size());
         }
         if (dirty.scissors) {
             dirty.scissors = false;
             d.bits |= B::Scissors;
-            d.scissors = s.scissors;
+            const auto span = scheduler.RecordData(std::span<const Backend::Rect2D>{s.scissors});
+            d.scissors = span.data();
+            d.scissor_count = u16(span.size());
         }
         if (dirty.depth_test_enabled) {
             dirty.depth_test_enabled = false;
@@ -378,28 +408,27 @@ public:
         }
         if (s.stencil_test_enabled) {
             // (Bit-fields: no references to them.)
-#define BB_TAKE(flag, bit)                                                                         \
+#define BB_TAKE_VAL(flag, bit, dst, src)                                                           \
     if (dirty.flag) {                                                                              \
         dirty.flag = false;                                                                        \
         d.bits |= bit;                                                                             \
+        d.dst = s.src;                                                                             \
     }
-            BB_TAKE(stencil_front_ops, B::FrontOps)
-            BB_TAKE(stencil_back_ops, B::BackOps)
-            BB_TAKE(stencil_front_reference, B::FrontReference)
-            BB_TAKE(stencil_back_reference, B::BackReference)
-            BB_TAKE(stencil_front_write_mask, B::FrontWriteMask)
-            BB_TAKE(stencil_back_write_mask, B::BackWriteMask)
-            BB_TAKE(stencil_front_compare_mask, B::FrontCompareMask)
-            BB_TAKE(stencil_back_compare_mask, B::BackCompareMask)
-#undef BB_TAKE
-            d.front_ops = s.stencil_front_ops;
-            d.back_ops = s.stencil_back_ops;
-            d.front_reference = s.stencil_front_reference;
-            d.back_reference = s.stencil_back_reference;
-            d.front_write_mask = s.stencil_front_write_mask;
-            d.back_write_mask = s.stencil_back_write_mask;
-            d.front_compare_mask = s.stencil_front_compare_mask;
-            d.back_compare_mask = s.stencil_back_compare_mask;
+            BB_TAKE_VAL(stencil_front_ops, B::FrontOps, front_ops, stencil_front_ops)
+            BB_TAKE_VAL(stencil_back_ops, B::BackOps, back_ops, stencil_back_ops)
+            BB_TAKE_VAL(stencil_front_reference, B::FrontReference, front_reference,
+                        stencil_front_reference)
+            BB_TAKE_VAL(stencil_back_reference, B::BackReference, back_reference,
+                        stencil_back_reference)
+            BB_TAKE_VAL(stencil_front_write_mask, B::FrontWriteMask, front_write_mask,
+                        stencil_front_write_mask)
+            BB_TAKE_VAL(stencil_back_write_mask, B::BackWriteMask, back_write_mask,
+                        stencil_back_write_mask)
+            BB_TAKE_VAL(stencil_front_compare_mask, B::FrontCompareMask, front_compare_mask,
+                        stencil_front_compare_mask)
+            BB_TAKE_VAL(stencil_back_compare_mask, B::BackCompareMask, back_compare_mask,
+                        stencil_back_compare_mask)
+#undef BB_TAKE_VAL
         }
         // Primitive restart is always on for strips in Metal; no line width.
         dirty.primitive_restart_enable = false;
@@ -535,6 +564,16 @@ public:
 const Vulkan::StreamEncoder& FrameStreamEncoder() {
     static const FrameStream encoder;
     return encoder;
+}
+
+void WithAutoreleasePool(void (*fn)(void*), void* ctx) {
+    @autoreleasepool {
+        ++g_autorelease_pool_depth;
+        struct Guard {
+            ~Guard() { --g_autorelease_pool_depth; }
+        } guard;
+        fn(ctx);
+    }
 }
 
 std::unique_ptr<Vulkan::CommandRecorder> MakeFrameRecorder(Vulkan::Scheduler& scheduler,

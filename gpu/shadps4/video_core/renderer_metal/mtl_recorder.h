@@ -21,4 +21,8 @@ namespace Metal {
 /// The Vulkan runtime's transfers encoded by the Metal frame.
 [[nodiscard]] const Vulkan::StreamEncoder& FrameStreamEncoder();
 
+/// Runs `fn(ctx)` inside an `@autoreleasepool` so the recording thread drains autoreleased
+/// Objective-C objects once per chunk instead of per command.
+void WithAutoreleasePool(void (*fn)(void*), void* ctx);
+
 } // namespace Metal
