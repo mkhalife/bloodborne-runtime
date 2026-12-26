@@ -300,6 +300,82 @@ static void write_traps(void) {
     assert(unmap(x,length)==0 && release(a,length)==0);
     puts("PASS: write and read traps by reason, kept across mprotect, forgotten on unmap");
 }
+extern void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
+extern void runtime_memory_set_cpu_write_hook(void (*hook)(uintptr_t address, uint64_t size));
+static int gpu_prep_calls;
+static uintptr_t gpu_prep_addr;
+static uint64_t gpu_prep_size;
+static uintptr_t gpu_prep_unprotect_base;
+static uint64_t gpu_prep_unprotect_len;
+static void gpu_prep_hook(uintptr_t addr, uint64_t size) {
+    ++gpu_prep_calls;
+    gpu_prep_addr=addr;
+    gpu_prep_size=size;
+    if (gpu_prep_unprotect_len)
+        runtime_memory_gpu_protect(gpu_prep_unprotect_base,gpu_prep_unprotect_len,1,1);
+}
+static void gpu_protect_prepare_cpu_write(void) {
+    typedef void *(ABI *Copy)(void *,const void *,size_t);
+    Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
+    Map map=GET(Map,"L-Q3LEjIbgA#p#J");
+    Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
+    Release release=GET(Release,"MBuItvba6z8#p#J");
+    Copy gmemcpy=GET(Copy,"Q3VBxCXhUHs#q#q");
+    const uint64_t pool=536870912;
+    const long page_size=sysconf(_SC_PAGESIZE);
+    assert(page_size>=4096 && page_size%4096==0);
+    const uint64_t host_page=(uint64_t)page_size;
+    const uint64_t length=host_page*2 < 16384 ? 16384 : host_page*2;
+    int64_t a=-1;
+    void *x=NULL;
+    assert(alloc(0,pool,length,0,0,&a)==0 && map(&x,length,3,0,a,0)==0);
+    unsigned char *p=x;
+    const uintptr_t page0=(uintptr_t)p, page1=page0+host_page;
+    gpu_prep_calls=0; gpu_prep_addr=0; gpu_prep_size=0;
+    gpu_prep_unprotect_base=page0; gpu_prep_unprotect_len=length;
+    runtime_memory_set_cpu_write_hook(gpu_prep_hook);
+    runtime_memory_gpu_protect(page0,host_page,1,0);
+    assert(write_faults(p) && !write_faults(p+host_page));
+    /* Copy into unprotected page 1: hook must not fire. */
+    unsigned char src[64];
+    memset(src,0x3c,sizeof(src));
+    gmemcpy(p+host_page+13,src,sizeof(src));
+    assert(gpu_prep_calls==0 && !memcmp(p+host_page+13,src,sizeof(src)));
+    /* Unaligned copy into protected page 0: hook lifts protection once before memmove. */
+    memset(src,0x5a,sizeof(src));
+    gmemcpy(p+37,src,sizeof(src));
+    assert(gpu_prep_calls==1 && gpu_prep_addr==page0+37 && gpu_prep_size==sizeof(src));
+    assert(!memcmp(p+37,src,sizeof(src)));
+    /* Spanning copy across protected page 0 into unprotected page 1. */
+    gpu_prep_calls=0;
+    runtime_memory_gpu_protect(page0,host_page,1,0);
+    memset(src,0xa5,sizeof(src));
+    gmemcpy(p+host_page-32,src,sizeof(src));
+    assert(gpu_prep_calls==1 && gpu_prep_addr==page1-32 && gpu_prep_size==sizeof(src));
+    assert(!memcmp(p+host_page-32,src,sizeof(src)));
+    /* Explicit unprotect clears watch bit. */
+    gpu_prep_calls=0;
+    runtime_memory_gpu_protect(page0,host_page,1,0);
+    runtime_memory_gpu_protect(page0,host_page,1,1);
+    runtime_memory_prepare_cpu_write(page0,64);
+    assert(gpu_prep_calls==0);
+    /* Unmap clears stale watch bits. */
+    gpu_prep_calls=0;
+    runtime_memory_gpu_protect(page0,host_page,1,0);
+    assert(unmap(x,length)==0);
+    runtime_memory_prepare_cpu_write(page0,64);
+    assert(gpu_prep_calls==0);
+    /* Zero size, out-of-range, and overflow guards. */
+    runtime_memory_prepare_cpu_write(page0,0);
+    runtime_memory_prepare_cpu_write(0,64);
+    runtime_memory_prepare_cpu_write(UINTPTR_MAX,64);
+    runtime_memory_prepare_cpu_write(page0,UINT64_MAX);
+    assert(gpu_prep_calls==0);
+    gpu_prep_unprotect_base=0; gpu_prep_unprotect_len=0;
+    runtime_memory_set_cpu_write_hook(NULL);
+    assert(release(a,length)==0);
+    puts("PASS: gpu_protect watch bitmap triggers hook before host libc copies");
+}
 static void memory_primitives(void) {
     typedef void *(ABI *Set)(void *,int,size_t);
     typedef void *(ABI *Copy)(void *,const void *,size_t);
@@ -543,7 +619,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
-    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); conditions(); direct_memory(); write_traps(); memory_primitives();
+    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); conditions(); direct_memory(); write_traps(); gpu_protect_prepare_cpu_write(); memory_primitives();
     rw_lifecycle(); rw_concurrency(); rw_timeouts();
     trophies();
     puts("PASS: callback lifecycle, guard ABI, mutex and condition errors, shared direct memory, memory primitives, resolver scope");

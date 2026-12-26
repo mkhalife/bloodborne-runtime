@@ -895,14 +895,45 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size) {
 #define WATCH_LIMIT (1ull<<40)
 #endif
 static _Atomic(uint64_t) *write_watch;
+/* bbport: 1 bit per 4 KiB page below WATCH_LIMIT write-protected by runtime_memory_gpu_protect
+ * (SignalImpl write tracking on macOS, iOS, and Linux without userfaultfd; also set under
+ * BB_GUEST_IN_PLACE=1 BB_WRITE_VERIFY=1). Kept separate from write_watch so unprotected
+ * in-place post-write watchers do not trigger pre-write invalidations. A guest mprotect may
+ * leave bits set until the next invalidation, which costs at most one extra hook call. */
+static _Atomic(uint64_t) *gpu_write_watch;
 static GpuRange hook_cpu_write;
+static _Atomic(uint64_t) *gpu_write_watch_ensure(void) {
+    _Atomic(uint64_t) *table=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
+    if (table) return table;
+    void *bits=mmap(NULL,(WATCH_LIMIT-WATCH_BASE)>>15,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+    if (bits==MAP_FAILED) { perror("bbport: gpu write watch bitmap"); return NULL; }
+    _Atomic(uint64_t) *mapped=(_Atomic(uint64_t) *)bits-(WATCH_BASE>>18);
+    _Atomic(uint64_t) *expected=NULL;
+    if (!__atomic_compare_exchange_n(&gpu_write_watch,&expected,mapped,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        munmap(bits,(WATCH_LIMIT-WATCH_BASE)>>15);
+        return expected;
+    }
+    return mapped;
+}
+static void gpu_write_watch_set(uintptr_t address, uint64_t size, int watch) {
+    _Atomic(uint64_t) *table=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
+    if (!table || !size || address<WATCH_BASE || address>=WATCH_LIMIT) return;
+    const uintptr_t end=size>WATCH_LIMIT-address ? WATCH_LIMIT : address+size;
+    const uint64_t first=address>>12, last=(end-1)>>12;
+    for (uint64_t word=first>>6; word<=last>>6; ++word) {
+        const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
+        const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
+        if (watch) atomic_fetch_or_explicit(&table[word],mask,memory_order_release);
+        else atomic_fetch_and_explicit(&table[word],~mask,memory_order_release);
+    }
+}
 void runtime_memory_set_cpu_write_hook(GpuRange hook) {
     if (!write_watch) {
         void *bits=mmap(NULL,(WATCH_LIMIT-WATCH_BASE)>>15,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
         if (bits==MAP_FAILED) { perror("bbport: write watch bitmap"); return; }
         write_watch=(_Atomic(uint64_t) *)bits-(WATCH_BASE>>18);
     }
-    hook_cpu_write=hook;
+    __atomic_store_n(&hook_cpu_write,hook,__ATOMIC_RELEASE);
 }
 void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch) {
     if (!write_watch || !size || address<WATCH_BASE || address>=WATCH_LIMIT) return;
@@ -916,13 +947,14 @@ void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch)
     }
 }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
-    if (!write_watch || !size || address<WATCH_BASE || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
+    const GpuRange hook=__atomic_load_n(&hook_cpu_write,__ATOMIC_ACQUIRE);
+    if (!write_watch || !hook || !size || address<WATCH_BASE || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
     const uint64_t first=address>>12, last=(address+size-1)>>12;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
         const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
         if (atomic_load_explicit(&write_watch[word],memory_order_acquire) & mask) {
-            hook_cpu_write(address,size);
+            hook(address,size);
             return;
         }
     }
@@ -956,8 +988,10 @@ static void trap_apply(uintptr_t a, uintptr_t b, int level) {
         mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
     }
 }
-/* No traps in [start, end) any more: a mapping replaced or gone (runtime lock held). */
+/* No traps or GPU write-watch bits in [start, end) any more: a mapping replaced or gone
+ * (runtime lock held). */
 static void trap_forget(uintptr_t start, uintptr_t end) {
+    if (end>start) gpu_write_watch_set(start,end-start,0);
     if (!trap_reasons || start<TRAP_BASE || start>=TRAP_LIMIT) return;
     if (end>TRAP_LIMIT) end=TRAP_LIMIT;
     pthread_mutex_lock(&trap_mutex);
@@ -1006,17 +1040,33 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
     pthread_mutex_unlock(&trap_mutex);
     read_unlock();
 }
-/* bbport: a libc write about to land on pages with write traps: the GPU side is told first and
- * lifts its traps, instead of the write faulting (a fault handler waits for the draws the GPU
- * thread has queued; libc copies into small textures every frame made the game's frames late).
- * Its announcement after the write (runtime_memory_note_cpu_write) stays as it was. */
+/* bbport: a libc or hooked block write about to land on pages with write traps or GPU page
+ * protection (runtime_memory_gpu_protect): the GPU side is told first and lifts its protection,
+ * instead of the write faulting page by page inside _platform_memmove. Post-write notification
+ * runs separately via runtime_memory_note_cpu_write. */
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
+    const GpuRange hook=__atomic_load_n(&hook_cpu_write,__ATOMIC_ACQUIRE);
+    if (!size || !hook) return;
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    if (!table || !size || address<TRAP_BASE || address>=TRAP_LIMIT || !hook_cpu_write) return;
-    uint64_t last=(address+size-1)>>12;
-    if (last>=(TRAP_LIMIT>>12)) last=(TRAP_LIMIT>>12)-1;
-    for (uint64_t p=address>>12; p<=last; ++p)
-        if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook_cpu_write(address,size); return; }
+    if (table && address>=TRAP_BASE && address<TRAP_LIMIT) {
+        const uintptr_t end=size>TRAP_LIMIT-address ? TRAP_LIMIT : address+size;
+        uint64_t last=(end-1)>>12;
+        for (uint64_t p=address>>12; p<=last; ++p)
+            if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook(address,size); return; }
+    }
+    const _Atomic(uint64_t) *gwatch=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
+    if (gwatch && address>=WATCH_BASE && address<WATCH_LIMIT) {
+        const uintptr_t end=size>WATCH_LIMIT-address ? WATCH_LIMIT : address+size;
+        const uint64_t first=address>>12, last=(end-1)>>12;
+        for (uint64_t word=first>>6; word<=last>>6; ++word) {
+            const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
+            const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
+            if (atomic_load_explicit(&gwatch[word],memory_order_acquire) & mask) {
+                hook(address,size);
+                return;
+            }
+        }
+    }
 }
 unsigned runtime_memory_trap_reasons(uintptr_t address) {
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
@@ -1184,14 +1234,19 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
 }
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
+    if (!size) return;
+    const uintptr_t end=size>UINTPTR_MAX-address ? UINTPTR_MAX : address+size;
+    if (!write) (void)gpu_write_watch_ensure();
     read_lock();
-    for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
+    for (size_t i=vma_index(address); i<vma_count && vmas[i].start<end; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
-        uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
+        uintptr_t b=vmas[i].end<end ? vmas[i].end : end;
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
+        if (!write && (guest & PROT_WRITE)) gpu_write_watch_set(a,b-a,1);
         mprotect((void *)a,b-a,guest & want);
+        if (write) gpu_write_watch_set(a,b-a,0);
     }
     read_unlock();
 }
