@@ -239,3 +239,66 @@ measurements pending):
   at `nominal`/`fair` (restarting the calm window after any >5 s pause in `FrameStep()`).
   `SetLimit()` sets a dirty flag consumed on the next `FrameStep()` when active (or updates
   directly when off).
+
+## Host sync, Metal hot paths, and recompiler bounces (provisional)
+
+Measured on macOS (Apple Silicon, native Metal, `1280x900`, upscaler off, iPhone runtime profile).
+A separate virtual machine ran heavy CPU load (~589% CPU, 14 GiB RAM) during these runs, causing
+host scheduling spikes and elevated die temperatures; CPU gains below are therefore provisional
+until re-measured on a quiet host and on the iPhone.
+
+Changes applied without altering guest timing, sleep/spin loops, or QoS:
+
+- **Host sync and clocks** (`runtime_mutex.c`, `runtime_sema.c`, `runtime_time.c`,
+  `runtime_kernel.c`): per-type TLS pools that recycle initialized mutexes (up to 64/kind,
+  teardown via TSD destructor with `tls_pool_exiting`), cached `BB_PTHREAD_PROBE`, atomic
+  `mutex_attrs_ready` and `sema_inited` fast paths, recursive `owner_tag`/`rec_depth` tracking
+  (POSIX `EBUSY` on destroy, unwound/restored across all `cond_wait`/`cond_wait_until` return
+  paths), lockless 64-bit `fast_state` on `Sema` (all condvar waits and signals kept strictly
+  inside `s->lock`), `BB_SEMA_STATS`-gated counters, cache-line-aligned `Sema.fast_state`, TLS
+  waiter condvar, commpage `gettimeofday(&t, NULL)` with 60 s lazy timezone refresh (and
+  backward-step guard), `MONO_MASK` clock lookup, `clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)`,
+  and precomputed `process_start_ns`.
+- **Metal hot paths and empty submits** (`mtl_shadow.{h,mm}`, `mtl_depth_stencil.mm`,
+  `mtl_frame.{h,mm}`, `mtl_recorder.{h,mm}`, `vk_scheduler.cpp`, `liverpool.cpp`,
+  `vk_presenter.cpp`): `std::shared_mutex` + `PipelinesGeneration()` and `Owned` pipeline
+  short-circuit, 32-entry TLS + `EncoderCache` depth-stencil cache, viewport/scissor dirty flags,
+  vertex-buffer and push-constant dedup, chunk-scoped `@autoreleasepool`, unretained lookups for
+  deferred-destroyed buffers/textures/samplers, `DrawStateDelta` shrunk from 768 B to 128 B
+  (arena-backed viewports/scissors via single upfront reservation), coalesced
+  `submit_done.exchange(false)` / `NoteFramesRetired` / `IdleSignal` flushes in Liverpool, and
+  skipping empty `present_scheduler.Flush` in `PresentMetal` when no dump trigger is due.
+- **Recompiler bounces** (`recomp` `5ff4692`/`2a9c516`, `bbport_frame_rate.cpp`,
+  `bbport_live_sites.def`): general callee-saved jump-table recovery in `bbrecomp.c` (recovers
+  `0x17e8110` and `0x18e69e0`), inline 8-byte `BB_LIVE_PATCH` for `HookRunSpeed()` (`0x1514c24`,
+  keeps `f_1514500` recompiled), and `modules.py` (`libc.prx`, `libSceFios2.prx`) wired into
+  `recomp.sh --file`. With the rebuilt library (`181,542` of `181,570` functions replaced, `24`
+  changed by patches, `4` excluded as rewritten live and left to the translator with frame hooks
+  off), `BB_RECOMP_TARGETS=1` on `living_failures` reported roughly `2,000–4,100/s` translator
+  calls in the level (0.02–0.05% of `8.74M` calls/s). On the title screen with
+  `BB_FPS=60 BB_FRAME_HOOKS=1` (`vblank 480 Hz`), `HookRunSpeed()` installed cleanly ("the run's
+  wall check by speed", `27` changed by patches).
+
+| Stage | Baseline CPU% | Host+Metal run CPU% | Combined run CPU% | Baseline Die °C | Combined Die °C | GPU thread idle (base / combined) |
+|---|---:|---:|---:|---:|---:|---:|
+| `title_idle` | `40.0%` | `39.5%` | `36.5%` | `92.8` | `90.5` | `97.6% / 98.0%` |
+| `cy_steady` | `182.7%` | `170.3%` | `176.0%` | `94.5` | `94.8` | `76.5% / 77.6%` |
+| `replay_cleric` | `148.7%` | `117.4%` | `144.7%` | `94.1` | `95.6` | `82.0% / 84.4%` |
+| `replay_failures` | `185.0%` | `155.9%` | `183.3%` | `100.7` | `97.3` | `77.7% / 78.4%` |
+| `metal_validate` | `208.5%` | `173.5%` | `224.5%` | `95.6` | `93.9` | `82.8% / 79.1%` |
+| `cy_contention` | `151.7%` | `150.7%` | `149.0%` | `96.4` | `98.0` | `76.2% / 78.0%` |
+
+All three runs recorded `0` evictions, `0` GC frees, `0` steady write faults/s, and
+`metal_validate unexpected=0`. However, `title_idle` and `cy_steady` failed the gate's
+frame-time thresholds in both the Host+Metal and combined runs (combined `cy_steady` averaged
+`29.17 FPS` vs `30.00` at baseline, so part of its lower CPU% reflects fewer frames). In the
+combined run (with the corrected `Long frame` counter), stages logged `1` (`title_idle`), `41`
+(`cy_steady`), `22` (`replay_cleric`), `78` (`replay_failures`), `27` (`metal_validate`), and
+`136` (`cy_contention`, which also spawns four `nice -n 10` Python busy loops) frames over
+50 ms under the contending host VM. Alternating A/B rounds on `cy_steady` comparing the previous
+and rebuilt `librecomp.dylib` disagreed while host load varied:
+
+| Round | Previous (`librecomp_v15`) CPU% | Rebuilt (`librecomp`) CPU% | Rebuilt Die °C / GPU thread idle |
+|---|---:|---:|---:|
+| 1 | `183.5%` | `185.0%` | `91.4–92.0 °C / 75.7–77.3%` |
+| 2 | `164.0%` | `122.0%` | `80.4–86.6 °C / 84.4–88.2%` |
