@@ -221,7 +221,14 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
 void Presenter::WaitPresentDone(const Frame* frame) {
     if (swapchain.IsMetal()) {
-        present_scheduler.GetWorkSemaphore()->Wait(frame->present_tick);
+        if (frame->present_tick != 0) {
+            present_scheduler.GetWorkSemaphore()->Wait(frame->present_tick);
+        } else {
+            // PresentMetal skips the empty present_scheduler submit when no dump was queued;
+            // wait on the Metal present completion handler instead so PrepareLastFrame stays ordered.
+            std::unique_lock lock{metal_present_mutex};
+            metal_present_cv.wait(lock, [&] { return !metal_presenting.contains(frame); });
+        }
         return;
     }
     while (true) {
@@ -895,18 +902,30 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
 // The Metal frame's present (docs/RENDER_ADAPTER.md, M2 step 4): the frame letterboxed into the
 // window's drawable and the overlay over it, encoded in Metal after the frame's own work on the
-// queue. The present scheduler's submission stays, empty but for the diagnostics' copies; its
-// tick tells when the GPU is past the frame.
+// queue. The present scheduler submits only when a diagnostics dump is due; otherwise
+// frame->present_tick stays 0 and WaitPresentDone waits on metal_present_cv for completion.
 void Presenter::PresentMetal(Frame* frame, bool is_game_frame) {
     (void)is_game_frame;
     auto& scheduler = present_scheduler;
-    const auto cmdbuf = scheduler.CommandBuffer();
-    DumpFinalFrameIfDue(instance, scheduler, cmdbuf, frame->image, frame->width, frame->height,
-                        swapchain.GetSurfaceFormat().format);
+    static const char* final_trigger = std::getenv("BB_FINAL_DUMP_TRIGGER");
+    static const char* present_trigger = std::getenv("BB_PRESENT_DUMP_TRIGGER");
+    std::error_code ec;
+    const bool final_due = final_trigger && std::filesystem::exists(final_trigger, ec);
+    const bool present_due = present_trigger && std::filesystem::exists(present_trigger, ec);
+    const bool has_dump_work = final_due || present_due;
     const vk::Extent2D extent = swapchain.GetExtent();
     SetExpectedGameSize(s32(extent.width), s32(extent.height));
-    GrabFrame(scheduler, cmdbuf, frame);
-    GrabScreen(scheduler, cmdbuf, {}, extent); // the drawable, with the present (Metal frame)
+    if (has_dump_work) {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        if (final_due) {
+            DumpFinalFrameIfDue(instance, scheduler, cmdbuf, frame->image, frame->width,
+                                frame->height, swapchain.GetSurfaceFormat().format);
+        }
+        if (present_due) {
+            GrabFrame(scheduler, cmdbuf, frame);
+        }
+    }
+    GrabScreen(scheduler, {}, {}, extent); // the drawable, with the present (Metal frame)
     BbGameMenu::Poll(); // the port's pages in the game's System menu
 
     // The frame's work is on the queue before its present.
@@ -938,11 +957,15 @@ void Presenter::PresentMetal(Frame* frame, bool is_game_frame) {
                 metal_present_cv.notify_all();
             });
     }
-    // Its tick stands for the frame's fence: a fenced submission would go through MoltenVK.
-    SubmitInfo info{};
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
-    frame->present_tick = scheduler.CurrentTick();
-    scheduler.Flush(info);
+    if (has_dump_work) {
+        // Its tick stands for the frame's fence: a fenced submission would go through MoltenVK.
+        SubmitInfo info{};
+        info.AddWait(frame->ready_semaphore, frame->ready_tick);
+        frame->present_tick = scheduler.CurrentTick();
+        scheduler.Flush(info);
+    } else {
+        frame->present_tick = 0;
+    }
 }
 
 Frame* Presenter::GetRenderFrame() {

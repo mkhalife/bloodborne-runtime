@@ -247,26 +247,24 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
-        if (submit_done) {
+        const bool did_submit_done = submit_done.exchange(false);
+        if (did_submit_done) {
             VideoCore::EndCapture();
-            if (rasterizer && rasterizer->PipeSignals()) {
-                // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
-                // frame (this thread decodes the next one meanwhile instead of waiting for it).
-                static constexpr u8 none = 0;
-                rasterizer->RunInOrder(
-                    [](Vulkan::Rasterizer& r, const u8*) {
-                        r.OnSubmit();
-                        r.Flush();
-                    },
-                    &none, 0);
-            } else if (rasterizer) {
-                rasterizer->OnSubmit();
-                rasterizer->Flush();
-            }
-            submit_done = false;
         }
-        // BB_SUBMIT_LOCK=decode: a frame ended after its submissions were all decoded.
-        SignalDecodedFrames();
+        // BB_SUBMIT_LOCK=decode: pop any frame completed by the submissions decoded above so
+        // submit_done, NoteFramesRetired, and IdleSignal coalesce onto one Flush().
+        u64 decoded_frame = 0;
+        {
+            std::scoped_lock lk{submit_mutex};
+            while (!frame_ends.empty() && frame_ends.front().first <= decoded_total) {
+                decoded_frame = frame_ends.front().second;
+                frame_ends.pop_front();
+            }
+        }
+        if (decoded_frame != 0 && !rasterizer) {
+            Libraries::GnmDriver::NoteFramesRetired(decoded_frame);
+            decoded_frame = 0;
+        }
 
         // bbport: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
         // the objects that hold its fence labels. The labels must be written before: the draw
@@ -277,8 +275,16 @@ void Liverpool::Process(std::stop_token stoken) {
         // decoded (num_submits 0) is not done until then (work_retired).
         // BB_PIPE_SIGNALS: the recording thread does both in order (a task below) instead.
         const bool pipe_signals = rasterizer && rasterizer->PipeSignals();
+        const bool honest_labels = rasterizer && Vulkan::Rasterizer::HonestLabels();
         if (rasterizer && !pipe_signals) {
+            if (did_submit_done) {
+                rasterizer->OnSubmit();
+            }
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
+            if (decoded_frame != 0) {
+                rasterizer->SignalAfterGpu(
+                    [decoded_frame] { Libraries::GnmDriver::NoteFramesRetired(decoded_frame); });
+            }
             rasterizer->WaitDeferredSignals();
         }
         // GPU idle only if nothing was submitted meanwhile: the drain and the deferred fences take
@@ -289,7 +295,7 @@ void Liverpool::Process(std::stop_token stoken) {
         // runs again for the new submissions and signals once they are done.
         // BB_HONEST_LABELS: idle once the GPU has finished what was recorded (its fences written)
         // and nothing was submitted since; the work is submitted below if this thread stays idle.
-        if (rasterizer && Vulkan::Rasterizer::HonestLabels()) {
+        if (honest_labels) {
             u64 generation;
             {
                 std::scoped_lock lk{submit_mutex};
@@ -308,23 +314,71 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
             }
             if (pipe_signals) {
-                struct IdleSignal {
+                struct CoalescedEnd {
                     Liverpool* self;
+                    u64 frame;
                     u64 generation;
-                } const signal{this, generation};
+                    bool submit_done;
+                } const end{this, decoded_frame, generation, did_submit_done};
                 rasterizer->RunInOrder(
                     [](Vulkan::Rasterizer& r, const u8* data) {
-                        IdleSignal idle;
-                        std::memcpy(&idle, data, sizeof(idle));
+                        CoalescedEnd e;
+                        std::memcpy(&e, data, sizeof(e));
+                        if (e.submit_done) {
+                            r.OnSubmit();
+                        }
+                        if (e.frame != 0) {
+                            BbTimeline::Note(BbTimeline::PipeTask, 7, r.CurrentTick());
+                        }
                         r.WaitDeferredSignals();
-                        r.SignalAfterGpu([idle] { idle.self->SignalGpuIdle(idle.generation); });
-                        r.SubmitForSignals(); // at once if the GPU has run dry
+                        if (e.frame != 0) {
+                            r.SignalAfterGpu([frame = e.frame] {
+                                Libraries::GnmDriver::NoteFramesRetired(frame);
+                            });
+                        }
+                        r.SignalAfterGpu([self = e.self, gen = e.generation] {
+                            self->SignalGpuIdle(gen);
+                        });
+                        if (e.submit_done || e.frame != 0) {
+                            r.Flush();
+                        } else {
+                            r.SubmitForSignals(); // at once if the GPU has run dry
+                        }
                     },
-                    &signal, sizeof(signal), BbToggle::PipelinedTasks, false);
+                    &end, sizeof(end), BbToggle::PipelinedTasks, did_submit_done);
                 continue;
             }
             rasterizer->SignalAfterGpu([this, generation] { SignalGpuIdle(generation); });
+            if (did_submit_done || decoded_frame != 0) {
+                rasterizer->Flush();
+            }
             continue;
+        }
+        if (rasterizer && (did_submit_done || decoded_frame != 0)) {
+            if (pipe_signals) {
+                struct CoalescedSubmit {
+                    u64 frame;
+                    bool submit_done;
+                } const work{decoded_frame, did_submit_done};
+                rasterizer->RunInOrder(
+                    [](Vulkan::Rasterizer& r, const u8* data) {
+                        CoalescedSubmit w;
+                        std::memcpy(&w, data, sizeof(w));
+                        if (w.submit_done) {
+                            r.OnSubmit();
+                        }
+                        if (w.frame != 0) {
+                            BbTimeline::Note(BbTimeline::PipeTask, 7, r.CurrentTick());
+                            r.SignalAfterGpu([frame = w.frame] {
+                                Libraries::GnmDriver::NoteFramesRetired(frame);
+                            });
+                        }
+                        r.Flush();
+                    },
+                    &work, sizeof(work), BbToggle::PipelinedTasks, did_submit_done);
+            } else {
+                rasterizer->Flush();
+            }
         }
         bool idle;
         {
