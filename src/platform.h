@@ -159,6 +159,9 @@ uint64_t bb_gettid(void);
  * count (0 where the system has no such list). For BB_LONG_FRAMES. */
 typedef struct { uint64_t id, cpu_ns; char name[48]; } BbThreadTime;
 int bb_list_threads(BbThreadTime *out, int max);
+/* Dumps each other thread's name, state, PC, LR and short arm64 FP backtrace to stdout (no
+ * signals; safe when threads are blocked in mutexes/syscalls). For the GPU watchdog. */
+void bb_dump_threads_state(void);
 /* The system's memory events so far: compressions, decompressions, swap-ins, swap-outs (all 0
  * where unknown). For BB_LONG_FRAMES: whether the system was short of memory during a frame. */
 void bb_system_memory_events(uint64_t out[4]);

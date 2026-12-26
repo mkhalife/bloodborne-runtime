@@ -42,6 +42,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
+#include "platform.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
@@ -635,6 +636,7 @@ void Rasterizer::GpuWatchdog(u64 tick) {
                     (unsigned long long)tick, (unsigned long long)done, (unsigned long long)recording,
                     (unsigned long long)(draw_pipe ? draw_pipe->Backlog() : 0));
     }
+    bb_dump_threads_state();
     std::fflush(stdout);
 }
 

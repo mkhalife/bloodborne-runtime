@@ -28,6 +28,7 @@ static uintptr_t low_next=BB_LOW_MIN;
 
 uint64_t bb_gettid(void) { return (uint64_t)syscall(SYS_gettid); }
 int bb_list_threads(BbThreadTime *out, int max) { (void)out; (void)max; return 0; }
+void bb_dump_threads_state(void) {}
 void bb_system_memory_events(uint64_t out[4]) { out[0]=out[1]=out[2]=out[3]=0; }
 size_t bb_read_memory(void *dst, uintptr_t src, size_t n) {
     struct iovec local={dst,n}, remote={(void *)src,n};
@@ -187,6 +188,99 @@ int bb_list_threads(BbThreadTime *out, int max) {
     }
     vm_deallocate(mach_task_self(),(vm_address_t)threads,count*sizeof(thread_act_t));
     return n;
+}
+#if defined(__aarch64__)
+static uintptr_t dump_strip_pac(uintptr_t addr) {
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+    return (uintptr_t)__builtin_ptrauth_strip((void *)addr, 0);
+#endif
+#endif
+    return addr & UINT64_C(0x0000ffffffffffff);
+}
+static void dump_format_sym(uintptr_t addr, char *out, size_t size) {
+    Dl_info di;
+    if (addr && dladdr((const void *)addr, &di)) {
+        if (di.dli_sname) {
+            snprintf(out, size, "%s+%#llx", di.dli_sname,
+                     (unsigned long long)(addr - (uintptr_t)di.dli_saddr));
+            return;
+        }
+        if (di.dli_fname) {
+            const char *slash = strrchr(di.dli_fname, '/');
+            snprintf(out, size, "%s+%#llx", slash ? slash + 1 : di.dli_fname,
+                     (unsigned long long)(addr - (uintptr_t)di.dli_fbase));
+            return;
+        }
+    }
+    snprintf(out, size, "?");
+}
+#endif
+void bb_dump_threads_state(void) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return;
+    const mach_port_t self = mach_thread_self();
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        if (threads[i] != self) {
+            thread_extended_info_data_t ext;
+            mach_msg_type_number_t ext_count = THREAD_EXTENDED_INFO_COUNT;
+            thread_identifier_info_data_t ident;
+            mach_msg_type_number_t ident_count = THREAD_IDENTIFIER_INFO_COUNT;
+            const int has_ext = thread_info(threads[i], THREAD_EXTENDED_INFO,
+                                            (thread_info_t)&ext, &ext_count) == KERN_SUCCESS;
+            const int has_id = thread_info(threads[i], THREAD_IDENTIFIER_INFO,
+                                           (thread_info_t)&ident, &ident_count) == KERN_SUCCESS;
+            const unsigned long long tid = has_id ? (unsigned long long)ident.thread_id : 0ULL;
+            const char *name = has_ext ? ext.pth_name : "";
+            const int state = has_ext ? (int)ext.pth_run_state : -1;
+            const int cpu = has_ext ? (int)ext.pth_cpu_usage : -1;
+            const double cpu_s = has_ext ? (double)(ext.pth_user_time + ext.pth_system_time) / 1e9 : 0.0;
+#if defined(__aarch64__)
+            arm_thread_state64_t ts;
+            mach_msg_type_number_t ts_count = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(threads[i], ARM_THREAD_STATE64,
+                                 (thread_state_t)&ts, &ts_count) == KERN_SUCCESS) {
+                const uintptr_t pc = dump_strip_pac((uintptr_t)arm_thread_state64_get_pc(ts));
+                const uintptr_t lr = dump_strip_pac((uintptr_t)arm_thread_state64_get_lr(ts));
+                uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(ts);
+                char pc_sym[160], lr_sym[160];
+                dump_format_sym(pc, pc_sym, sizeof(pc_sym));
+                dump_format_sym(lr, lr_sym, sizeof(lr_sym));
+                char bt[1152];
+                size_t used = 0;
+                bt[0] = '\0';
+                for (int depth = 0; depth < 6 && fp != 0 && (fp & 7u) == 0; ++depth) {
+                    uintptr_t frame[2] = {0, 0};
+                    if (bb_read_memory(frame, fp, sizeof(frame)) != sizeof(frame)) break;
+                    const uintptr_t caller = dump_strip_pac(frame[1]);
+                    if (!caller) break;
+                    char fsym[160];
+                    dump_format_sym(caller, fsym, sizeof(fsym));
+                    const int wrote = snprintf(bt + used, sizeof(bt) - used, "%s%#llx(%s)",
+                                               depth ? " <- " : "", (unsigned long long)caller, fsym);
+                    if (wrote <= 0 || (size_t)wrote >= sizeof(bt) - used) break;
+                    used += (size_t)wrote;
+                    if (frame[0] <= fp) break;
+                    fp = frame[0];
+                }
+                fprintf(stdout, "  thread tid=%llu name='%s' state=%d cpu=%d time=%.2fs pc=%#llx(%s) lr=%#llx(%s) bt=[%s]\n",
+                        tid, name, state, cpu, cpu_s,
+                        (unsigned long long)pc, pc_sym, (unsigned long long)lr, lr_sym, bt);
+            } else {
+                fprintf(stdout, "  thread tid=%llu name='%s' state=%d cpu=%d time=%.2fs (no arm64 state)\n",
+                        tid, name, state, cpu, cpu_s);
+            }
+#else
+            fprintf(stdout, "  thread tid=%llu name='%s' state=%d cpu=%d time=%.2fs\n",
+                    tid, name, state, cpu, cpu_s);
+#endif
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
+    fflush(stdout);
 }
 void bb_system_memory_events(uint64_t out[4]) {
     vm_statistics64_data_t vm; mach_msg_type_number_t count=HOST_VM_INFO64_COUNT;
