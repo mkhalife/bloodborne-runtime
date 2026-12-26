@@ -185,9 +185,164 @@ static void posix_mutexes(void) {
     assert(unlock(&m)==0 && destroy(&m)==0);
     assert(!runtime_resolve("dQHWEsJtoE4#q#q",0));
 }
+typedef struct {
+    void *mutex;
+    void *cond;
+    pthread_mutex_t sync_m;
+    pthread_cond_t sync_c;
+    int stage;
+    HandleOp lock, unlock, destroy, signal;
+} MutexCrossCtx;
+static void *mutex_holder_worker(void *arg) {
+    MutexCrossCtx *ctx = arg;
+    assert(ctx->lock(&ctx->mutex) == 0);
+    pthread_mutex_lock(&ctx->sync_m);
+    ctx->stage = 1;
+    pthread_cond_signal(&ctx->sync_c);
+    while (ctx->stage < 2) pthread_cond_wait(&ctx->sync_c, &ctx->sync_m);
+    pthread_mutex_unlock(&ctx->sync_m);
+    assert(ctx->unlock(&ctx->mutex) == 0);
+    return NULL;
+}
+static void *cond_rec_signaler(void *arg) {
+    MutexCrossCtx *ctx = arg;
+    pthread_mutex_lock(&ctx->sync_m);
+    while (ctx->stage < 1) pthread_cond_wait(&ctx->sync_c, &ctx->sync_m);
+    pthread_mutex_unlock(&ctx->sync_m);
+    /* Waiter has released the recursive mutex; this thread must acquire, verify
+     * destroy returns EBUSY, signal, and release cleanly. */
+    assert(ctx->lock(&ctx->mutex) == 0);
+    assert((uint32_t)ctx->destroy(&ctx->mutex) == 0x80020010);
+    assert(ctx->signal(&ctx->cond) == 0);
+    assert(ctx->unlock(&ctx->mutex) == 0);
+    return NULL;
+}
+static void *tls_pool_worker(void *arg) {
+    (void)arg;
+    AttrInit attr_init = GET(AttrInit, "F8bUHwAG284#p#J");
+    AttrType attr_type = GET(AttrType, "iMp8QpE+XO4#p#J");
+    HandleOp attr_destroy = GET(HandleOp, "smWEktiyyG0#p#J");
+    MutexInit init = GET(MutexInit, "cmo1RIYva9o#p#J");
+    HandleOp lock = GET(HandleOp, "9UK1vLZQft4#p#J");
+    HandleOp unlock = GET(HandleOp, "tn3VlD0hG60#p#J");
+    HandleOp destroy = GET(HandleOp, "2Of0f+3mhhE#p#J");
+    /* Exercise pool growth (>64 per kind), reuse, and thread-exit cleanup. */
+    for (int t = 1; t <= 3; ++t) {
+        void *attr = NULL;
+        assert(attr_init(&attr) == 0 && attr_type(&attr, t) == 0);
+        void *handles[72];
+        for (int i = 0; i < 72; ++i) {
+            handles[i] = NULL;
+            assert(init(&handles[i], &attr, "pool-test") == 0);
+            assert(lock(&handles[i]) == 0 && unlock(&handles[i]) == 0);
+        }
+        for (int i = 0; i < 72; ++i) assert(destroy(&handles[i]) == 0);
+        /* Re-init to hit the pre-initialized TLS free list. */
+        for (int i = 0; i < 16; ++i) {
+            handles[i] = NULL;
+            assert(init(&handles[i], &attr, "pool-reuse") == 0);
+            assert(lock(&handles[i]) == 0 && unlock(&handles[i]) == 0);
+            assert(destroy(&handles[i]) == 0);
+        }
+        assert(attr_destroy(&attr) == 0);
+    }
+    return NULL;
+}
+static void mutex_advanced(void) {
+    AttrInit attr_init = GET(AttrInit, "F8bUHwAG284#p#J");
+    AttrType attr_type = GET(AttrType, "iMp8QpE+XO4#p#J");
+    HandleOp attr_destroy = GET(HandleOp, "smWEktiyyG0#p#J");
+    MutexInit init = GET(MutexInit, "cmo1RIYva9o#p#J");
+    HandleOp lock = GET(HandleOp, "9UK1vLZQft4#p#J");
+    HandleOp unlock = GET(HandleOp, "tn3VlD0hG60#p#J");
+    HandleOp destroy = GET(HandleOp, "2Of0f+3mhhE#p#J");
+    typedef int32_t (ABI *CondInit)(void **, void **, const char *);
+    typedef int32_t (ABI *CondWait)(void **, void **);
+    typedef int32_t (ABI *CondTimedWait)(void **, void **, uint32_t);
+    CondInit cond_init = GET(CondInit, "2Tb92quprl0#p#J");
+    CondWait cond_wait = GET(CondWait, "WKAXJ4XBPQ4#p#J");
+    CondTimedWait cond_timedwait = GET(CondTimedWait, "BmMjYxmew1w#p#J");
+    HandleOp cond_signal = GET(HandleOp, "kDh-NfxgMtE#p#J");
+    HandleOp cond_destroy = GET(HandleOp, "g+PZd2hiacg#p#J");
+
+    /* Cross-thread destroy -> EBUSY for errorcheck (1), recursive (2), and normal (3). */
+    for (int kind = 1; kind <= 3; ++kind) {
+        void *attr = NULL;
+        assert(attr_init(&attr) == 0 && attr_type(&attr, kind) == 0);
+        MutexCrossCtx ctx = {
+            .mutex = NULL, .cond = NULL,
+            .sync_m = PTHREAD_MUTEX_INITIALIZER, .sync_c = PTHREAD_COND_INITIALIZER,
+            .stage = 0, .lock = lock, .unlock = unlock, .destroy = destroy, .signal = cond_signal,
+        };
+        assert(init(&ctx.mutex, &attr, "cross-destroy") == 0);
+        assert(attr_destroy(&attr) == 0);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, mutex_holder_worker, &ctx) == 0);
+        pthread_mutex_lock(&ctx.sync_m);
+        while (ctx.stage < 1) pthread_cond_wait(&ctx.sync_c, &ctx.sync_m);
+        pthread_mutex_unlock(&ctx.sync_m);
+        assert((uint32_t)destroy(&ctx.mutex) == 0x80020010);
+        pthread_mutex_lock(&ctx.sync_m);
+        ctx.stage = 2;
+        pthread_cond_signal(&ctx.sync_c);
+        pthread_mutex_unlock(&ctx.sync_m);
+        assert(pthread_join(th, NULL) == 0);
+        assert(destroy(&ctx.mutex) == 0);
+        pthread_cond_destroy(&ctx.sync_c);
+        pthread_mutex_destroy(&ctx.sync_m);
+    }
+
+    /* Recursive mutex cond_wait + rec_depth save/restore + self-destroy EBUSY. */
+    {
+        void *attr = NULL;
+        assert(attr_init(&attr) == 0 && attr_type(&attr, 2) == 0);
+        MutexCrossCtx ctx = {
+            .mutex = NULL, .cond = NULL,
+            .sync_m = PTHREAD_MUTEX_INITIALIZER, .sync_c = PTHREAD_COND_INITIALIZER,
+            .stage = 0, .lock = lock, .unlock = unlock, .destroy = destroy, .signal = cond_signal,
+        };
+        assert(init(&ctx.mutex, &attr, "rec-cond") == 0);
+        assert(attr_destroy(&attr) == 0);
+        assert(cond_init(&ctx.cond, NULL, "rec-cond") == 0);
+        assert(lock(&ctx.mutex) == 0 && lock(&ctx.mutex) == 0);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, cond_rec_signaler, &ctx) == 0);
+        /* Timedwait timeout must preserve rec_depth == 2. */
+        assert((uint32_t)cond_timedwait(&ctx.cond, &ctx.mutex, 1000) == 0x8002003c);
+        assert((uint32_t)destroy(&ctx.mutex) == 0x80020010);
+        /* Signal helper thread right before entering cond_wait. */
+        pthread_mutex_lock(&ctx.sync_m);
+        ctx.stage = 1;
+        pthread_cond_signal(&ctx.sync_c);
+        pthread_mutex_unlock(&ctx.sync_m);
+        assert(cond_wait(&ctx.cond, &ctx.mutex) == 0);
+        assert(pthread_join(th, NULL) == 0);
+        /* Depth must still be 2 after wakeup. */
+        assert((uint32_t)destroy(&ctx.mutex) == 0x80020010);
+        assert(unlock(&ctx.mutex) == 0);
+        assert((uint32_t)destroy(&ctx.mutex) == 0x80020010);
+        assert(unlock(&ctx.mutex) == 0);
+        assert(destroy(&ctx.mutex) == 0);
+        assert(cond_destroy(&ctx.cond) == 0);
+        pthread_cond_destroy(&ctx.sync_c);
+        pthread_mutex_destroy(&ctx.sync_m);
+    }
+
+    /* TLS pool reuse and thread-exit cleanup across multiple worker threads. */
+    pthread_t workers[4];
+    for (int i = 0; i < 4; ++i) assert(pthread_create(&workers[i], NULL, tls_pool_worker, NULL) == 0);
+    for (int i = 0; i < 4; ++i) assert(pthread_join(workers[i], NULL) == 0);
+    puts("PASS: recursive mutex EBUSY, cond_wait rec_depth restore, and TLS pool cleanup");
+}
 static void wall_time(void) {
     typedef int (ABI *GetTime)(int64_t *,int32_t *);
+    typedef int32_t (ABI *GetTz)(int32_t *);
+    typedef int32_t (ABI *ClockGet)(uint32_t, int64_t *);
     GetTime get=GET(GetTime,"n88vx3C5nW8#I#J");
+    GetTime kget=GET(GetTime,"n88vx3C5nW8#p#J");
+    GetTz get_tz=GET(GetTz,"kOcnerypnQA#p#J");
+    ClockGet kclock=GET(ClockGet,"QBi7HCK03hw#p#J");
+    ClockGet pclock=GET(ClockGet,"lLMT9vJAck0#p#J");
     struct { int64_t value[2]; uint64_t canary; } t={{0,0},0xabcdef};
     struct { int32_t value[2]; uint32_t canary; } z={{0,0},0x123456};
     time_t before=time(NULL);
@@ -196,8 +351,36 @@ static void wall_time(void) {
     assert(t.value[0]>=before && t.value[0]<=after);
     assert(t.value[1]>=0 && t.value[1]<1000000);
     assert(t.canary==0xabcdef && z.canary==0x123456);
+    int32_t z2[2]={-999,-999};
+    assert(get(t.value,z2)==0 && z2[0]==z.value[0] && z2[1]==z.value[1]);
     assert(get(NULL,NULL)==0 && get(NULL,z.value)==0);
     assert(!runtime_resolve("n88vx3C5nW8#q#q",0));
+    if (kget && get_tz) {
+        int64_t tv[2]={0,0}; int32_t tz1[2]={-1,-1}, tz2[2]={-2,-2};
+        assert(kget(tv,tz1)==0 && kget(tv,tz2)==0);
+        assert(tz1[0]==tz2[0] && tz1[1]==tz2[1]);
+        assert(get_tz(tz2)==0 && tz1[0]==tz2[0] && tz1[1]==tz2[1]);
+        assert((uint32_t)get_tz(NULL)==0x80020016);
+    }
+    if (kclock && pclock) {
+        int64_t ts1[2]={0,0}, ts2[2]={0,0};
+        const uint32_t mono_ids[]={4,5,7,8,11,12,16,17,18,19};
+        for (size_t i=0;i<sizeof(mono_ids)/sizeof(mono_ids[0]);++i) {
+            assert(kclock(mono_ids[i],ts1)==0 && pclock(mono_ids[i],ts2)==0);
+            assert(ts1[0]>=0 && ts1[1]>=0 && ts1[1]<1000000000);
+            assert(ts2[0]>=ts1[0] && (ts2[0]>ts1[0] || ts2[1]>=ts1[1]));
+        }
+        const uint32_t rt_ids[]={0,9,10};
+        for (size_t i=0;i<sizeof(rt_ids)/sizeof(rt_ids[0]);++i) {
+            assert(kclock(rt_ids[i],ts1)==0);
+            assert(ts1[0]>=before && ts1[1]>=0 && ts1[1]<1000000000);
+        }
+        assert(kclock(13,ts1)==0 && ts1[0]>=before && ts1[1]==0);
+        assert(kclock(14,ts1)==0 && ts1[0]>=0 && ts1[1]>=0 && ts1[1]<1000000000);
+        assert(kclock(2,ts1)==0 && kclock(15,ts2)==0);
+        assert((uint32_t)kclock(99,ts1)==0x80020016);
+        assert((uint32_t)kclock(4,NULL)==0x80020016);
+    }
 }
 static void direct_memory(void) {
     Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
@@ -619,7 +802,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
-    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); conditions(); direct_memory(); write_traps(); gpu_protect_prepare_cpu_write(); memory_primitives();
+    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); mutex_advanced(); conditions(); direct_memory(); write_traps(); gpu_protect_prepare_cpu_write(); memory_primitives();
     rw_lifecycle(); rw_concurrency(); rw_timeouts();
     trophies();
     puts("PASS: callback lifecycle, guard ABI, mutex and condition errors, shared direct memory, memory primitives, resolver scope");

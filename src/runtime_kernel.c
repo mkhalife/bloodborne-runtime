@@ -47,7 +47,13 @@ static int32_t fail_posix(int e) { *runtime_errno()=runtime_guest_errno(e); retu
 
 /* ---- clocks and sleeping ---- */
 static struct timespec process_start;
-__attribute__((constructor)) static void remember_start(void) { clock_gettime(CLOCK_MONOTONIC,&process_start); }
+static uint64_t process_start_ns;
+__attribute__((constructor)) static void remember_start(void) {
+    clock_gettime(CLOCK_MONOTONIC,&process_start);
+    process_start_ns=(uint64_t)process_start.tv_sec*1000000000u+(uint64_t)process_start.tv_nsec;
+}
+#define MONO_MASK ((1u<<4)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<11)|(1u<<12)| \
+                   (1u<<16)|(1u<<17)|(1u<<18)|(1u<<19))
 static int host_clock(uint32_t id,clockid_t *out) {
     switch (id) {
     case 0: case 9: case 10: *out=CLOCK_REALTIME; return 1;            /* REALTIME(_PRECISE/_FAST) */
@@ -59,18 +65,27 @@ static int host_clock(uint32_t id,clockid_t *out) {
     default: return 0;
     }
 }
-static int clock_read(uint32_t id,GuestTimespec *ts) {
-    if (!ts) return EINVAL;
+static inline int clock_read(uint32_t id,GuestTimespec *ts) {
+    if (__builtin_expect(!ts,0)) return EINVAL;
 #ifdef __APPLE__
-    switch (id) {
-    case 4: case 11: case 12: case 5: case 7: case 8:
-    case 16: case 17: case 18: case 19: {
+    if (__builtin_expect(id<32 && ((1u<<id)&MONO_MASK),1)) {
         uint64_t ns=clock_gettime_nsec_np(CLOCK_MONOTONIC);
         ts->sec=(int64_t)(ns/1000000000u);
         ts->nsec=(int64_t)(ns%1000000000u);
         return 0;
     }
-    default: break;
+    if (id==0 || id==9 || id==10 || id==13) {
+        struct timeval t;
+        if (gettimeofday(&t,NULL)) return errno;
+        ts->sec=t.tv_sec;
+        ts->nsec=(id==13) ? 0 : (int64_t)t.tv_usec*1000;
+        return 0;
+    }
+    if (id==14) {
+        uint64_t ns=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        ts->sec=(int64_t)(ns/1000000000u);
+        ts->nsec=(int64_t)(ns%1000000000u);
+        return 0;
     }
 #endif
     clockid_t host;
@@ -95,9 +110,7 @@ static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
 }
 static ABI uint64_t process_time(void) {
 #ifdef __APPLE__
-    uint64_t start=(uint64_t)process_start.tv_sec*1000000000u+(uint64_t)process_start.tv_nsec;
-    uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    return (now-start)/1000u;
+    return (clock_gettime_nsec_np(CLOCK_MONOTONIC)-process_start_ns)/1000u;
 #else
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
@@ -105,8 +118,7 @@ static ABI uint64_t process_time(void) {
 }
 static ABI uint64_t process_time_counter(void) {
 #ifdef __APPLE__
-    uint64_t start=(uint64_t)process_start.tv_sec*1000000000u+(uint64_t)process_start.tv_nsec;
-    return clock_gettime_nsec_np(CLOCK_MONOTONIC)-start;
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC)-process_start_ns;
 #else
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000000+(uint64_t)(t.tv_nsec-process_start.tv_nsec);
@@ -171,16 +183,39 @@ static ABI int32_t kernel_nanosleep(const GuestTimespec *rq,GuestTimespec *rem) 
     return posix_nanosleep(rq,rem) ? ERR(*runtime_errno()) : 0;
 }
 typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
+static pthread_mutex_t kernel_tz_lock=PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int64_t kernel_tz_next_refresh_sec;
+static _Atomic int32_t kernel_tz_west;
+static void refresh_kernel_tz(int64_t now_sec) {
+    pthread_mutex_lock(&kernel_tz_lock);
+    const int64_t next=atomic_load_explicit(&kernel_tz_next_refresh_sec,memory_order_relaxed);
+    if (now_sec >= next || now_sec < next - 60) {
+        time_t now=(time_t)now_sec;
+        struct tm local;
+        if (localtime_r(&now,&local))
+            atomic_store_explicit(&kernel_tz_west,(int32_t)(-local.tm_gmtoff/60),memory_order_relaxed);
+        atomic_store_explicit(&kernel_tz_next_refresh_sec,now_sec+60,memory_order_release);
+    }
+    pthread_mutex_unlock(&kernel_tz_lock);
+}
 static ABI int32_t kernel_gettimezone(GuestTimezone *tz) {
     if (!tz) return ERR(22);
-    time_t now=time(NULL); struct tm local; localtime_r(&now,&local);
-    tz->minuteswest=(int32_t)(-local.tm_gmtoff/60); tz->dsttime=0;
+    struct timeval t;
+    gettimeofday(&t,NULL);
+    const int64_t now_sec=(int64_t)t.tv_sec;
+    const int64_t next=atomic_load_explicit(&kernel_tz_next_refresh_sec,memory_order_acquire);
+    if (__builtin_expect(now_sec>=next || now_sec<next-60,0))
+        refresh_kernel_tz(now_sec);
+    tz->minuteswest=atomic_load_explicit(&kernel_tz_west,memory_order_relaxed);
+    tz->dsttime=0;
     return 0;
 }
 static ABI int32_t posix_gettimeofday(GuestTimeval *tv,GuestTimezone *tz) {
-    struct timeval t;
-    gettimeofday(&t,NULL);
-    if (tv) { tv->sec=t.tv_sec; tv->usec=t.tv_usec; }
+    if (tv) {
+        struct timeval t;
+        gettimeofday(&t,NULL);
+        tv->sec=t.tv_sec; tv->usec=t.tv_usec;
+    }
     if (tz) kernel_gettimezone(tz);
     return 0;
 }
@@ -424,10 +459,35 @@ static const char *wait_kind(int kind) { return kind>=0 && kind<6 ? wait_kinds[k
 typedef struct { _Atomic uint64_t tid, ns[6], longest; uint64_t site[3]; int kind; } FrameWaits;
 static FrameWaits frame_waits[512];
 static _Thread_local FrameWaits *my_frame_waits;
+static _Atomic int long_frames_ms_cached=-1;
+static _Atomic int wait_stats_cached=-1;
+static _Atomic int wait_timing_cached=-1;
 static int long_frames_ms(void) {
-    static int ms=-1;
-    if (ms<0) { const char *s=getenv("BB_LONG_FRAMES"); const int v=s ? atoi(s) : 0; ms=v==1 ? 80 : v>1 ? v : 0; }
+    int ms=atomic_load_explicit(&long_frames_ms_cached,memory_order_relaxed);
+    if (__builtin_expect(ms<0,0)) {
+        const char *s=getenv("BB_LONG_FRAMES");
+        const int v=s ? atoi(s) : 0;
+        ms=v==1 ? 80 : v>1 ? v : 0;
+        atomic_store_explicit(&long_frames_ms_cached,ms,memory_order_relaxed);
+    }
     return ms;
+}
+static int wait_stats_enabled(void) {
+    int enabled=atomic_load_explicit(&wait_stats_cached,memory_order_relaxed);
+    if (__builtin_expect(enabled<0,0)) {
+        const char *on=getenv("BB_WAIT_STATS"), *log=getenv("BB_WAIT_LOG");
+        enabled=(on && on[0]=='1') || (log && *log);
+        atomic_store_explicit(&wait_stats_cached,enabled,memory_order_relaxed);
+    }
+    return enabled;
+}
+int runtime_wait_timing_enabled(void) {
+    int v=atomic_load_explicit(&wait_timing_cached,memory_order_relaxed);
+    if (__builtin_expect(v<0,0)) {
+        v=(long_frames_ms()>0) || wait_stats_enabled();
+        atomic_store_explicit(&wait_timing_cached,v,memory_order_relaxed);
+    }
+    return v;
 }
 static void frame_wait_note(int kind, uint64_t ns) {
     if (!my_frame_waits) {
@@ -505,15 +565,11 @@ void runtime_long_frame(double frame_ms, uint64_t residency_commits) {
 }
 
 void runtime_wait_note(int kind, uint64_t ns) {
+    if (__builtin_expect(!runtime_wait_timing_enabled(),1)) return;
     if (long_frames_ms()>0) frame_wait_note(kind,ns);
     /* Opt-in (BB_WAIT_STATS=1, or BB_WAIT_LOG): the stack scan and the shared table cost 3-10% of
      * the game's worker threads on an iPhone, and the frame statistics are on for every player. */
-    static int enabled=-1;
-    if (enabled<0) {
-        const char *on=getenv("BB_WAIT_STATS"), *log=getenv("BB_WAIT_LOG");
-        enabled=(on && on[0]=='1') || (log && *log);
-    }
-    if (!enabled) return;
+    if (!wait_stats_enabled()) return;
     if (!wait_tid) wait_tid=(int)bb_gettid();
     uint64_t sites[3];
     guest_call_sites(sites);
