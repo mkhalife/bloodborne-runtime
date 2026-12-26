@@ -6,6 +6,7 @@
 void runtime_restart(void) { abort(); }
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -63,6 +64,29 @@ static void lifecycle(void) {
     assert(runtime_sema_waiters(s.handle)==0);
     assert(signal_sem(s.handle,1)==0 && poll_sem(s.handle,1)==0);
     assert(delete_sem(s.handle)==0);
+    /* IDs < SEMA_SLOTS (2048) have generation 0 and must always be rejected with ESRCH. */
+    const uint32_t bad_ids[]={0,1,42,2047};
+    for (size_t i=0;i<sizeof(bad_ids)/sizeof(bad_ids[0]);++i) {
+        int32_t waiters=0;
+        assert((uint32_t)poll_sem(bad_ids[i],1)==0x80020003);
+        assert((uint32_t)wait_sem(bad_ids[i],1,NULL)==0x80020003);
+        assert((uint32_t)signal_sem(bad_ids[i],1)==0x80020003);
+        assert((uint32_t)cancel_sem(bad_ids[i],0,&waiters)==0x80020003);
+        assert((uint32_t)delete_sem(bad_ids[i])==0x80020003);
+    }
+    /* Uncontended fast-path wait/signal/poll + overflow check. */
+    uint32_t fast_id=0;
+    assert(create(&fast_id,"fast",1,10,10,NULL)==0);
+    for (int i=0;i<5000;++i) {
+        assert(wait_sem(fast_id,1,NULL)==0);
+        assert(poll_sem(fast_id,1)==0);
+        assert(signal_sem(fast_id,2)==0);
+    }
+    assert((uint32_t)signal_sem(fast_id,1)==0x80020016);
+    assert((uint32_t)signal_sem(fast_id,INT_MAX)==0x80020016);
+    assert(poll_sem(fast_id,10)==0);
+    assert((uint32_t)poll_sem(fast_id,1)==0x80020010);
+    assert(delete_sem(fast_id)==0);
 }
 typedef struct { uint32_t id; int32_t need,result; uint32_t timeout; } Task;
 static void *waiter(void *p) { Task *t=p; t->result=wait_sem(t->id,t->need,&t->timeout); return NULL; }
@@ -118,6 +142,81 @@ static void cancellation(void) {
     assert(pthread_join(second,NULL)==0 && (uint32_t)b.result==0x8002000d);
     assert((uint32_t)poll_sem(id,1)==0x80020003);
 }
+typedef struct {
+    _Atomic uint32_t id;
+    _Atomic int stop;
+    _Atomic int completed;
+} RaceCtx;
+static void *fast_slow_waiter(void *arg) {
+    RaceCtx *ctx=arg;
+    uint32_t id=atomic_load_explicit(&ctx->id,memory_order_acquire);
+    for (int i=0;i<2000;++i) {
+        uint32_t t=1000000;
+        int32_t r=wait_sem(id,1,&t);
+        assert(r==0);
+    }
+    atomic_fetch_add_explicit(&ctx->completed,1,memory_order_relaxed);
+    return NULL;
+}
+static void *fast_slow_signaler(void *arg) {
+    RaceCtx *ctx=arg;
+    uint32_t id=atomic_load_explicit(&ctx->id,memory_order_acquire);
+    for (int i=0;i<2000;++i) {
+        while (signal_sem(id,1)!=0) { /* retry if temporarily at max */ }
+    }
+    return NULL;
+}
+static void *race_hammer(void *arg) {
+    RaceCtx *ctx=arg;
+    while (!atomic_load_explicit(&ctx->stop,memory_order_acquire)) {
+        uint32_t id=atomic_load_explicit(&ctx->id,memory_order_acquire);
+        if (!id) continue;
+        uint32_t r=(uint32_t)signal_sem(id,1);
+        assert(r==0 || r==0x80020003 || r==0x80020016);
+        r=(uint32_t)poll_sem(id,1);
+        assert(r==0 || r==0x80020003 || r==0x80020010);
+        uint32_t t=2000;
+        r=(uint32_t)wait_sem(id,1,&t);
+        assert(r==0 || r==0x80020003 || r==0x8002000d || r==0x8002003c || r==0x80020055);
+    }
+    return NULL;
+}
+static void fast_slow_stress(void) {
+    /* Concurrent fast/slow handoff: zero lost wakeups. */
+    uint32_t id=0;
+    assert(create(&id,"handoff",1,0,64,NULL)==0);
+    RaceCtx ctx;
+    atomic_init(&ctx.id,id);
+    atomic_init(&ctx.stop,0);
+    atomic_init(&ctx.completed,0);
+    pthread_t w[2],s[2];
+    for (int i=0;i<2;++i) assert(pthread_create(&w[i],NULL,fast_slow_waiter,&ctx)==0);
+    for (int i=0;i<2;++i) assert(pthread_create(&s[i],NULL,fast_slow_signaler,&ctx)==0);
+    for (int i=0;i<2;++i) assert(pthread_join(s[i],NULL)==0);
+    for (int i=0;i<2;++i) assert(pthread_join(w[i],NULL)==0);
+    assert(atomic_load(&ctx.completed)==2);
+    assert((uint32_t)poll_sem(id,1)==0x80020010);
+    assert(delete_sem(id)==0);
+
+    /* sem_cancel / sem_delete racing with concurrent fast-path callers. */
+    atomic_store(&ctx.id,0);
+    pthread_t h[3];
+    for (int i=0;i<3;++i) assert(pthread_create(&h[i],NULL,race_hammer,&ctx)==0);
+    for (int round=0;round<24;++round) {
+        uint32_t rid=0;
+        assert(create(&rid,"race",1,0,4,NULL)==0);
+        atomic_store_explicit(&ctx.id,rid,memory_order_release);
+        const struct timespec nap={0,500000};
+        nanosleep(&nap,NULL);
+        int32_t woken=0;
+        assert(cancel_sem(rid,2,&woken)==0);
+        nanosleep(&nap,NULL);
+        atomic_store_explicit(&ctx.id,0,memory_order_release);
+        assert(delete_sem(rid)==0);
+    }
+    atomic_store_explicit(&ctx.stop,1,memory_order_release);
+    for (int i=0;i<3;++i) assert(pthread_join(h[i],NULL)==0);
+}
 int main(int argc,char **argv) {
     setup();
     if (argc>1 && !strcmp(argv[1],"--priority")) {
@@ -131,7 +230,7 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--concurrency")) concurrency();
     else if (argc>1 && !strcmp(argv[1],"--cancel-delete")) cancellation();
-    else lifecycle();
+    else { lifecycle(); fast_slow_stress(); }
     puts("PASS: semaphore contracts");
     return 0;
 }

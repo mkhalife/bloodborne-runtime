@@ -119,6 +119,7 @@ BB_GAME_DIR=/path/to/your/game bash run.sh
 | `BB_NATIVE_MEMCPY_BLOCKS=0/1` | Replace the game's aligned block memcpy helpers (`0x261af30`, `0x261b0a0`) with host `memmove` plus `runtime_memory_prepare_cpu_write` / `runtime_memory_note_cpu_write` to avoid write-trap faults during streaming (default `1`; `0` leaves them to the game's code) |
 | `BB_MUTEX_FAST_NORMAL=1` | Use `PTHREAD_MUTEX_NORMAL` instead of `PTHREAD_MUTEX_ERRORCHECK` for non-recursive guest mutexes (default 0) |
 | `BB_MUTEX_STATS=1` | Track guest mutex create, lock, and unlock counters (default 0) |
+| `BB_SEMA_STATS=1` | Track guest semaphore acquired, signaled, timed-out, and contended counters (default 0; report prints 0 when off) |
 | `BB_TRACE_SEMA` | When set to any value (including `0`), log blocking guest semaphore waits (off by default) |
 | `BB_METAL_RENDER_WRITES=1` | Metal: declare guest-memory address buffers as writable in render passes as well as compute passes, and disable fenced ordering (default 0) |
 | `BB_DIRECT_SEGMENT=0/1` | With async submit and threaded recording enabled, give host-direct command recording (such as upscaler passes) its own segment from the calling thread's command pool instead of waiting on recording threads (default 1) |
