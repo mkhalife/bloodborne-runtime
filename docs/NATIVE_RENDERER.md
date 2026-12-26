@@ -36,7 +36,7 @@ work is split by the [PS4 layers](https://github.com/bloodborne-native/bloodborn
 | [The renderer](layers/renderer.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Reaches Metal directly, through the render adapter; MoltenVK selectable as a fallback | A Metal System Trace of a frame, which has never been recorded; then working from the engine's own draws |
 | [PS4 GPU commands](layers/gpu-commands.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | All decoded; the engine's draws found, behind `BB_RENDER_BOUNDARY` | Taking draws from the engine |
 | [PS4 user data](layers/user-data.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | The walker runs for players; opt-in `BB_RENDER_BOUNDARY=flat` fills 94.5% of walker-using untessellated vertex/pixel stages in Central Yharnam (M6, `BB_PREP_WORKERS=0`), at +14 to +20 CPU pts | Removing PM4 decoding, then on by default |
-| [Shaders compiled during play](layers/shaders.md) | 97% `███████████████████░` | 292 of 300 shaders from game programs made ahead in one area, tessellation included; the renderer's own at start; opt-in | Geometry stages, the remaining forms, other areas, Vulkan's build path |
+| [Shaders compiled during play](layers/shaders.md) | 97% `███████████████████░` | 292 of 300 shaders from game programs made ahead in one area, tessellation included; 332 of 332 graphics pipelines in the multi-zone seed planned; opt-in | Geometry stages, the remaining forms, other areas, Vulkan's build path |
 | [PS4 textures and memory](layers/textures-memory.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Not started | Tracing where the engine creates and releases textures |
 
 The order of the work: the app's [priorities](https://github.com/bloodborne-native/bloodborne-mac/blob/main/docs/ROADMAP.md#priorities).
@@ -667,8 +667,8 @@ With the setting on, each graphics pipeline a session builds is still noted in t
 records without compiling ahead) and graphics pipelines are added to the next plan; `all` mode
 returns when four new graphics states have been seen, so that what the rules miss is still built.
 `BB_PIPELINE_PLAN_CHECK=<file of noted pipelines>` (with `BB_SHADER_COMPILE=1`) prints how many of
-the graphics pipelines the rules alone plan, then exits: 295 of the
-308 of one Clinic session. Unused colour slots hold stale registers that no backend reads, and the
+the graphics pipelines the rules alone plan, then exits: 332 of the
+332 in the multi-zone `pipelines-seen.bin` seed (2,698,768 planned). Unused colour slots hold stale registers that no backend reads, and the
 check ignores them.
 
 A compute shader's form depends on what each of its bindings holds, and a game's copies, clears and

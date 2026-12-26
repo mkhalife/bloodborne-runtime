@@ -55,9 +55,11 @@ programs were already made (97%): 146 of 149 fragment, 105 of 109 vertex, 34 of 
 made at start, before play. The 8 left read textures of another kind than the step assumes (a 1D
 array, a 3D table) or attributes in other formats.
 
-The step builds 2,407,516 pipelines and none fails (before: 656,734 of 3.3 million failed); every
-planned pipeline has its shaders, and the translator stops on none of the game's programs. Of the
-243 pipelines test sessions noted, tessellated draws included, the rules plan all 243.
+On the 332 graphics pipelines recorded in the multi-zone `pipelines-seen.bin` seed (including
+skinned meshes, `gbuf2` snow, 5-target decals, water passes, `gxrenderershader` screen-quad pairs,
+and `gxffxshader` tessellation), `BB_PIPELINE_PLAN_CHECK` plans all 332 (100%). The full plan has
+not yet been built end-to-end; the last full-plan build result (2,407,516 pipelines, 0 failures)
+is from an earlier revision of the rules.
 
 From empty caches, a first play's worst frame is 561 ms, with 10 frames over 100 ms. That is one run,
 standing still. With no step at all it was 1.9 s; with recorded states it is 258 ms. From empty

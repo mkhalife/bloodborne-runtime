@@ -91,7 +91,9 @@ std::string WideKind(const ScannedShader& pixel) {
 // passes: their targets are among the engine's few formats. Values as GraphicsPipelineKey holds them.
 constexpr u64 Rgba8 = 0x000706050400800a, Bgra8 = 0x000704050600800a, Srgb8 = 0x000706050400824a,
               R11G11B10 = 0x00000605040081c6, Rgba16f = 0x00070605040081cc,
-              Rg16f = 0x00000005040081c5, R32f = 0x00000000040121c4;
+              // Same format, different pixel export: Rg16f exports ABGR_FP16 (4), Rg16fFloat ABGR_32 (9).
+              Rg16f = 0x00000005040081c5, Rg16fFloat = 0x00000005040121c5, R32f = 0x00000000040121c4,
+              R8 = 0x0000000004008001;
 constexpr u32 NoBlend = 0, Additive = 0x60010104, Alpha = 0x60010504;
 constexpr u32 DepthStencil = 0x0f, DepthOnly = 0x0b, DepthNoClamp = 0x09, NoDepth = 0x08;
 constexpr u32 SourceOver = 0x40000504, SourceAdd = 0x40000104, SourceOverColour = 0x40000508;
@@ -142,7 +144,7 @@ std::string MakeState(std::span<const u64> colours, u32 blend, u32 write_mask, u
     for (u32 i = 0; i < colours.size(); ++i) {
         std::memcpy(bytes + offsetof(GraphicsPipelineKey, blend_controls) + i * 4, &blend, 4);
         std::memcpy(bytes + offsetof(GraphicsPipelineKey, write_masks) + i * 4, &write_mask, 4);
-        key.color_samples[i] = 1;
+        key.color_samples[i] = colours[i] != 0 ? 1 : 0;
     }
     const u32 mask = count == 8 ? ~0u : (1u << (count * 4)) - 1;
     std::memcpy(bytes + offsetof(GraphicsPipelineKey, cb_shader_mask), &mask, 4);
@@ -193,18 +195,26 @@ void ModelStates(std::string_view pass, u32 targets, std::set<std::string>& out)
         for (const u32 z : {DepthStencil, DepthOnly, DepthNoClamp}) {
             out.insert(MakeState({}, NoBlend, 0, z, TriangleList));
         }
+        if (pass == "watdpt") {
+            const std::array colours{Rgba16f};
+            out.insert(MakeState(colours, 0x60000504, 0xf, DepthStencil, TriangleList)); // alpha blend, no alpha-to-coverage
+        }
     } else if (pass.starts_with("gbuf")) {
         constexpr std::array colours{Rgba8, Rgba8, Srgb8, Rgba8, R11G11B10, Rgba16f, Rgba16f};
         const std::span used{colours.data(), std::min<size_t>(targets, colours.size())};
         if (pass.starts_with("gbuf2")) {
-            // Gbuf2 (group 4): the first target is never written, the others RGB when blended.
+            // Gbuf2 (group 4): target 0 is never written; RefreshGraphicsKey zeroes its format,
+            // blend and sample count when write_mask is 0.
+            std::vector<u64> target_formats(used.begin(), used.end());
             std::vector<u32> blends(used.size()), masks(used.size(), 0xf);
+            target_formats[0] = 0;
             masks[0] = 0;
             out.insert(MakeStatePerTarget(used, blends, masks, DepthStencil, TriangleList));
+            out.insert(MakeStatePerTarget(target_formats, blends, masks, DepthStencil, TriangleList));
             for (const u32 mode : BlendModes) {
-                std::fill(blends.begin(), blends.end(), mode);
+                std::fill(blends.begin() + 1, blends.end(), mode);
                 std::fill(masks.begin() + 1, masks.end(), 0x7);
-                out.insert(MakeStatePerTarget(used, blends, masks, DepthStencil, TriangleList));
+                out.insert(MakeStatePerTarget(target_formats, blends, masks, DepthStencil, TriangleList));
             }
         } else {
             // Gbuf (group 3): opaque writes everything, blended modes RGB only.
@@ -241,7 +251,7 @@ void FixedStates(const ScannedShader& pixel, std::set<std::string>& out) {
     for (u32 colour = pixel.colour; colour != 0; colour >>= 4) {
         targets += (colour & 0xf) != 0;
     }
-    static constexpr std::array one{Rgba8, Bgra8, Rgba16f, R11G11B10, Rg16f, R32f, Srgb8};
+    static constexpr std::array one{Rgba8, Bgra8, Rgba16f, R11G11B10, Rg16f, Rg16fFloat, R32f, Srgb8, R8};
     for (const u32 topology : {TriangleStrip, RectList, StripNoClip, ListNoClip}) {
         for (const u32 z : {NoDepth, DepthStencil}) {
             out.insert(MakeState({}, NoBlend, 0, z, topology));
@@ -259,14 +269,22 @@ void FixedStates(const ScannedShader& pixel, std::set<std::string>& out) {
                     }
                 }
             } else if (targets == 2) {
-                const std::array same{R11G11B10, R11G11B10}, hdr{Rgba16f, Rgba16f};
+                const std::array same{R11G11B10, R11G11B10}, hdr{Rgba16f, Rgba16f}, ldr{Rgba8, Rgba8};
                 for (const u32 blend : {NoBlend, Additive}) {
                     out.insert(MakeState(same, blend, 0xf, z, topology));
                     out.insert(MakeState(hdr, blend, 0xf, z, topology));
                 }
                 out.insert(MakeState(same, NoBlend, 0x7, z, topology));
+                out.insert(MakeState(ldr, NoBlend, 0xf, z, topology));
             }
         }
+    }
+    if (pixel.bundle == "gxdecal" && targets == 5) {
+        // 5-target G-buffer decal pass (alpha-blended colour/normal/roughness; RGB/RG write masks).
+        const std::array colours{Rgba16f, Rgba8, Srgb8, Rgba8, R11G11B10};
+        const std::array blends{0x61000504u, 0x61000504u, 0x61000501u, 0x61000504u, 0x61000504u};
+        const std::array masks{7u, 3u, 7u, 7u, 7u};
+        out.insert(MakeStatePerTarget(colours, blends, masks, DepthStencil, TriangleStrip));
     }
 }
 
@@ -326,16 +344,24 @@ void EffectStates(std::set<std::string>& out) {
 
 /// The particle and effect bundle: blended over the scene, or one of two targets.
 void ParticleStates(std::set<std::string>& out) {
+    constexpr u32 Subtract = BlendModes[3];
     for (const u32 topology : {TriangleList, TriangleStrip}) {
         for (const u32 z : {DepthStencil, NoDepth}) {
-            for (const u32 blend : {NoBlend, Additive, Alpha}) {
+            for (const u32 blend : {NoBlend, Additive, Alpha, Subtract}) {
                 for (const u64 colour : {Rgba16f, Rgba8}) {
+                    if (blend == Subtract && colour != Rgba16f) {
+                        continue;
+                    }
                     const std::array colours{colour};
                     out.insert(MakeState(colours, blend, 0xf, z, topology));
                 }
-                const std::array two{Rgba16f, Rgba16f};
-                out.insert(MakeState(two, blend, 0xf, z, topology));
+                if (blend != Subtract) {
+                    const std::array two{Rgba16f, Rgba16f};
+                    out.insert(MakeState(two, blend, 0xf, z, topology));
+                }
             }
+            const std::array rg{Rg16f};
+            out.insert(MakeState(rg, Additive, 0xf, z, topology));
         }
     }
 }
@@ -381,9 +407,10 @@ void ModelPairs(const ShaderScan& scan, std::set<std::pair<u64, u64>>& pairs) {
     }
 }
 
-/// The other pairs: within a bundle, or among the executable's, a vertex shader that exports what
-/// the pixel shader reads. Bundles of full-screen and interface passes, and the YEBIS effects
-/// (the executable's programs before `engine_programs`), also pair on a subset.
+/// The other pairs: within a bundle (plus gxrenderershader against gxposteffect's screen quad),
+/// or among the executable's, a vertex shader that exports what the pixel shader reads. Bundles
+/// of full-screen and interface passes, and the YEBIS effects (the executable's programs before
+/// `engine_programs`), also pair on a subset.
 void ExportPairs(const ShaderScan& scan, size_t engine_programs, std::set<std::pair<u64, u64>>& pairs) {
     using Set = std::set<u8>;
     std::map<std::pair<std::string, Set>, std::vector<u64>> exact;
@@ -443,6 +470,17 @@ void ExportPairs(const ShaderScan& scan, size_t engine_programs, std::set<std::p
                     pairs.insert({vertex->hash, shader.hash});
                 }
             }
+            if (group == "gxrenderershader") {
+                for (const auto* vertex : vertex_by_group["gxposteffect"]) {
+                    if (vertex->name != "screenspacequadshader.vpo") {
+                        continue;
+                    }
+                    const Set exports(vertex->exports.begin(), vertex->exports.end());
+                    if (std::includes(exports.begin(), exports.end(), inputs.begin(), inputs.end())) {
+                        pairs.insert({vertex->hash, shader.hash});
+                    }
+                }
+            }
         }
     }
 }
@@ -469,8 +507,8 @@ struct FormatTable {
                 by_size[size][fmt::format("{}", format)] += weight--;
             }
         };
-        constexpr u32 Bytes4 = 37, Packed = 41, Half2 = 82, Half4 = 96, Float2 = 103, Float3 = 106,
-                      Float4 = 109;
+        constexpr u32 Bytes4 = 37, Packed = 41, Half2 = 82, Ushort4 = 95, Half4 = 96, Float2 = 103,
+                      Float3 = 106, Float4 = 109;
         sized(1, {100, Packed, 14});
         sized(2, {Float2, Half4, Half2});
         sized(3, {Float3, Float2, Float4, Packed, Bytes4});
@@ -482,7 +520,7 @@ struct FormatTable {
         rule("TANGENT", 3, {Packed});
         rule("TANGENT", 4, {Packed});
         rule("BINORMAL", 1, {Packed});
-        rule("BLENDINDICES", 4, {Packed});
+        rule("BLENDINDICES", 4, {Packed, Ushort4});
         rule("BLENDWEIGHT", 4, {Bytes4});
         rule("COLOR", 3, {Bytes4});
         rule("COLOR", 4, {Bytes4});
@@ -542,9 +580,10 @@ struct FormatTable {
             }
             if (known) {
                 add(named);
-                // Meshes differ most in their texture coordinates and position.
+                // Meshes differ most in their texture coordinates, position, and blend indices.
                 for (size_t i = 0; i < count; ++i) {
                     if (vertex.semantics[i] != "TEXCOORD" && vertex.semantics[i] != "POSITION" &&
+                        vertex.semantics[i] != "BLENDINDICES" &&
                         vertex.semantics[i] != "pos" && vertex.semantics[i] != "vbatch") {
                         continue;
                     }
@@ -560,6 +599,24 @@ struct FormatTable {
                             }
                         }
                         add(std::move(other));
+                    }
+                }
+                // Extra Sint8x4 (42) TEXCOORD variant kept separate so existing rank lists stay intact;
+                // replace only the last 3/4-component TEXCOORD so earlier ones keep Half4/Bytes4.
+                constexpr u32 Sint8x4 = 42;
+                size_t last_tex = count;
+                for (size_t i = 0; i < count; ++i) {
+                    if (vertex.semantics[i] == "TEXCOORD" &&
+                        (vertex.attribute_sizes[i] == 3 || vertex.attribute_sizes[i] == 4)) {
+                        last_tex = i;
+                    }
+                }
+                if (last_tex < count) {
+                    const size_t base_count = out.size();
+                    for (size_t idx = 0; idx < base_count; ++idx) {
+                        Formats variant = out[idx];
+                        variant[last_tex] = Sint8x4;
+                        add(std::move(variant));
                     }
                 }
                 return out;
@@ -635,7 +692,7 @@ const std::map<std::string, Formats, std::less<>>& EngineLayouts() {
         {"gxffxsoftmultitexture", {Float3, Bytes4, Float4, Float2, Float2}},
         {"gxffxsofttexture", {Float3, Bytes4, Bytes4, Bytes4, Bytes4, Float2, Float1, Float1, Float2, Float1}},
         {"gxffxtessellatebumptexture", {Float3, Bytes4, Float4, Unorm16x4, Float2, Float4, Float4, Float4}},
-        {"gxffxtessellatemultitexture", {Float3, Bytes4, Float4, Float4, Float4, Float2, Float4, Float4, Float4}},
+        {"gxffxtessellatemultitexture", {Float3, Bytes4, Float4, Float4, Float4, Float4, Float4, Float4}},
         {"gxffxtessellatepointsprite", {Float4, Bytes4}},
         {"gxffxtessellatequadlinecoloronly", {Float3, Bytes4, Float3, Bytes4, Float3}},
         {"gxffxtessellatesoftbumptexture", {Float3, Bytes4, Float4, Unorm16x4, Float2, Float4, Float4, Float4}},
@@ -994,7 +1051,8 @@ std::vector<AheadPipeline> PlanPipelines(const ShaderScan& scan, std::span<const
         } else {
             for (const auto& shader : scan.shaders) {
                 if (shader.kind == 2 && shader.bundle == domain->second->bundle &&
-                    shader.pixel_inputs.size() == exports.size() && reads_exports(shader)) {
+                    (shader.bundle == "gxffxshader" || shader.pixel_inputs.size() == exports.size()) &&
+                    reads_exports(shader)) {
                     pixels.push_back(&shader);
                 }
             }
@@ -1137,10 +1195,15 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
         u32 topology = 0, z = 0;
         std::memcpy(&z, reinterpret_cast<const char*>(&key) + sizeof(key) - 8, 4);
         std::memcpy(&topology, reinterpret_cast<const char*>(&key) + sizeof(key) - 4, 4);
-        const char* why = !planned_pairs.contains({pipeline.vertex, pipeline.pixel}) ? "pair not planned"
-                          : planned_states.contains({pipeline.vertex, pipeline.pixel, StateOf(key)})
-                              ? "state planned, vertex formats differ"
-                              : "pair planned, state not";
+        enum class MissReason { Pair, Formats, State };
+        const MissReason reason = !planned_pairs.contains({pipeline.vertex, pipeline.pixel})
+                                      ? MissReason::Pair
+                                  : planned_states.contains({pipeline.vertex, pipeline.pixel, StateOf(key)})
+                                      ? MissReason::Formats
+                                      : MissReason::State;
+        const char* why = reason == MissReason::Pair      ? "pair not planned"
+                          : reason == MissReason::Formats ? "state planned, vertex formats differ"
+                                                          : "pair planned, state not";
         std::string formats;
         for (const auto format : key.vertex_buffer_formats) {
             if (u32(format) == 0) {
@@ -1151,6 +1214,18 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
         std::printf("Plan check: missed %s + %s: %s; z %x topology %x%s; vertex formats%s\n",
                     name(pipeline.vertex).c_str(), name(pipeline.pixel).c_str(), why, z, topology,
                     targets.c_str(), formats.c_str());
+        if (reason == MissReason::Formats) {
+            if (const auto vertex = by_hash.find(pipeline.vertex); vertex != by_hash.end()) {
+                std::string attrs;
+                for (size_t i = 0; i < vertex->second->attribute_sizes.size(); ++i) {
+                    attrs += fmt::format(" {}{}", vertex->second->attribute_sizes[i],
+                                         i < vertex->second->semantics.size()
+                                             ? ":" + vertex->second->semantics[i]
+                                             : "");
+                }
+                std::printf("Plan check:   vertex attributes%s\n", attrs.c_str());
+            }
+        }
         if (!planned_pairs.contains({pipeline.vertex, pipeline.pixel})) {
             const auto list = [](std::span<const u8> values) {
                 std::string text;
