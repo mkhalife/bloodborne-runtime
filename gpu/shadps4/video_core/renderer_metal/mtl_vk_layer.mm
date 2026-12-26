@@ -269,6 +269,7 @@ void OwnBuffer(VkCommandBuffer cb) {
     o->cmd.label = @"bbport Metal path";
     std::scoped_lock lock{owned_mutex};
     if (auto it = owned.find(cb); it != owned.end()) {
+        MetalFrame::ReleaseOwnedState(*it->second);
         delete it->second; // begun again without a submit (reset)
         it->second = o;
     } else {
@@ -314,6 +315,7 @@ bool IsOurPool(VkCommandPool pool) {
 void DropOwned(VkCommandBuffer cb) {
     std::scoped_lock lock{owned_mutex};
     if (auto it = owned.find(cb); it != owned.end()) {
+        MetalFrame::ReleaseOwnedState(*it->second);
         delete it->second;
         owned.erase(it);
         owned_count.store(unsigned(owned.size()), std::memory_order_release);
@@ -460,6 +462,7 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
             std::printf("Metal layer: %llu command buffers encoded in Metal (this one: %u commands)\n",
                         n, o->commands);
         }
+        MetalFrame::ReleaseOwnedState(*o);
         delete o;
     }
 }

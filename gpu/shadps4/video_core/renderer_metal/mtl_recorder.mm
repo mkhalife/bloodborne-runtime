@@ -8,6 +8,7 @@
 
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_recorder.h"
+#include "video_core/renderer_metal/mtl_shadow.h"
 #include "video_core/renderer_metal/mtl_vk_layer.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -144,6 +145,516 @@ VkPipeline AsPipeline(u64 native) {
     return reinterpret_cast<VkPipeline>(native);
 }
 
+namespace {
+struct PassDiag {
+    bool in_pass = false;
+    bool saw_normal = false;
+    bool saw_barrier = false;
+    bool saw_dispatch = false;
+    bool saw_transfer = false;
+    bool saw_indirect = false;
+    bool saw_geom = false;
+    bool saw_tess = false;
+    u64 passes = 0, passes_with_tess = 0;
+    u64 tess_draws = 0, tess_clean = 0, tess_after_normal = 0;
+    u64 tess_after_barrier = 0, tess_after_dispatch = 0, tess_after_transfer = 0;
+    u64 tess_after_indirect = 0, tess_after_geom = 0;
+    u64 barriers_in_pass = 0, dispatches_in_pass = 0, transfers_in_pass = 0;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+};
+PassDiag g_pass_diag;
+
+inline bool TessDiagOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_TESS_DIAG");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+void PassDiagReport() {
+    if (!TessDiagOn()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_pass_diag.since < std::chrono::seconds(5)) return;
+    const double s = std::chrono::duration<double>(now - g_pass_diag.since).count();
+    g_pass_diag.since = now;
+    std::printf("[PassDiag] /s: passes %.1f (with_tess %.1f), tess %.1f (clean %.1f "
+                "after_norm %.1f after_bar %.1f after_disp %.1f after_xfer %.1f after_ind %.1f "
+                "after_geo %.1f), in_pass: bar %.1f disp %.1f xfer %.1f\n",
+                g_pass_diag.passes / s, g_pass_diag.passes_with_tess / s,
+                g_pass_diag.tess_draws / s, g_pass_diag.tess_clean / s,
+                g_pass_diag.tess_after_normal / s, g_pass_diag.tess_after_barrier / s,
+                g_pass_diag.tess_after_dispatch / s, g_pass_diag.tess_after_transfer / s,
+                g_pass_diag.tess_after_indirect / s, g_pass_diag.tess_after_geom / s,
+                g_pass_diag.barriers_in_pass / s, g_pass_diag.dispatches_in_pass / s,
+                g_pass_diag.transfers_in_pass / s);
+    g_pass_diag.passes = g_pass_diag.passes_with_tess = 0;
+    g_pass_diag.tess_draws = g_pass_diag.tess_clean = g_pass_diag.tess_after_normal = 0;
+    g_pass_diag.tess_after_barrier = g_pass_diag.tess_after_dispatch = 0;
+    g_pass_diag.tess_after_transfer = g_pass_diag.tess_after_indirect = g_pass_diag.tess_after_geom = 0;
+    g_pass_diag.barriers_in_pass = g_pass_diag.dispatches_in_pass = g_pass_diag.transfers_in_pass = 0;
+}
+
+bool HoistTessEnabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_HOIST_TESS");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+bool HoistTessAllPasses() {
+    static const bool all = [] {
+        const char* env = std::getenv("BB_HOIST_TESS_ALL");
+        return env && env[0] == '1';
+    }();
+    return all;
+}
+
+/// Compact pass-shape signature (resolution + attachment formats + count). Only pass shapes
+/// previously observed to contain a tessellated draw enter the defer/hoist path.
+u64 PassShapeKey(const MetalFrame::Owned& o) {
+    u64 h = (u64(o.target_width) << 32) | u64(o.target_height);
+    h ^= 0x9e3779b97f4a7c15ull;
+    MTLRenderPassDescriptor* rp = o.pass;
+    if (rp) {
+        u64 fmts = 0;
+        for (u32 i = 0; i < 8; ++i) {
+            id<MTLTexture> tex = rp.colorAttachments[i].texture;
+            if (tex) {
+                fmts = fmts * 1315423911ull + u64(tex.pixelFormat) + (u64(i + 1) << 16);
+            }
+        }
+        if (id<MTLTexture> dtex = rp.depthAttachment.texture) {
+            fmts ^= (u64(dtex.pixelFormat) * 0xbf58476d1ce4e5b9ull);
+        }
+        h ^= fmts;
+    }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    return h ? h : 1;
+}
+
+constexpr size_t kTessShapeSlots = 64;
+std::array<std::atomic<u64>, kTessShapeSlots> g_tess_shapes{};
+
+bool IsKnownTessPassShape(const MetalFrame::Owned& o) {
+    if (HoistTessAllPasses()) {
+        return true;
+    }
+    const u64 key = PassShapeKey(o);
+    const size_t start = size_t(key) & (kTessShapeSlots - 1);
+    for (size_t i = 0; i < kTessShapeSlots; ++i) {
+        const u64 slot = g_tess_shapes[(start + i) & (kTessShapeSlots - 1)].load(
+            std::memory_order_relaxed);
+        if (slot == key) {
+            return true;
+        }
+        if (slot == 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+void RecordTessPassShape(const MetalFrame::Owned& o) {
+    if (!HoistTessEnabled() || !o.pass) {
+        return;
+    }
+    const u64 key = PassShapeKey(o);
+    const size_t start = size_t(key) & (kTessShapeSlots - 1);
+    for (size_t i = 0; i < kTessShapeSlots; ++i) {
+        auto& slot = g_tess_shapes[(start + i) & (kTessShapeSlots - 1)];
+        const u64 cur = slot.load(std::memory_order_relaxed);
+        if (cur == key) {
+            return;
+        }
+        if (cur == 0) {
+            u64 expected = 0;
+            slot.compare_exchange_strong(expected, key, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+struct HoistStats {
+    std::atomic<u64> passes_deferred{}, passes_with_hoist{}, flushes{};
+    std::atomic<u64> replay_draws{}, replay_tess{}, fallback_tess{};
+    std::atomic<u64> block_barrier{}, block_dispatch{}, block_xfer{}, block_indirect{},
+        block_geom{}, block_other{};
+    std::atomic<u64> skip_no_tess_passes{};
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    std::mutex mu;
+};
+HoistStats g_hoist_stats;
+
+void MaybeReportHoistStats() {
+    if (!TessDiagOn()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_hoist_stats.since < std::chrono::seconds(5)) return;
+    std::unique_lock lk{g_hoist_stats.mu, std::try_to_lock};
+    if (!lk || now - g_hoist_stats.since < std::chrono::seconds(5)) return;
+    const double s = std::chrono::duration<double>(now - g_hoist_stats.since).count();
+    g_hoist_stats.since = now;
+    std::printf("[TessHoist] /s: enabled=%d deferred_passes %.1f (with_hoist %.1f), flushes %.1f, "
+                "replay_draws %.1f, replay_tess %.1f, fallback_tess %.1f, "
+                "blocks(bar:%.1f disp:%.1f xfer:%.1f ind:%.1f geo:%.1f oth:%.1f)\n",
+                HoistTessEnabled() ? 1 : 0,
+                g_hoist_stats.passes_deferred.exchange(0) / s,
+                g_hoist_stats.passes_with_hoist.exchange(0) / s,
+                g_hoist_stats.flushes.exchange(0) / s,
+                g_hoist_stats.replay_draws.exchange(0) / s,
+                g_hoist_stats.replay_tess.exchange(0) / s,
+                g_hoist_stats.fallback_tess.exchange(0) / s,
+                g_hoist_stats.block_barrier.exchange(0) / s,
+                g_hoist_stats.block_dispatch.exchange(0) / s,
+                g_hoist_stats.block_xfer.exchange(0) / s,
+                g_hoist_stats.block_indirect.exchange(0) / s,
+                g_hoist_stats.block_geom.exchange(0) / s,
+                g_hoist_stats.block_other.exchange(0) / s);
+}
+
+struct DeferPass {
+    enum class OpKind : u8 {
+        BindPipeline,
+        PushConstants,
+        PushDescriptors,
+        BindVertexBuffers,
+        BindIndexBuffer,
+        DrawState,
+        Draw,
+        DrawIndexed,
+        HoistedTessDraw,
+    };
+    struct Op {
+        OpKind kind;
+        u32 a{}, b{}, c{}, d{};
+        s32 e{};
+    };
+    struct SavedPipeline {
+        std::shared_ptr<const MetalShadow::GraphicsEntry> graphics;
+        VkPipeline handle{VK_NULL_HANDLE};
+        u64 gen{~0ull};
+    };
+    struct SavedIndex {
+        id<MTLBuffer> buffer;
+        u64 offset{};
+        VkIndexType type{VK_INDEX_TYPE_UINT16};
+    };
+    struct SavedDrawState {
+        DrawStateDelta delta;
+        u32 vp_start{}, vp_count{};
+        u32 sc_start{}, sc_count{};
+    };
+    struct StartSnap {
+        std::shared_ptr<const MetalShadow::GraphicsEntry> graphics;
+        VkPipeline last_graphics_handle{VK_NULL_HANDLE};
+        u64 last_graphics_gen{~0ull};
+        bool graphics_bound{};
+        std::array<u8, 256> push{};
+        MetalFrame::BindingMap bindings;
+        std::array<MetalFrame::Owned::VertexBuffer, 32> vertex_buffers{};
+        id<MTLBuffer> index_buffer;
+        u64 index_offset{};
+        VkIndexType index_type{VK_INDEX_TYPE_UINT16};
+        std::vector<VkViewport> viewports;
+        std::vector<VkRect2D> scissors;
+        VkCullModeFlags cull_mode{};
+        VkFrontFace front_face{};
+        bool depth_test{}, depth_write{}, stencil_test{}, depth_bias_enable{}, rasterizer_discard{};
+        VkCompareOp depth_compare{};
+        MetalFrame::Owned::Face front, back;
+        float depth_bias[3]{};
+        float blend_constants[4]{};
+        bool last_draw_tess{};
+    };
+
+    bool active = false;
+    bool blocked = false;
+    bool has_tess = false;
+    StartSnap start;
+    std::vector<Op> ops;
+    std::vector<SavedPipeline> pipelines;
+    std::vector<u8> push_bytes;
+    std::vector<std::pair<u32, MetalFrame::BindingElements>> desc_writes;
+    std::vector<MetalFrame::Owned::VertexBuffer> vbs;
+    std::vector<SavedIndex> ibs;
+    std::vector<SavedDrawState> states;
+    std::vector<Backend::Viewport> viewports;
+    std::vector<Backend::Rect2D> scissors;
+    std::vector<MetalFrame::HoistedTessSlice> tess_slices;
+
+    void Clear() {
+        has_tess = false;
+        ops.clear();
+        pipelines.clear();
+        push_bytes.clear();
+        desc_writes.clear();
+        vbs.clear();
+        ibs.clear();
+        states.clear();
+        viewports.clear();
+        scissors.clear();
+        tess_slices.clear();
+        start = {};
+    }
+
+    void CaptureStart(const MetalFrame::Owned& o) {
+        start.graphics = o.graphics;
+        start.last_graphics_handle = o.last_graphics_handle;
+        start.last_graphics_gen = o.last_graphics_gen;
+        start.graphics_bound = o.graphics_bound;
+        start.push = o.push;
+        start.bindings = o.graphics_bindings;
+        start.vertex_buffers = o.vertex_buffers;
+        start.index_buffer = o.index_buffer;
+        start.index_offset = o.index_offset;
+        start.index_type = o.index_type;
+        start.viewports = o.viewports;
+        start.scissors = o.scissors;
+        start.cull_mode = o.cull_mode;
+        start.front_face = o.front_face;
+        start.depth_test = o.depth_test;
+        start.depth_write = o.depth_write;
+        start.stencil_test = o.stencil_test;
+        start.depth_bias_enable = o.depth_bias_enable;
+        start.rasterizer_discard = o.rasterizer_discard;
+        start.depth_compare = o.depth_compare;
+        start.front = o.front;
+        start.back = o.back;
+        std::copy_n(o.depth_bias, 3, start.depth_bias);
+        std::copy_n(o.blend_constants, 4, start.blend_constants);
+        start.last_draw_tess = o.last_draw_tess;
+    }
+
+    void RestoreStart(MetalFrame::Owned& o) {
+        o.graphics = std::move(start.graphics);
+        o.last_graphics_handle = start.last_graphics_handle;
+        o.last_graphics_gen = start.last_graphics_gen;
+        o.graphics_bound = start.graphics_bound;
+        o.push = start.push;
+        o.graphics_bindings = std::move(start.bindings);
+        o.vertex_buffers = std::move(start.vertex_buffers);
+        o.index_buffer = start.index_buffer;
+        o.index_offset = start.index_offset;
+        o.index_type = start.index_type;
+        o.viewports = std::move(start.viewports);
+        o.scissors = std::move(start.scissors);
+        o.cull_mode = start.cull_mode;
+        o.front_face = start.front_face;
+        o.depth_test = start.depth_test;
+        o.depth_write = start.depth_write;
+        o.stencil_test = start.stencil_test;
+        o.depth_bias_enable = start.depth_bias_enable;
+        o.rasterizer_discard = start.rasterizer_discard;
+        o.depth_compare = start.depth_compare;
+        o.front = start.front;
+        o.back = start.back;
+        std::copy_n(start.depth_bias, 3, o.depth_bias);
+        std::copy_n(start.blend_constants, 4, o.blend_constants);
+        o.last_draw_tess = start.last_draw_tess;
+        o.viewports_dirty = true;
+        o.scissors_dirty = true;
+        o.last_scissor_empty = false;
+        o.cache.vs_push_dirty = true;
+        o.cache.fs_push_dirty = true;
+    }
+};
+
+std::mutex g_defer_mu;
+std::unordered_map<MetalFrame::Owned*, DeferPass> g_defer_map;
+std::atomic<u32> g_active_defers{0};
+
+DeferPass* FindDefer(MetalFrame::Owned& o) {
+    if (g_active_defers.load(std::memory_order_relaxed) == 0) {
+        return nullptr;
+    }
+    std::scoped_lock lk{g_defer_mu};
+    auto it = g_defer_map.find(&o);
+    return it == g_defer_map.end() ? nullptr : &it->second;
+}
+
+void BeginDefer(MetalFrame::Owned& o) {
+    if (!HoistTessEnabled() || !o.pass || o.render || !IsKnownTessPassShape(o)) {
+        return;
+    }
+    std::scoped_lock lk{g_defer_mu};
+    DeferPass& d = g_defer_map[&o];
+    const bool was_active = d.active;
+    d.Clear();
+    d.active = true;
+    d.blocked = false;
+    if (!was_active) {
+        g_active_defers.fetch_add(1, std::memory_order_relaxed);
+    }
+    d.CaptureStart(o);
+    ++g_hoist_stats.passes_deferred;
+}
+
+enum class FlushReason : u8 { EndPass, Barrier, Dispatch, Transfer, Indirect, Geometry, Other };
+
+void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of_pass) {
+    if (g_active_defers.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    DeferPass local;
+    {
+        std::scoped_lock lk{g_defer_mu};
+        auto it = g_defer_map.find(&o);
+        if (it == g_defer_map.end()) {
+            return;
+        }
+        DeferPass& d = it->second;
+        if (block_rest_of_pass) {
+            d.blocked = true;
+        }
+        if (!d.active) {
+            return;
+        }
+        d.active = false;
+        g_active_defers.fetch_sub(1, std::memory_order_relaxed);
+        // Swap out vectors so replay never holds g_defer_mu and keeps capacity.
+        local = std::move(d);
+        d.Clear();
+    }
+    ++g_hoist_stats.flushes;
+    if (local.has_tess) {
+        ++g_hoist_stats.passes_with_hoist;
+    } else if (block_rest_of_pass) {
+        switch (reason) {
+        case FlushReason::Barrier: ++g_hoist_stats.block_barrier; break;
+        case FlushReason::Dispatch: ++g_hoist_stats.block_dispatch; break;
+        case FlushReason::Transfer: ++g_hoist_stats.block_xfer; break;
+        case FlushReason::Indirect: ++g_hoist_stats.block_indirect; break;
+        case FlushReason::Geometry: ++g_hoist_stats.block_geom; break;
+        case FlushReason::Other: ++g_hoist_stats.block_other; break;
+        case FlushReason::EndPass: break;
+        }
+    }
+    if (!local.ops.empty()) {
+        local.RestoreStart(o);
+        std::vector<MetalFrame::HoistedTessSlice> tmp_slices;
+        for (const DeferPass::Op& op : local.ops) {
+            switch (op.kind) {
+            case DeferPass::OpKind::BindPipeline: {
+                auto& sp = local.pipelines[op.a];
+                o.graphics = std::move(sp.graphics);
+                o.last_graphics_handle = sp.handle;
+                o.last_graphics_gen = sp.gen;
+                o.graphics_bound = true;
+                break;
+            }
+            case DeferPass::OpKind::PushConstants: {
+                MetalFrame::PushConstants(o, op.a, op.b, local.push_bytes.data() + op.c);
+                break;
+            }
+            case DeferPass::OpKind::PushDescriptors: {
+                for (u32 i = 0; i < op.b; ++i) {
+                    auto& dw = local.desc_writes[op.a + i];
+                    o.graphics_bindings[dw.first].elements = std::move(dw.second);
+                }
+                break;
+            }
+            case DeferPass::OpKind::BindVertexBuffers: {
+                for (u32 i = 0; i < op.b && op.a + i < o.vertex_buffers.size(); ++i) {
+                    o.vertex_buffers[op.a + i] = std::move(local.vbs[op.c + i]);
+                }
+                break;
+            }
+            case DeferPass::OpKind::BindIndexBuffer: {
+                auto& ib = local.ibs[op.a];
+                o.index_buffer = ib.buffer;
+                o.index_offset = ib.offset;
+                o.index_type = ib.type;
+                break;
+            }
+            case DeferPass::OpKind::DrawState: {
+                auto& st = local.states[op.a];
+                DrawStateDelta delta = st.delta;
+                if (st.vp_count) {
+                    delta.viewports = local.viewports.data() + st.vp_start;
+                }
+                if (st.sc_count) {
+                    delta.scissors = local.scissors.data() + st.sc_start;
+                }
+                Apply(o, delta);
+                break;
+            }
+            case DeferPass::OpKind::Draw: {
+                MetalFrame::Draw(o, op.a, op.b, op.c, op.d);
+                ++g_hoist_stats.replay_draws;
+                break;
+            }
+            case DeferPass::OpKind::DrawIndexed: {
+                MetalFrame::DrawIndexed(o, op.a, op.b, op.c, op.e, op.d);
+                ++g_hoist_stats.replay_draws;
+                break;
+            }
+            case DeferPass::OpKind::HoistedTessDraw: {
+                tmp_slices.clear();
+                for (u32 i = 0; i < op.b; ++i) {
+                    tmp_slices.push_back(std::move(local.tess_slices[op.a + i]));
+                }
+                MetalFrame::EmitHoistedTessSlices(o, tmp_slices);
+                ++g_hoist_stats.replay_tess;
+                break;
+            }
+            }
+        }
+    }
+    // Hand vector capacities back for reuse (zero heap churn across passes).
+    {
+        std::scoped_lock lk{g_defer_mu};
+        auto it = g_defer_map.find(&o);
+        if (it != g_defer_map.end() && !it->second.active) {
+            const bool keep_blocked = it->second.blocked;
+            local.Clear();
+            it->second = std::move(local);
+            it->second.active = false;
+            it->second.blocked = keep_blocked;
+        }
+    }
+    MaybeReportHoistStats();
+}
+
+void RecordDeferPipelineIfChanged(DeferPass& d, MetalFrame::Owned& o,
+                                  VkPipeline prev_handle, u64 prev_gen) {
+    if (o.last_graphics_handle != prev_handle || o.last_graphics_gen != prev_gen) {
+        const u32 idx = u32(d.pipelines.size());
+        d.pipelines.push_back({o.graphics, o.last_graphics_handle, o.last_graphics_gen});
+        d.ops.push_back({DeferPass::OpKind::BindPipeline, idx});
+    }
+}
+
+void PassDiagOnDraw(const MetalFrame::Owned& o, bool indirect) {
+    if (!TessDiagOn() || !g_pass_diag.in_pass) return;
+    if (indirect) {
+        g_pass_diag.saw_indirect = true;
+        return;
+    }
+    if (o.graphics && o.graphics->geometry) {
+        g_pass_diag.saw_geom = true;
+        return;
+    }
+    if (o.graphics && o.graphics->tess) {
+        ++g_pass_diag.tess_draws;
+        g_pass_diag.saw_tess = true;
+        if (g_pass_diag.saw_barrier) ++g_pass_diag.tess_after_barrier;
+        else if (g_pass_diag.saw_dispatch) ++g_pass_diag.tess_after_dispatch;
+        else if (g_pass_diag.saw_transfer) ++g_pass_diag.tess_after_transfer;
+        else if (g_pass_diag.saw_indirect) ++g_pass_diag.tess_after_indirect;
+        else if (g_pass_diag.saw_geom) ++g_pass_diag.tess_after_geom;
+        else {
+            ++g_pass_diag.tess_clean;
+            if (g_pass_diag.saw_normal) ++g_pass_diag.tess_after_normal;
+        }
+        return;
+    }
+    g_pass_diag.saw_normal = true;
+}
+} // namespace
+
 class FrameRecorder final : public Vulkan::CommandRecorder {
 public:
     using Vulkan::CommandRecorder::CommandRecorder;
@@ -162,7 +673,69 @@ public:
                                           instances = d.instances, first = d.first,
                                           first_instance = d.first_instance](vk::CommandBuffer cmd) {
                 Encode(cmd, [&](MetalFrame::Owned& o) {
+                    if (auto* def = FindDefer(o); def && def->active) {
+                        if (o.render) {
+                            FlushDeferImpl(o, FlushReason::Other, true);
+                        } else {
+                            const VkPipeline prev_h = o.last_graphics_handle;
+                            const u64 prev_g = o.last_graphics_gen;
+                            MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                            PassDiagOnDraw(o, false);
+                            if (o.graphics && o.graphics->geometry) {
+                                FlushDeferImpl(o, FlushReason::Geometry, true);
+                                MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                         pipeline);
+                                if (indexed) {
+                                    MetalFrame::DrawIndexed(o, count, instances, 0, s32(first),
+                                                            first_instance);
+                                } else {
+                                    MetalFrame::Draw(o, count, instances, first, first_instance);
+                                }
+                                return;
+                            }
+                            RecordDeferPipelineIfChanged(*def, o, prev_h, prev_g);
+                            if (o.graphics && o.graphics->tess) {
+                                const u32 s_start = u32(def->tess_slices.size());
+                                const auto res = MetalFrame::EncodeTessForHoist(
+                                    o, count, instances, indexed ? 0 : first,
+                                    indexed ? s32(first) : 0, first_instance, indexed, 0,
+                                    def->tess_slices);
+                                if (res == MetalFrame::HoistResult::Hoisted) {
+                                    const u32 s_count = u32(def->tess_slices.size()) - s_start;
+                                    def->has_tess = true;
+                                    def->ops.push_back({DeferPass::OpKind::HoistedTessDraw,
+                                                        s_start, s_count});
+                                    return;
+                                }
+                                if (res == MetalFrame::HoistResult::Skipped) {
+                                    return;
+                                }
+                                ++g_hoist_stats.fallback_tess;
+                                FlushDeferImpl(o, FlushReason::Other, true);
+                                if (indexed) {
+                                    MetalFrame::DrawIndexed(o, count, instances, 0, s32(first),
+                                                            first_instance);
+                                } else {
+                                    MetalFrame::Draw(o, count, instances, first, first_instance);
+                                }
+                                return;
+                            }
+                            o.last_draw_tess = false;
+                            if (indexed) {
+                                def->ops.push_back({DeferPass::OpKind::DrawIndexed, count,
+                                                    instances, 0, first_instance, s32(first)});
+                            } else {
+                                def->ops.push_back({DeferPass::OpKind::Draw, count, instances,
+                                                    first, first_instance, 0});
+                            }
+                            return;
+                        }
+                    }
                     MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    PassDiagOnDraw(o, false);
+                    if (o.graphics && o.graphics->tess) {
+                        ++g_hoist_stats.fallback_tess;
+                    }
                     if (indexed) {
                         MetalFrame::DrawIndexed(o, count, instances, 0, s32(first), first_instance);
                     } else {
@@ -176,7 +749,9 @@ public:
                                       args_offset = d.args_offset, max_draws = d.max_draws,
                                       stride = d.stride](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Indirect, true);
                 MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                PassDiagOnDraw(o, true);
                 MetalFrame::DrawIndirect(o, args, args_offset, max_draws, stride, indexed);
             });
         });
@@ -188,6 +763,7 @@ public:
             scheduler.RecordCrumb(crumb, [pipeline, x = d.groups[0], y = d.groups[1],
                                           z = d.groups[2]](vk::CommandBuffer cmd) {
                 Encode(cmd, [&](MetalFrame::Owned& o) {
+                    FlushDeferImpl(o, FlushReason::Dispatch, true);
                     MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                     MetalFrame::Dispatch(o, x, y, z);
                 });
@@ -201,6 +777,7 @@ public:
                                       slot = crumb.args_slot](vk::CommandBuffer cmd) {
             Vulkan::Breadcrumbs::CopyArgs(cmd, raw, raw_offset, slot); // what the game wrote
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Dispatch, true);
                 MetalFrame::BindPipeline(o, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                 MetalFrame::DispatchIndirect(o, args, args_offset);
             });
@@ -211,6 +788,11 @@ public:
         scheduler.Record([handle = AsBuffer(buffer), offset, type](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
                 MetalFrame::BindIndexBuffer(o, handle, offset, static_cast<VkIndexType>(type));
+                if (auto* def = FindDefer(o); def && def->active) {
+                    const u32 idx = u32(def->ibs.size());
+                    def->ibs.push_back({o.index_buffer, o.index_offset, o.index_type});
+                    def->ops.push_back({DeferPass::OpKind::BindIndexBuffer, idx});
+                }
             });
         });
     }
@@ -229,6 +811,14 @@ public:
             Encode(cmd, [&](MetalFrame::Owned& o) {
                 MetalFrame::BindVertexBuffers(o, 0, count, handles.data(), vk_offsets.data(),
                                               vk_strides.empty() ? nullptr : vk_strides.data());
+                if (auto* def = FindDefer(o); def && def->active) {
+                    const u32 start = u32(def->vbs.size());
+                    const u32 n = std::min<u32>(count, u32(o.vertex_buffers.size()));
+                    for (u32 i = 0; i < n; ++i) {
+                        def->vbs.push_back(o.vertex_buffers[i]);
+                    }
+                    def->ops.push_back({DeferPass::OpKind::BindVertexBuffers, 0, n, start});
+                }
             });
         });
     }
@@ -257,6 +847,7 @@ public:
         std::memcpy(clear.uint32, value.data(), sizeof(value));
         scheduler.Record([image = reinterpret_cast<VkImage>(image.native), clear](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Transfer, true);
                 const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 MetalFrame::ClearColorImage(o, image, &clear, 1, &range);
             });
@@ -274,6 +865,7 @@ public:
         scheduler.Record([src = reinterpret_cast<VkImage>(src), dst = reinterpret_cast<VkImage>(dst),
                           region](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Transfer, true);
                 MetalFrame::BlitImage(o, src, dst, 1, &region, VK_FILTER_NEAREST);
             });
         });
@@ -282,6 +874,7 @@ public:
     void FillBuffer(u64 buffer, u64 offset, u64 size, u32 value) override {
         scheduler.Record([buffer = AsBuffer(buffer), offset, size, value](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Transfer, true);
                 MetalFrame::FillBuffer(o, buffer, offset, size, value);
             });
         });
@@ -292,6 +885,7 @@ public:
     void WriteLabel(u64 buffer, u64 offset, u64 value, u32 num_bytes) override {
         scheduler.Record([buffer = AsBuffer(buffer), offset, value, num_bytes](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Barrier, true);
                 MetalFrame::Barrier(o);
                 if (num_bytes == 8) {
                     const u32 high = u32(value >> 32);
@@ -308,7 +902,14 @@ public:
 protected:
     void RecordBarrier() {
         scheduler.Record([](vk::CommandBuffer cmd) {
-            Encode(cmd, [](MetalFrame::Owned& o) { MetalFrame::Barrier(o); });
+            Encode(cmd, [](MetalFrame::Owned& o) {
+                FlushDeferImpl(o, FlushReason::Barrier, true);
+                if (TessDiagOn() && g_pass_diag.in_pass) {
+                    g_pass_diag.saw_barrier = true;
+                    ++g_pass_diag.barriers_in_pass;
+                }
+                MetalFrame::Barrier(o);
+            });
         });
     }
 
@@ -316,6 +917,15 @@ protected:
                              std::span<const u8> data) override {
         scheduler.Record([data](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
+                if (auto* def = FindDefer(o); def && def->active) {
+                    const u32 size = u32(data.size());
+                    if (size <= o.push.size() &&
+                        std::memcmp(o.push.data(), data.data(), size) != 0) {
+                        const u32 off = u32(def->push_bytes.size());
+                        def->push_bytes.insert(def->push_bytes.end(), data.begin(), data.end());
+                        def->ops.push_back({DeferPass::OpKind::PushConstants, 0, size, off});
+                    }
+                }
                 MetalFrame::PushConstants(o, 0, u32(data.size()), data.data());
             });
         });
@@ -330,6 +940,28 @@ protected:
                 MetalFrame::PushDescriptorSet(
                     o, point, 0, u32(writes.size()),
                     reinterpret_cast<const VkWriteDescriptorSet*>(writes.data()));
+                if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (auto* def = FindDefer(o); def && def->active) {
+                        const u32 start = u32(def->desc_writes.size());
+                        boost::container::static_vector<u32, 32> seen;
+                        for (const auto& w : writes) {
+                            const u32 key = w.dstBinding;
+                            bool dup = false;
+                            for (u32 sk : seen) {
+                                if (sk == key) { dup = true; break; }
+                            }
+                            if (dup) continue;
+                            if (seen.size() < seen.capacity()) seen.push_back(key);
+                            if (const auto* b = o.graphics_bindings.find_ptr(key)) {
+                                def->desc_writes.emplace_back(key, b->elements);
+                            }
+                        }
+                        const u32 n = u32(def->desc_writes.size()) - start;
+                        if (n) {
+                            def->ops.push_back({DeferPass::OpKind::PushDescriptors, start, n});
+                        }
+                    }
+                }
             });
         });
     }
@@ -465,6 +1097,27 @@ public:
         }
         scheduler.Record([d = std::move(d)](vk::CommandBuffer cmdbuf) {
             if (auto* o = Encoder(cmdbuf)) {
+                if (auto* def = FindDefer(*o); def && def->active) {
+                    DeferPass::SavedDrawState st;
+                    st.delta = d;
+                    st.delta.viewports = nullptr;
+                    st.delta.scissors = nullptr;
+                    if ((d.bits & DrawStateDelta::Viewports) && d.viewport_count) {
+                        st.vp_start = u32(def->viewports.size());
+                        st.vp_count = d.viewport_count;
+                        def->viewports.insert(def->viewports.end(), d.viewports,
+                                              d.viewports + d.viewport_count);
+                    }
+                    if ((d.bits & DrawStateDelta::Scissors) && d.scissor_count) {
+                        st.sc_start = u32(def->scissors.size());
+                        st.sc_count = d.scissor_count;
+                        def->scissors.insert(def->scissors.end(), d.scissors,
+                                             d.scissors + d.scissor_count);
+                    }
+                    const u32 idx = u32(def->states.size());
+                    def->states.push_back(st);
+                    def->ops.push_back({DeferPass::OpKind::DrawState, idx});
+                }
                 Apply(*o, d);
             }
         });
@@ -478,23 +1131,29 @@ public:
     void CopyBuffer(vk::CommandBuffer cmd, vk::Buffer src, vk::Buffer dst,
                     std::span<const vk::BufferCopy> regions) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::CopyBuffer(o, src, dst, u32(regions.size()),
                                    reinterpret_cast<const VkBufferCopy*>(regions.data()));
         });
     }
     void FillBuffer(vk::CommandBuffer cmd, vk::Buffer dst, u64 offset, u64 size,
                     u32 value) const override {
-        Encode(cmd, [&](MetalFrame::Owned& o) { MetalFrame::FillBuffer(o, dst, offset, size, value); });
+        Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
+            MetalFrame::FillBuffer(o, dst, offset, size, value);
+        });
     }
     void UpdateBuffer(vk::CommandBuffer cmd, vk::Buffer dst, u64 offset,
                       std::span<const u8> data) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::UpdateBuffer(o, dst, offset, data.size_bytes(), data.data());
         });
     }
     void CopyBufferToImage(vk::CommandBuffer cmd, vk::Buffer src, vk::Image dst,
                            std::span<const vk::BufferImageCopy> regions) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::CopyBufferToImage(o, src, dst, u32(regions.size()),
                                           reinterpret_cast<const VkBufferImageCopy*>(regions.data()));
         });
@@ -503,6 +1162,7 @@ public:
                            std::span<const vk::BufferImageCopy> regions,
                            vk::ImageLayout) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::CopyImageToBuffer(o, src, dst, u32(regions.size()),
                                           reinterpret_cast<const VkBufferImageCopy*>(regions.data()));
         });
@@ -511,6 +1171,7 @@ public:
                    std::span<const vk::ImageCopy> regions, vk::ImageLayout,
                    vk::ImageLayout) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::CopyImage(o, src, dst, u32(regions.size()),
                                   reinterpret_cast<const VkImageCopy*>(regions.data()));
         });
@@ -519,6 +1180,7 @@ public:
                    vk::ImageLayout, std::span<const vk::ImageBlit> regions,
                    vk::Filter filter) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::BlitImage(o, src, dst, u32(regions.size()),
                                   reinterpret_cast<const VkImageBlit*>(regions.data()),
                                   static_cast<VkFilter>(filter));
@@ -528,6 +1190,7 @@ public:
                                 const vk::ClearDepthStencilValue& value,
                                 const vk::ImageSubresourceRange& range) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::ClearDepthStencilImage(
                 o, image, reinterpret_cast<const VkClearDepthStencilValue*>(&value), 1,
                 reinterpret_cast<const VkImageSubresourceRange*>(&range));
@@ -535,31 +1198,75 @@ public:
     }
     void ResolveImage(vk::CommandBuffer cmd, vk::Image src, vk::Image dst,
                       const vk::ImageResolve& region) const override {
+        Encode(cmd, [](MetalFrame::Owned& o) { FlushDeferImpl(o, FlushReason::Transfer, true); });
         // Not encoded by the Metal frame (counted as unsupported there): the layer's way.
         Vulkan::VulkanStreamEncoder().ResolveImage(cmd, src, dst, region);
     }
     void ClearColorImage(vk::CommandBuffer cmd, vk::Image image, const vk::ClearColorValue& color,
                          const vk::ImageSubresourceRange& range) const override {
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Transfer, true);
             MetalFrame::ClearColorImage(o, image, reinterpret_cast<const VkClearColorValue*>(&color),
                                         1, reinterpret_cast<const VkImageSubresourceRange*>(&range));
         });
     }
     void Barrier(vk::CommandBuffer cmd, const vk::DependencyInfo&) const override {
-        Encode(cmd, [](MetalFrame::Owned& o) { MetalFrame::Barrier(o); });
+        Encode(cmd, [](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::Barrier, true);
+            MetalFrame::Barrier(o);
+        });
     }
     void BeginRendering(vk::CommandBuffer cmd, const vk::RenderingInfo& info) const override {
         static_assert(sizeof(vk::RenderingInfo) == sizeof(VkRenderingInfo));
         Encode(cmd, [&](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::EndPass, false);
+            if (TessDiagOn()) {
+                g_pass_diag.in_pass = true;
+                g_pass_diag.saw_normal = g_pass_diag.saw_barrier = g_pass_diag.saw_dispatch =
+                    g_pass_diag.saw_transfer = g_pass_diag.saw_indirect = g_pass_diag.saw_geom =
+                        g_pass_diag.saw_tess = false;
+            }
             MetalFrame::BeginRendering(o, reinterpret_cast<const VkRenderingInfo*>(&info));
+            BeginDefer(o);
         });
     }
     void EndRendering(vk::CommandBuffer cmd) const override {
-        Encode(cmd, [](MetalFrame::Owned& o) { MetalFrame::EndRendering(o); });
+        Encode(cmd, [](MetalFrame::Owned& o) {
+            FlushDeferImpl(o, FlushReason::EndPass, false);
+            if (TessDiagOn() && g_pass_diag.in_pass) {
+                ++g_pass_diag.passes;
+                if (g_pass_diag.saw_tess) ++g_pass_diag.passes_with_tess;
+                g_pass_diag.in_pass = false;
+                PassDiagReport();
+            }
+            MetalFrame::EndRendering(o);
+        });
     }
 };
 
 } // namespace
+
+} // namespace Metal
+
+namespace MetalFrame {
+void FlushHoistedPass(Owned& o) {
+    Metal::FlushDeferImpl(o, Metal::FlushReason::Other, true);
+}
+void ReleaseOwnedDefer(Owned& o) {
+    std::scoped_lock lk{Metal::g_defer_mu};
+    if (auto it = Metal::g_defer_map.find(&o); it != Metal::g_defer_map.end()) {
+        if (it->second.active) {
+            Metal::g_active_defers.fetch_sub(1, std::memory_order_release);
+        }
+        Metal::g_defer_map.erase(it);
+    }
+}
+void NoteTessPassShape(const Owned& o) {
+    Metal::RecordTessPassShape(o);
+}
+} // namespace MetalFrame
+
+namespace Metal {
 
 const Vulkan::StreamEncoder& FrameStreamEncoder() {
     static const FrameStream encoder;

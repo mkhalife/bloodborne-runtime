@@ -58,8 +58,8 @@ Changes taken from other ports of bbport, with thanks:
 - [**Wooloomooloo2/bloodborne_mac_port**](https://github.com/Wooloomooloo2/bloodborne_mac_port)
   (GPL-2.0-or-later): integrated and developed that Metal code further, including the pipeline-key
   split, shared blend rules, shadow check, Vulkan-to-Metal command layer and frame encoder
-  ([Native renderer](NATIVE_RENDERER.md)); from `4565225`, instanced tessellated draws one
-  instance at a time. Our imported snapshot is `0b50589`, with `78b59f5` also adapted. Lossless
+  ([Native renderer](NATIVE_RENDERER.md)); from `4565225`, instanced tessellated draws (adapted
+  here to batch instances into shared compute/scratch passes). Our imported snapshot is `0b50589`, with `78b59f5` also adapted. Lossless
   texture compression from
   [**MojahedAbushawish**](https://github.com/MojahedAbushawish)'s lazy texture usages there
   (`f151a8f`, #33, merged by Mark Hall in `4fcca1d`): textures are made without the ShaderWrite

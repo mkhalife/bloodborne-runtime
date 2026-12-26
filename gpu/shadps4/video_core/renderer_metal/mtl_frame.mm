@@ -17,6 +17,7 @@
 #include <string>
 #include <set>
 #include "video_core/renderer_metal/mtl_frame.h"
+#include "video_core/renderer_metal/mtl_recorder.h"
 #include <vulkan/vulkan_metal.h>
 #include "video_core/renderer_metal/mtl_depth_stencil.h"
 #include "video_core/renderer_metal/mtl_pso_cache.h"
@@ -65,18 +66,17 @@ struct ViewInfo {
     VkImageSubresourceRange range;
 };
 std::unordered_map<VkImageView, ViewInfo> view_infos;
-/// Buffers the shaders reach by device address (the guest arena, the BDA page table, ...): every
-/// encoder declares them (useResources), which makes them resident and hazard-tracked, as MoltenVK
-/// does for buffers with device addresses.
+/// Buffers the shaders reach by device address (the guest arena, the BDA page table, ...):
+/// kept resident via the residency set. When fenced ordering is off (or BB_METAL_RENDER_WRITES=1),
+/// encoders also declare buffers >= 16 MiB via useResources for hazard tracking.
 std::vector<id<MTLBuffer>> address_buffers;
-/// The big ones (the guest arena, >= 64 MiB) are what shaders reach through pointers and write:
-/// only they are declared on each encoder (hazard tracking); all of them are kept resident by a
-/// residency set on the queue, which pointer access needs and which costs nothing per encoder.
+/// Device-address buffers >= kDeclaredMinBytes (declared on encoders when fenced ordering is off;
+/// all buffers stay resident in the queue's residency set).
 std::vector<id<MTLBuffer>> declared_buffers;
 std::shared_ptr<const std::vector<id<MTLResource>>> declared_snapshot;
 id<MTLResidencySet> residency;
 std::atomic<u32> address_generation{0};
-constexpr NSUInteger kDeclaredMinBytes = 64ull << 20;
+constexpr NSUInteger kDeclaredMinBytes = 16ull << 20;
 
 void PublishDeclaredSnapshotLocked() {
     declared_snapshot = std::make_shared<const std::vector<id<MTLResource>>>(
@@ -320,19 +320,23 @@ void UseAddressBuffers(id<MTLCommandEncoder> encoder, bool render) {
     }
 }
 
-// ---- Fenced ordering (BB_METAL_FENCED_ORDERING, default on, =0 to turn it off) ----
-// Render encoders declared the whole guest memory (its pools) as read and compute encoders as
-// read and write, and the pools are hazard-tracked: Metal then serialised every render encoder
-// against the compute and blit encoders around it, dependent or not. Render encoders now declare
-// nothing (the memory stays resident through the residency set) and fences keep the real
-// orderings:
-// - read after write: every render encoder waits, before its vertex and fragment stages, for the
-//   latest compute/blit encoder (a fence each of them updates when it ends; compute and blit
-//   encoders stay ordered among themselves by tracking);
-// - write after read: a compute/blit encoder waits for the render encoders of its command buffer
-//   before it when the renderer recorded a barrier since its last wait (the barrier tracker
-//   found a conflict), and the first one of a command buffer waits for the last render encoder
-//   submitted before it.
+// ---- Fenced ordering (BB_METAL_FENCED_ORDERING, default on on macOS, off on iOS) ----
+// With fenced ordering enabled, neither render nor compute encoders call useResources: on guest
+// memory pools (the pools stay resident via the residency set). Ordering uses two layers:
+// - Cross-CB ordering uses two global MTLFences (RenderOrderFence / NonrenderOrderFence) updated
+//   solely by up to two end-of-CB seal encoders (nonrender, render) right before commit, in commit
+//   order. Each seal waits on its own prior global fence and its class's per-CB fences (the render
+//   seal waits on nonrender_fences if a barrier consumed render_fences). Because MTLFences resolve
+//   in commit order, parallel-recorded segments and async submits stay strictly ordered, and render
+//   encoders wait only on NonrenderOrderFence so consecutive render passes overlap freely across
+//   CBs; compute/blit encoders wait on both global fences.
+// - Intra-CB ordering uses fresh per-update MTLFences from a pooled recycling vector (each fence
+//   is updated at most once and returned to the pool only after the command buffer completes):
+//   - read after write: every render encoder waits, before vertex and fragment stages, on the
+//     active nonrender fence(s); each compute/blit encoder waits on prior unconsumed nonrender
+//     fence(s) so the chain stays O(1) and strictly ordered even for untracked BDA buffers;
+//   - write after read: a compute/blit encoder waits on the render encoders since the last wait
+//     when a barrier was recorded.
 // Render encoders that write guest memory (BB_METAL_RENDER_WRITES=1) keep their declarations.
 bool Fenced() {
     static const bool on = [] {
@@ -348,56 +352,125 @@ bool Fenced() {
     }();
     return on && residency;
 }
-id<MTLFence> NonrenderFence() {
+std::mutex fence_pool_mutex;
+std::vector<id<MTLFence>> global_fence_pool;
+id<MTLFence> AcquireFence(Owned& o) {
+    id<MTLFence> fence = nil;
+    {
+        std::scoped_lock lock{fence_pool_mutex};
+        if (!global_fence_pool.empty()) {
+            fence = global_fence_pool.back();
+            global_fence_pool.pop_back();
+        }
+    }
+    if (!fence) {
+        fence = [device newFence];
+    }
+    o.fence_pool.push_back(fence);
+    return fence;
+}
+id<MTLFence> RenderOrderFence() {
     static id<MTLFence> fence = [device newFence];
     return fence;
 }
-id<MTLFence> LastRenderFence() {
+id<MTLFence> NonrenderOrderFence() {
     static id<MTLFence> fence = [device newFence];
     return fence;
 }
-/// Both global fences updated once by a submitted encoder before any recorded work, so that no
-/// wait ever refers to a fence nothing updated.
+/// Seeds both global fences once before any command buffer is committed so no wait can refer to
+/// an un-updated fence.
 void SeedOrderFences() {
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
     cmd.label = @"bbport fence seed";
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc updateFence:NonrenderFence()];
-    [enc updateFence:LastRenderFence()];
+    [enc updateFence:RenderOrderFence()];
+    [enc updateFence:NonrenderOrderFence()];
     [enc endEncoding];
     [cmd commit];
 }
+/// Seals per-CB render and nonrender fences into separate global commit-ordered fences via empty
+/// compute encoders right before commit. Keeping the two seals separate preserves cross-CB
+/// render-to-render overlap (the next CB's render encoder waits only on NonrenderOrderFence,
+/// never on the previous CB's fragment work).
+void SealOrderFences(Owned& o) {
+    if (!Fenced() || (!o.had_render && !o.had_nonrender)) {
+        return;
+    }
+    if (o.had_nonrender) {
+        id<MTLComputeCommandEncoder> seal = [o.cmd computeCommandEncoder];
+        seal.label = @"bbport nonrender order seal";
+        [seal waitForFence:NonrenderOrderFence()];
+        for (id<MTLFence> fence : o.nonrender_fences) {
+            [seal waitForFence:fence];
+        }
+        [seal updateFence:NonrenderOrderFence()];
+        [seal endEncoding];
+    }
+    if (o.had_render) {
+        id<MTLComputeCommandEncoder> seal = [o.cmd computeCommandEncoder];
+        seal.label = @"bbport render order seal";
+        [seal waitForFence:RenderOrderFence()];
+        // If Barrier() consumed render_fences into an open compute encoder, nonrender_fences
+        // transitively dominates those earlier renders.
+        const auto& deps = o.render_fences.empty() ? o.nonrender_fences : o.render_fences;
+        for (id<MTLFence> fence : deps) {
+            [seal waitForFence:fence];
+        }
+        [seal updateFence:RenderOrderFence()];
+        [seal endEncoding];
+    }
+}
+void ResetOrderState(Owned& o) {
+    o.nonrender_seen = false;
+    o.had_render = false;
+    o.had_nonrender = false;
+    o.war_pending = false;
+    o.render_fences.clear();
+    o.nonrender_fences.clear();
+}
 constexpr MTLRenderStages kRenderStages = MTLRenderStageVertex | MTLRenderStageFragment;
 void FenceRenderStart(Owned& o) {
-    [o.render waitForFence:NonrenderFence() beforeStages:kRenderStages];
+    [o.render waitForFence:NonrenderOrderFence() beforeStages:kRenderStages];
+    for (id<MTLFence> fence : o.nonrender_fences) {
+        [o.render waitForFence:fence beforeStages:kRenderStages];
+    }
 }
 void FenceRenderEnd(Owned& o) {
-    if (o.fence_next == o.fence_pool.size()) {
-        o.fence_pool.push_back([device newFence]);
-    }
-    id<MTLFence> fence = o.fence_pool[o.fence_next++];
+    id<MTLFence> fence = AcquireFence(o);
     [o.render updateFence:fence afterStages:kRenderStages];
-    [o.render updateFence:LastRenderFence() afterStages:kRenderStages];
     o.render_fences.push_back(fence);
+    o.had_render = true;
 }
 template <typename Encoder>
 void FenceNonrenderStart(Owned& o, Encoder encoder) {
     if (!o.nonrender_seen) {
-        [encoder waitForFence:LastRenderFence()];
+        [encoder waitForFence:RenderOrderFence()];
+        [encoder waitForFence:NonrenderOrderFence()];
         o.nonrender_seen = true;
+    }
+    // Collapse prior nonrender fences so each encoder's single fresh fence transitively
+    // dominates earlier compute/blit encoders (O(1) waits on subsequent render encoders and
+    // strict ordering even for untracked device-address buffers).
+    if (!o.nonrender_fences.empty()) {
+        for (id<MTLFence> fence : o.nonrender_fences) {
+            [encoder waitForFence:fence];
+        }
+        o.nonrender_fences.clear();
     }
     if (o.war_pending) {
         for (id<MTLFence> fence : o.render_fences) {
             [encoder waitForFence:fence];
         }
         o.render_fences.clear();
-        o.fence_next = 0; // every fence in the pool has been waited on: free again
     }
     o.war_pending = false;
 }
 template <typename Encoder>
-void FenceNonrenderEnd(Encoder encoder) {
-    [encoder updateFence:NonrenderFence()];
+void FenceNonrenderEnd(Owned& o, Encoder encoder) {
+    id<MTLFence> fence = AcquireFence(o);
+    [encoder updateFence:fence];
+    o.nonrender_fences.push_back(fence);
+    o.had_nonrender = true;
 }
 
 /// The render encoder of the current pass, opened on first use: a pass without draws costs
@@ -419,7 +492,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
     }
     if (o.compute) {
         if (Fenced()) {
-            FenceNonrenderEnd(o.compute);
+            FenceNonrenderEnd(o, o.compute);
         }
         [o.compute endEncoding];
         o.compute = nil;
@@ -427,7 +500,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
     }
     if (o.blit) {
         if (Fenced()) {
-            FenceNonrenderEnd(o.blit);
+            FenceNonrenderEnd(o, o.blit);
         }
         [o.blit endEncoding];
         o.blit = nil;
@@ -454,20 +527,23 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
 
 id<MTLComputeCommandEncoder> ComputeEncoder(Owned& o) {
     if (o.compute) {
-        const u32 gen = address_generation.load(std::memory_order_acquire);
-        if (gen != o.compute_address_gen) {
-            o.compute_address_gen = gen;
-            UseAddressBuffers(o.compute, false);
+        if (!Fenced()) {
+            const u32 gen = address_generation.load(std::memory_order_acquire);
+            if (gen != o.compute_address_gen) {
+                o.compute_address_gen = gen;
+                UseAddressBuffers(o.compute, false);
+            }
         }
         return o.compute;
     }
     EndEncoders(o);
     o.compute = [o.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     o.compute_cache = {};
-    o.compute_address_gen = address_generation.load(std::memory_order_acquire);
-    UseAddressBuffers(o.compute, false);
     if (Fenced()) {
         FenceNonrenderStart(o, o.compute);
+    } else {
+        o.compute_address_gen = address_generation.load(std::memory_order_acquire);
+        UseAddressBuffers(o.compute, false);
     }
     return o.compute;
 }
@@ -1013,6 +1089,9 @@ VkImage ImageOfView(VkImageView view) {
 }
 
 size_t AddressBufferCount() {
+    if (Fenced()) {
+        return 0;
+    }
     std::scoped_lock lock{maps_mutex};
     return declared_buffers.size();
 }
@@ -1067,7 +1146,7 @@ void EndEncoders(Owned& o) {
     }
     if (o.compute) {
         if (Fenced()) {
-            FenceNonrenderEnd(o.compute);
+            FenceNonrenderEnd(o, o.compute);
         }
         [o.compute endEncoding];
         o.compute = nil;
@@ -1075,7 +1154,7 @@ void EndEncoders(Owned& o) {
     }
     if (o.blit) {
         if (Fenced()) {
-            FenceNonrenderEnd(o.blit);
+            FenceNonrenderEnd(o, o.blit);
         }
         [o.blit endEncoding];
         o.blit = nil;
@@ -1083,12 +1162,23 @@ void EndEncoders(Owned& o) {
 }
 
 void RetainFencesUntilDone(Owned& o) {
+    SealOrderFences(o);
     if (o.fence_pool.empty()) {
         return;
     }
-    // The command buffer does not retain what it uses (unretained references).
-    __block std::vector<id<MTLFence>> fences = o.fence_pool;
+    // The command buffer does not retain what it uses (unretained references). Return fences to
+    // the global pool once the GPU completes so no fence is ever updated twice while in flight.
+    __block std::vector<id<MTLFence>> fences = std::move(o.fence_pool);
+    o.fence_pool.clear();
     [o.cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+      {
+          std::scoped_lock lock{fence_pool_mutex};
+          for (id<MTLFence> f : fences) {
+              if (global_fence_pool.size() < 256) {
+                  global_fence_pool.push_back(f);
+              }
+          }
+      }
       MetalFrame::TimedRelease("fences", fences);
     }];
 }
@@ -1123,6 +1213,7 @@ void CommitChunk(Owned& o) {
     }
     BbMetalResidency::Flush();
     [o.cmd commit];
+    ResetOrderState(o);
     o.cmd = [queue commandBufferWithUnretainedReferences];
     o.cmd.label = @"bbport Metal path";
     o.scratch = nil; // its chunk now belongs to the committed command buffer
@@ -1422,9 +1513,30 @@ void DeviceAddressTaken(VkBuffer buffer) {
     if (std::find(address_buffers.begin(), address_buffers.end(), ref.buffer) ==
         address_buffers.end()) {
         address_buffers.push_back(ref.buffer);
-        const NSUInteger min_declared = Fenced() ? kDeclaredMinBytes : (16ull << 20);
-        if (ref.buffer.length >= min_declared || !residency) {
+        // Keep >= 16 MiB device-address buffers in declared_buffers for the !Fenced() path.
+        // In Fenced() mode both render and compute encoders skip useResources: and rely on
+        // residency + global/per-update MTLFence ordering (which covers all buffer sizes).
+        if (ref.buffer.length >= kDeclaredMinBytes || !residency) {
             declared_buffers.push_back(ref.buffer);
+        }
+        static const bool log_stats = std::getenv("BB_FRAME_STATS") != nullptr;
+        if (log_stats && (address_buffers.size() == 1 || address_buffers.size() % 8 == 0 ||
+                          declared_buffers.size() == 32)) {
+            size_t lt16 = 0, b16_64 = 0, ge64 = 0;
+            for (id<MTLBuffer> b : address_buffers) {
+                const NSUInteger len = b.length;
+                if (len < (16ull << 20)) {
+                    ++lt16;
+                } else if (len < (64ull << 20)) {
+                    ++b16_64;
+                } else {
+                    ++ge64;
+                }
+            }
+            std::printf("Metal frame: device-address buffers total=%zu declared=%zu "
+                        "(<16M=%zu, 16-64M=%zu, >=64M=%zu, fenced=%d)\n",
+                        address_buffers.size(), declared_buffers.size(), lt16, b16_64, ge64,
+                        Fenced() ? 1 : 0);
         }
         if (residency) {
             [residency addAllocation:ref.buffer];
@@ -1437,11 +1549,18 @@ void DeviceAddressTaken(VkBuffer buffer) {
 
 void Barrier(Owned& o) {
     o.war_pending = true; // fenced ordering: the next compute/blit encoder waits for renders
+    if (Fenced() && o.compute) {
+        for (id<MTLFence> fence : o.render_fences) {
+            [o.compute waitForFence:fence];
+        }
+        o.render_fences.clear();
+        o.war_pending = false;
+    }
     // Tracked resources order the encoders; inside a compute encoder dispatches are serial.
     // A blit encoder is ended so the next command sees its writes.
     if (o.blit) {
         if (Fenced()) {
-            FenceNonrenderEnd(o.blit);
+            FenceNonrenderEnd(o, o.blit);
         }
         [o.blit endEncoding];
         o.blit = nil;
@@ -1881,43 +2000,112 @@ std::pair<id<MTLBuffer>, u64> Scratch(Owned& o, u64 size) {
     return {o.scratch, at};
 }
 
-/// A tessellated draw (as Huax-1839's RecordTessellationDraw): the vertex and control shaders as
-/// compute kernels writing scratch memory, then the patch draw in the reopened render pass.
-void TessellatedDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex_offset,
-                     u32 first_instance, bool indexed, u32 first_index) {
-    const auto* entry = o.graphics.get();
-    const Metal::TessellationPipeline& tess = *entry->tess;
-    ++stats.tess_draws;
-    if (o.last_draw_tess) {
-        ++stats.tess_after_tess;
+/// Diagnostic counters for tessellation runs & instanced draws (BB_TESS_DIAG=1).
+struct TessDiag {
+    std::atomic<u64> logical{}, expanded{}, instanced{}, max_inst{};
+    std::atomic<u64> splits{}, compute_opens{}, runs{}, flushes{}, flushed_patches{};
+    std::atomic<u64> after_tess{}, non_tess_draws{}, hoisted_draws{}, hoisted_instances{};
+    std::atomic<u64> inst_2_4{}, inst_5_16{}, inst_17_plus{};
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    std::mutex mu;
+};
+TessDiag tess_diag;
+
+bool SkipTessInstances() {
+    static const bool skip = [] {
+        const char* env = std::getenv("BB_TESS_INSTANCES");
+        return env && env[0] == '0';
+    }();
+    return skip;
+}
+
+/// Side metadata for batched instanced entries in o.pending (parallel to o.pending; keeps
+/// PendingPatch unchanged).
+struct PendingBatchMeta {
+    u64 plan_stride{};
+    u32 instance_count{1};
+};
+std::mutex pending_batch_mu;
+std::unordered_map<Owned*, std::vector<PendingBatchMeta>> pending_batch_meta;
+
+constexpr u64 kMaxTessBatchBytes = 8ull << 20;
+
+void MaybeReportTessDiag() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_TESS_DIAG");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - tess_diag.since < std::chrono::seconds(5)) {
+        return;
+    }
+    std::unique_lock lk{tess_diag.mu, std::try_to_lock};
+    if (!lk || now - tess_diag.since < std::chrono::seconds(5)) {
+        return;
+    }
+    const double s = std::chrono::duration<double>(now - tess_diag.since).count();
+    tess_diag.since = now;
+    std::printf("[TessDiag] /s: logical %.1f, expanded %.1f, instanced %.1f (2-4:%.1f 5-16:%.1f "
+                "17+:%.1f max %llu), hoisted %.1f (inst %.1f), after_tess %.1f, runs %.1f, "
+                "splits %.1f, comp_opens %.1f, flushes %.1f (patches %.1f), non_tess %.1f\n",
+                tess_diag.logical.exchange(0) / s, tess_diag.expanded.exchange(0) / s,
+                tess_diag.instanced.exchange(0) / s, tess_diag.inst_2_4.exchange(0) / s,
+                tess_diag.inst_5_16.exchange(0) / s, tess_diag.inst_17_plus.exchange(0) / s,
+                (unsigned long long)tess_diag.max_inst.exchange(0),
+                tess_diag.hoisted_draws.exchange(0) / s,
+                tess_diag.hoisted_instances.exchange(0) / s,
+                tess_diag.after_tess.exchange(0) / s, tess_diag.runs.exchange(0) / s,
+                tess_diag.splits.exchange(0) / s, tess_diag.compute_opens.exchange(0) / s,
+                tess_diag.flushes.exchange(0) / s, tess_diag.flushed_patches.exchange(0) / s,
+                tess_diag.non_tess_draws.exchange(0) / s);
+}
+
+void RecordTessMaxInst(u64 v) {
+    u64 cur = tess_diag.max_inst.load(std::memory_order_relaxed);
+    while (v > cur && !tess_diag.max_inst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+
+void RecordTessLogicalStats(u32 instance_count) {
+    ++tess_diag.logical;
+    tess_diag.expanded += instance_count;
+    RecordTessMaxInst(instance_count);
+    if (instance_count > 1) {
+        ++tess_diag.instanced;
+        if (instance_count <= 4) ++tess_diag.inst_2_4;
+        else if (instance_count <= 16) ++tess_diag.inst_5_16;
+        else ++tess_diag.inst_17_plus;
+    }
+}
+
+thread_local bool g_suppress_hoist_flush = false;
+
+/// Shared setup and batched compute encoding for tessellated draws (both hoisted and fallback).
+/// Returns 0=ok, 1=skipped, 2=fallback/invalid.
+template <typename EmitSlice>
+int EncodeTessBatches(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex_offset,
+                      u32 first_instance, bool indexed, u32 first_index, bool hoisting,
+                      EmitSlice&& emit_slice) {
+    const auto* entry = o.graphics.get();
+    if (!entry || !entry->tess) {
+        return 2;
+    }
+    const Metal::TessellationPipeline& tess = *entry->tess;
     const u32 patches = tess.input_control_points ? count / tess.input_control_points : 0;
     if (!patches || !instance_count) {
-        return;
+        return 1;
     }
-    if (instance_count > 1) {
-        // One tessellated draw per instance, each with its own kernels, scratch and instance
-        // number. Skipped before, whole trees went missing (about 1,900 draws per 5 s in the
-        // Forbidden Woods). Adapted from Wooloomooloo2/bloodborne_mac_port 4565225 (GPL-2.0).
-        // BB_TESS_INSTANCES=0 skips them again (A/B).
-        static const bool skip = [] {
-            const char* env = std::getenv("BB_TESS_INSTANCES");
-            return env && env[0] == '0';
-        }();
-        if (skip) {
-            ++stats.skipped_tess;
-            Log("instanced tessellated draws are not encoded (skipped)");
-            return;
-        }
-        --stats.tess_draws; // counted per instance below
-        for (u32 i = 0; i < instance_count; ++i) {
-            TessellatedDraw(o, count, 1, first, vertex_offset, first_instance + i, indexed, first_index);
-        }
-        return;
+    if (instance_count > 1 && SkipTessInstances()) {
+        ++stats.skipped_tess;
+        Log("instanced tessellated draws are not encoded (skipped)");
+        return 1;
     }
     if (!o.pass) {
         Log("a tessellated draw outside a render pass (skipped)");
-        return;
+        return 1;
     }
     Metal::Tessellation::DrawParams params;
     params.num_vertices = patches * tess.input_control_points;
@@ -1926,7 +2114,7 @@ void TessellatedDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 ver
     if (indexed) {
         if (!o.index_buffer || o.index_type == VK_INDEX_TYPE_UINT8_EXT) {
             Log("a tessellated indexed draw without usable indices (skipped)");
-            return;
+            return 1;
         }
         const u32 size = IndexSize(o.index_type);
         params.index_type = size == 4 ? 2 : 1;
@@ -1943,32 +2131,94 @@ void TessellatedDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 ver
                        vb.buffer ? vb.offset : 0, slot.constant || !vb.stride ? 16 : vb.stride,
                        slot.slot};
     }
-    // Steps 1 and 2: the kernels go before the pass when it has not begun, else interrupt it.
-    id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
+    if (o.render) {
+        ++tess_diag.splits;
+    }
+    if (!o.compute) {
+        ++tess_diag.compute_opens;
+    }
+    id<MTLComputeCommandEncoder> enc = nil;
+    {
+        struct SuppressGuard {
+            bool prev;
+            ~SuppressGuard() { g_suppress_hoist_flush = prev; }
+        } guard{g_suppress_hoist_flush};
+        if (hoisting) {
+            g_suppress_hoist_flush = true;
+        }
+        enc = ComputeEncoder(o);
+    }
     const auto plan = Metal::Tessellation::PlanScratch(tess, patches);
-    const auto [scratch, scratch_offset] = Scratch(o, plan.total);
     const auto bind = [&](const Metal::CompiledShader& shader) {
         o.compute_cache = {};
         BindStage(o, Stage::Compute, &shader, o.graphics_bindings);
     };
-    Metal::Tessellation::EncodeKernels((__bridge void*)enc, tess, params,
-                                       std::span{bindings.data(), num_bindings},
-                                       (__bridge void*)scratch, scratch_offset, plan, bind, bind);
+    const u32 max_per_batch =
+        std::max<u32>(1, u32(kMaxTessBatchBytes / std::max<u64>(1, plan.total)));
+    for (u32 done = 0; done < instance_count;) {
+        const u32 batch_inst = std::min(instance_count - done, max_per_batch);
+        const auto [scratch, scratch_offset] = Scratch(o, u64(batch_inst) * plan.total);
+        Metal::Tessellation::DrawParams batch_params = params;
+        batch_params.first_instance = first_instance + done;
+        Metal::Tessellation::EncodeKernelsBatched(
+            (__bridge void*)enc, tess, batch_params, batch_inst,
+            std::span{bindings.data(), num_bindings}, (__bridge void*)scratch, scratch_offset, plan,
+            bind, bind);
+        emit_slice(scratch, scratch_offset + plan.control_offset,
+                   scratch_offset + plan.patch_offset, scratch_offset + plan.factor_offset,
+                   plan.total, plan.patches, tess.output_control_points, first_instance + done,
+                   batch_inst);
+        done += batch_inst;
+    }
     o.compute_cache = {};
-    // Step 3 waits for the end of the run of tessellated draws (FlushPending): the kernels of
-    // the whole run share one compute pass and the patch draws one reopened render pass.
-    PendingPatch pending;
-    pending.snap = Snap(o);
-    pending.scratch = scratch;
-    pending.control_offset = scratch_offset + plan.control_offset;
-    pending.patch_offset = scratch_offset + plan.patch_offset;
-    pending.factor_offset = scratch_offset + plan.factor_offset;
-    pending.patches = plan.patches;
-    pending.output_control_points = tess.output_control_points;
-    pending.instance = first_instance;
-    o.pending.push_back(std::move(pending));
-    ++stats.draws;
-    o.last_draw_tess = true;
+    return 0;
+}
+
+} // namespace
+namespace {
+
+/// A tessellated draw (as Huax-1839's RecordTessellationDraw): the vertex and control shaders as
+/// compute kernels writing scratch memory, then the patch draw in the reopened render pass.
+/// Instanced draws (instance_count > 1, adapted from Wooloomooloo2/bloodborne_mac_port 4565225,
+/// GPL-2.0) batch into one compute encoder/PSO/bind sequence per scratch chunk and one
+/// Snap/Apply/PrepareDraw in FlushPending; BB_TESS_INSTANCES=0 skips them.
+void TessellatedDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex_offset,
+                     u32 first_instance, bool indexed, u32 first_index) {
+    if (o.last_draw_tess) {
+        ++stats.tess_after_tess;
+        ++tess_diag.after_tess;
+    } else {
+        ++tess_diag.runs;
+    }
+    NoteTessPassShape(o);
+    std::vector<PendingBatchMeta>* metas = nullptr;
+    const int rc = EncodeTessBatches(
+        o, count, instance_count, first, vertex_offset, first_instance, indexed, first_index, false,
+        [&](id<MTLBuffer> scratch, u64 control_off, u64 patch_off, u64 factor_off, u64 stride,
+            u32 patches, u32 out_cp, u32 batch_first_inst, u32 batch_inst) {
+            if (!metas) {
+                std::scoped_lock lk{pending_batch_mu};
+                metas = &pending_batch_meta[&o];
+                metas->resize(o.pending.size());
+            }
+            PendingPatch pending;
+            pending.snap = Snap(o);
+            pending.scratch = scratch;
+            pending.control_offset = control_off;
+            pending.patch_offset = patch_off;
+            pending.factor_offset = factor_off;
+            pending.patches = patches;
+            pending.output_control_points = out_cp;
+            pending.instance = batch_first_inst;
+            o.pending.push_back(std::move(pending));
+            metas->push_back({stride, batch_inst});
+            stats.tess_draws += batch_inst;
+            stats.draws += batch_inst;
+        });
+    if (rc == 0) {
+        o.last_draw_tess = true;
+    }
+    MaybeReportTessDiag();
 }
 /// A geometry-shader draw (as Huax-1839's RecordGeometryDraw): per chunk of primitives the
 /// export shader and the geometry shader as compute kernels writing vertex records and strip
@@ -2064,29 +2314,125 @@ void GeometryDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex
 }
 } // namespace
 
+void ReleaseOwnedState(Owned& o) {
+    {
+        std::scoped_lock lk{pending_batch_mu};
+        pending_batch_meta.erase(&o);
+    }
+    ReleaseOwnedDefer(o);
+}
+
+HoistResult EncodeTessForHoist(Owned& o, u32 count, u32 instance_count, u32 first,
+                               s32 vertex_offset, u32 first_instance, bool indexed, u32 first_index,
+                               std::vector<HoistedTessSlice>& out_slices) {
+    if (!o.pass || o.render || o.blit) {
+        return HoistResult::Fallback;
+    }
+    if (o.last_draw_tess) {
+        ++stats.tess_after_tess;
+        ++tess_diag.after_tess;
+    } else {
+        ++tess_diag.runs;
+    }
+    RecordTessLogicalStats(instance_count);
+    const size_t before = out_slices.size();
+    const int rc = EncodeTessBatches(
+        o, count, instance_count, first, vertex_offset, first_instance, indexed, first_index, true,
+        [&](id<MTLBuffer> scratch, u64 control_off, u64 patch_off, u64 factor_off, u64 stride,
+            u32 patches, u32 out_cp, u32 batch_first_inst, u32 batch_inst) {
+            out_slices.push_back({scratch, control_off, patch_off, factor_off, stride, patches,
+                                  out_cp, batch_first_inst, batch_inst});
+            stats.tess_draws += batch_inst;
+            stats.draws += batch_inst;
+            tess_diag.hoisted_instances += batch_inst;
+        });
+    if (rc == 0) {
+        ++tess_diag.hoisted_draws;
+        o.last_draw_tess = true;
+        MaybeReportTessDiag();
+        return HoistResult::Hoisted;
+    }
+    out_slices.resize(before);
+    MaybeReportTessDiag();
+    return rc == 1 ? HoistResult::Skipped : HoistResult::Fallback;
+}
+
+void EmitHoistedTessSlices(Owned& o, const std::vector<HoistedTessSlice>& slices) {
+    if (!PrepareDraw(o)) {
+        return;
+    }
+    for (const HoistedTessSlice& s : slices) {
+        for (u32 i = 0; i < s.instance_count; ++i) {
+            const u64 delta = u64(i) * s.plan_stride;
+            [o.render setTessellationFactorBuffer:s.scratch
+                                           offset:s.factor_offset + delta
+                                   instanceStride:0];
+            SetBuffer(o, Stage::Vertex, s.scratch, s.control_offset + delta,
+                      Metal::kTessInputBuffer);
+            SetBuffer(o, Stage::Vertex, s.scratch, s.patch_offset + delta,
+                      Metal::kTessPatchBuffer);
+            SetBuffer(o, Stage::Vertex, s.scratch, s.factor_offset + delta,
+                      Metal::kTessFactorBuffer);
+            [o.render drawPatches:s.output_control_points
+                       patchStart:0
+                       patchCount:s.patches
+                 patchIndexBuffer:nil
+           patchIndexBufferOffset:0
+                    instanceCount:1
+                     baseInstance:s.first_instance + i];
+        }
+    }
+    ++o.chunk_draws;
+    o.last_draw_tess = true;
+}
+
 void FlushPending(Owned& o) {
+    if (!g_suppress_hoist_flush) {
+        FlushHoistedPass(o);
+    }
     if (o.pending.empty()) {
         return;
     }
+    std::vector<PendingBatchMeta> metas;
+    {
+        std::scoped_lock lk{pending_batch_mu};
+        if (auto it = pending_batch_meta.find(&o); it != pending_batch_meta.end()) {
+            metas = std::move(it->second);
+            pending_batch_meta.erase(it);
+        }
+    }
+    ++tess_diag.flushes;
     std::vector<PendingPatch> pending = std::move(o.pending);
     o.pending.clear();
     DrawSnap current = Snap(o);
-    for (PendingPatch& p : pending) {
+    for (size_t idx = 0; idx < pending.size(); ++idx) {
+        PendingPatch& p = pending[idx];
+        const PendingBatchMeta meta =
+            idx < metas.size() ? metas[idx] : PendingBatchMeta{0, 1};
         Apply(o, std::move(p.snap));
         if (!PrepareDraw(o)) {
             continue;
         }
-        [o.render setTessellationFactorBuffer:p.scratch offset:p.factor_offset instanceStride:0];
-        SetBuffer(o, Stage::Vertex, p.scratch, p.control_offset, Metal::kTessInputBuffer);
-        SetBuffer(o, Stage::Vertex, p.scratch, p.patch_offset, Metal::kTessPatchBuffer);
-        SetBuffer(o, Stage::Vertex, p.scratch, p.factor_offset, Metal::kTessFactorBuffer);
-        [o.render drawPatches:p.output_control_points
-                   patchStart:0
-                   patchCount:p.patches
-             patchIndexBuffer:nil
-       patchIndexBufferOffset:0
-                instanceCount:1
-                 baseInstance:p.instance];
+        for (u32 i = 0; i < meta.instance_count; ++i) {
+            const u64 delta = u64(i) * meta.plan_stride;
+            [o.render setTessellationFactorBuffer:p.scratch
+                                           offset:p.factor_offset + delta
+                                   instanceStride:0];
+            SetBuffer(o, Stage::Vertex, p.scratch, p.control_offset + delta,
+                      Metal::kTessInputBuffer);
+            SetBuffer(o, Stage::Vertex, p.scratch, p.patch_offset + delta,
+                      Metal::kTessPatchBuffer);
+            SetBuffer(o, Stage::Vertex, p.scratch, p.factor_offset + delta,
+                      Metal::kTessFactorBuffer);
+            [o.render drawPatches:p.output_control_points
+                       patchStart:0
+                       patchCount:p.patches
+                 patchIndexBuffer:nil
+           patchIndexBufferOffset:0
+                    instanceCount:1
+                     baseInstance:p.instance + i];
+        }
+        tess_diag.flushed_patches += meta.instance_count;
     }
     Apply(o, std::move(current));
 }
@@ -2101,6 +2447,7 @@ void Draw(Owned& o, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 
         return;
     }
     if (o.graphics && o.graphics->tess) {
+        RecordTessLogicalStats(instance_count);
         TessellatedDraw(o, vertex_count, instance_count, first_vertex, 0, first_instance, false, 0);
         return;
     }
@@ -2120,6 +2467,7 @@ void Draw(Owned& o, u32 vertex_count, u32 instance_count, u32 first_vertex, u32 
                 baseInstance:first_instance];
     ++stats.draws;
     ++o.chunk_draws;
+    ++tess_diag.non_tess_draws;
 }
 
 void DrawIndexed(Owned& o, u32 index_count, u32 instance_count, u32 first_index,
@@ -2134,6 +2482,7 @@ void DrawIndexed(Owned& o, u32 index_count, u32 instance_count, u32 first_index,
         return;
     }
     if (o.graphics && o.graphics->tess) {
+        RecordTessLogicalStats(instance_count);
         TessellatedDraw(o, index_count, instance_count, 0, vertex_offset, first_instance, true,
                         first_index);
         return;
@@ -2160,6 +2509,7 @@ void DrawIndexed(Owned& o, u32 index_count, u32 instance_count, u32 first_index,
                        baseInstance:first_instance];
     ++stats.draws;
     ++o.chunk_draws;
+    ++tess_diag.non_tess_draws;
 }
 
 void DrawIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset, u32 count, u32 stride,

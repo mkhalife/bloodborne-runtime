@@ -242,13 +242,17 @@ struct Owned {
     /// BB_PASS_LABELS=1: the open debug label (vkCmdBeginDebugUtilsLabelEXT), the name of every
     /// render encoder created under it, so a Metal System Trace names passes and shaders.
     std::string pass_label;
-    // Fenced ordering (BB_METAL_FENCED_ORDERING): render encoders do not declare the guest memory;
-    // fences order them against compute and blit encoders instead.
-    bool nonrender_seen{};                   ///< a compute or blit encoder was opened here
-    bool war_pending{};                      ///< a barrier since the last compute/blit wait
-    std::vector<id<MTLFence>> render_fences; ///< updated by render encoders since that wait
-    std::vector<id<MTLFence>> fence_pool;
-    size_t fence_next{};
+    // Fenced ordering (BB_METAL_FENCED_ORDERING): neither render nor compute encoders declare the
+    // guest memory; per-update MTLFences order encoders within a command buffer and two global
+    // commit-ordered MTLFences (updated only by end-of-CB seal encoders) order across command
+    // buffers on the queue.
+    bool nonrender_seen{};                      ///< a compute or blit encoder was opened here
+    bool had_render{};                          ///< at least one render encoder was encoded here
+    bool had_nonrender{};                       ///< at least one compute/blit encoder was encoded
+    bool war_pending{};                         ///< a barrier since the last compute/blit wait
+    std::vector<id<MTLFence>> render_fences;    ///< fresh fences updated by renders since WAR wait
+    std::vector<id<MTLFence>> nonrender_fences; ///< fresh fences updated by compute/blit since wait
+    std::vector<id<MTLFence>> fence_pool;       ///< all fences used by this CB (returned on done)
     // Scratch memory for tessellation (bump-allocated, kept until the GPU is done).
     id<MTLBuffer> scratch;
     u64 scratch_used{};
@@ -361,6 +365,8 @@ inline void TimedRelease(const char* what, Container& objects) {
     }
 }
 
+/// Drops any recorder/frame side state keyed by `Owned*` before `o` is deleted.
+void ReleaseOwnedState(Owned& o);
 /// Hands the command buffer's scratch buffers back to the pool once the GPU is done with it
 /// (before commit).
 void ReturnScratchWhenDone(Owned& o);

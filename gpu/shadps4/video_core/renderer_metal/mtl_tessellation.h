@@ -110,6 +110,15 @@ void EncodeKernels(void* compute_encoder, const TessellationPipeline& pipeline,
                    void* scratch, u64 scratch_offset, const Plan& plan,
                    const BindStage& bind_vertex, const BindStage& bind_control);
 
+/// Batched version of EncodeKernels for `instance_count` consecutive instances starting at
+/// `draw.first_instance`, all sharing `scratch` at stride `plan.total`. Binds each stage's
+/// pipeline, shader resources, and vertex/index buffers once instead of once per instance.
+void EncodeKernelsBatched(void* compute_encoder, const TessellationPipeline& pipeline,
+                          const DrawParams& draw, u32 instance_count,
+                          std::span<const VertexBinding> vertex_buffers,
+                          void* scratch, u64 scratch_offset, const Plan& plan,
+                          const BindStage& bind_vertex, const BindStage& bind_control);
+
 // bbport: step 3 (EncodeDraw into their RenderList) comes with our draw path (M2/M4).
 
 } // namespace Metal::Tessellation
