@@ -163,13 +163,8 @@ boost::container::small_vector<Out, 8> ConvertRegions(std::span<const In> in) {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const VideoCore::Backend::BufferCopy> copies) {
-    static std::vector<vk::BufferCopy> scratch;
-    scratch.clear();
-    scratch.reserve(copies.size());
-    for (const auto& region : copies) {
-        scratch.push_back(ToVk(region));
-    }
-    CopyBuffer(src, dst, std::span<const vk::BufferCopy>{scratch});
+    const auto regions = ConvertRegions<vk::BufferCopy>(copies);
+    CopyBuffer(src, dst, std::span<const vk::BufferCopy>{regions});
 }
 
 // bbport (BB_HOIST_COPIES): inside a render pass whose recorded draws did not touch the ranges
@@ -414,13 +409,8 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
 
 void Runtime::CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
                                  std::span<const VideoCore::Backend::BufferCopy> copies) {
-    static std::vector<vk::BufferCopy> scratch;
-    scratch.clear();
-    scratch.reserve(copies.size());
-    for (const auto& region : copies) {
-        scratch.push_back(ToVk(region));
-    }
-    CopyFromGuestChunk(src, dst, std::span<const vk::BufferCopy>{scratch});
+    const auto regions = ConvertRegions<vk::BufferCopy>(copies);
+    CopyFromGuestChunk(src, dst, std::span<const vk::BufferCopy>{regions});
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
