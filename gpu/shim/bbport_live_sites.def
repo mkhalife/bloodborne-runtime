@@ -72,5 +72,11 @@ BB_LIVE_PATCH(0, 0x229faa8, 12, 0xc7, 0x83, 0xac, 0x00, 0x00, 0x00, 0x00, 0x00, 
 BB_LIVE_PATCH(1, 0x21d7bbc, 6, 0xe9, 0xdf, 0x00, 0x00, 0x00, 0x90)
 BB_LIVE_PATCH(7, 0x21d72f0, 6, 0x31, 0xf6, 0x0f, 0x1f, 0x40, 0x00) // bloom ("Disable Bloom", Kyo)
 
+// Unconditional inline patches (frame-rate hooks in bbport_frame_rate.cpp). Guarded so
+// bbport_game_hooks.cpp's hot_code[3] stays untouched while tools/live_sites.py emits them.
+#ifdef BB_LIVE_FRAME_PATCH
+BB_LIVE_PATCH(99, 0x1514c24, 8, 0xc5, 0xfa, 0x5e, 0x45, 0x8c, 0x0f, 0x1f, 0x00) // run wall check (vdivss; nop)
+#endif
+
 #undef BB_LIVE_REDIRECT
 #undef BB_LIVE_PATCH

@@ -240,6 +240,26 @@ constexpr Redirect Redirects[] = {
 static_assert(std::size(Redirects) == 48);
 #undef LIVE
 
+struct FramePatch {
+    int effect;
+    u64 offset;
+    u8 bytes[16];
+    std::size_t size;
+};
+#define BB_LIVE_FRAME_PATCH
+#define BB_LIVE_PATCH(effect, offset, size, ...) {effect, offset, {__VA_ARGS__}, size},
+constexpr FramePatch FramePatches[] = {
+#include "bbport_live_sites.def"
+};
+#undef BB_LIVE_FRAME_PATCH
+
+const FramePatch* FindFramePatch(u64 offset, std::size_t size) {
+    for (const FramePatch& p : FramePatches) {
+        if (p.offset == offset && p.size == size) return &p;
+    }
+    return nullptr;
+}
+
 /// [address, address + size) writable (the loader sets the image's protection after
 /// bbgpu_patch_image; hooks installed earlier, BbGuestHooks, may have set a page's already).
 void Writable(u64 address, std::size_t size) {
@@ -465,9 +485,10 @@ bool HookFixedStep(u64 site, std::int8_t offset) {
 /// 1: done by the hook, 2: the community's Sprint Fix patch already did it, 0: other code.
 int HookRunSpeed() {
     constexpr u64 site = 0x1514c24;
-    const u8* code = reinterpret_cast<const u8*>(image_base + site);
-    constexpr u8 patched[] = {0xc5, 0xfa, 0x5e, 0x45, 0x8c, 0x0f, 0x1f, 0x00}; // vdivss; nop
-    if (std::memcmp(code, patched, sizeof(patched)) == 0) {
+    const FramePatch* patch = FindFramePatch(site, 8);
+    if (!patch) return 0;
+    u8* code = reinterpret_cast<u8*>(image_base + site);
+    if (std::memcmp(code, patch->bytes, 8) == 0) {
         return 2;
     }
     std::int32_t disp = 0;
@@ -478,10 +499,12 @@ int HookRunSpeed() {
     }
     u8 expected[8];
     std::memcpy(expected, code, 8);
-    Emitter e;
-    e.Bytes({0xc5, 0xfa, 0x5e, 0x45, 0x8c}); // vdivss xmm0, xmm0, [rbp - 0x74]
-    e.JmpAbs(image_base + site + 8);
-    return Detour(site, expected, 8, e) ? 1 : 0;
+    Writable(reinterpret_cast<u64>(code), 8);
+#ifdef BB_HAVE_BBCPU
+    bbcpu_recomp_allow_patch(image_base + site, expected, 8);
+#endif
+    std::memcpy(code, patch->bytes, 8);
+    return 1;
 }
 
 /// Havok's stiffness factor (0x1167a80: `push rbp; mov rbp, rsp; push r15`) by
