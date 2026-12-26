@@ -1899,6 +1899,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
+                if (BbRenderBoundary::Observing()) {
+                    BbRenderBoundary::ClearGpuDraw();
+                }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndirectMulti", fmt::make_format_args(cmd_address), [&] {
@@ -1948,6 +1951,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
+                if (BbRenderBoundary::Observing()) {
+                    BbRenderBoundary::ClearGpuDraw();
+                }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexIndirectMulti", fmt::make_format_args(cmd_address), [&] {
@@ -1970,6 +1976,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 if (!rasterizer) {
                     break;
+                }
+                if (BbRenderBoundary::Observing()) {
+                    BbRenderBoundary::ClearGpuDraw();
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
@@ -2675,6 +2684,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
+                if (BbRenderBoundary::Observing()) {
+                    BbRenderBoundary::ClearGpuCompute();
+                }
                 const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
                 rasterizer->DispatchIndirect(it->indirect_addr, 0, size);
                 break;
@@ -2690,6 +2702,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
                 break;
+            }
+            if (BbRenderBoundary::Observing()) {
+                BbRenderBoundary::ClearGpuCompute();
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect",
@@ -2709,6 +2724,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
                 break;
+            }
+            if (BbRenderBoundary::Observing()) {
+                BbRenderBoundary::ClearGpuCompute();
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);
             rasterizer->ScopeMarker("asc[{}]:{}:DispatchIndirect",

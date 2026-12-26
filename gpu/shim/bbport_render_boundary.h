@@ -40,6 +40,8 @@ void NoteTag(const void* nop);
 /// `reg_checksum`.
 void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, std::uint32_t index_offset,
                  bool indirect, const Vulkan::PreparedDraw* prepared, std::uint64_t reg_checksum);
+/// Clears the GPU thread's current draw record (for draw packets not tagged by ObserveDraw).
+void ClearGpuDraw();
 
 /// N2.3 (BB_RENDER_BOUNDARY=flat or flat-check): whether the draw-preparation workers read the
 /// boundary's records.
@@ -60,11 +62,14 @@ bool GpuFlat(const void* program, Shader::Info& info, Shader::HwStage stage);
 /// N2.4, compute passes. The packet reader, at a dispatch packet in the game's own command buffer:
 /// a tag before it names the record of its compute state (CG::ResourceBinder::commitCompute).
 void ObserveDispatch(const void* packet);
-/// flat, on the GPU thread selecting the dispatch's program: its flattened user data written from
-/// the compute state, without the walker; false without a record or a complete plan.
-bool GpuComputeFlat(const void* program, Shader::Info& info, Shader::HwStage stage);
-/// After the walker: the program's slot map learnt from the dispatch (until it has a plan), and
-/// with flat-check the fill compared.
-void LearnCompute(const void* program, Shader::Info& info, Shader::HwStage stage);
+/// Clears the GPU thread's current compute record (for untagged async-compute dispatches).
+void ClearGpuCompute();
+/// flat, on the GPU thread selecting a graphics or compute stage's program: its flattened user
+/// data written from the engine's draw/compute state without the walker; false without a record,
+/// walker, or complete plan.
+bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage);
+/// After the walker: the program's slot map learnt from the draw/dispatch (until it has a plan),
+/// and with flat-check the fill compared.
+void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stage);
 
 } // namespace BbRenderBoundary

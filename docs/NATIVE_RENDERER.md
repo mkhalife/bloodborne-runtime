@@ -35,7 +35,7 @@ work is split by the [PS4 layers](https://github.com/bloodborne-native/bloodborn
 |---|---|---|---|
 | [The renderer](layers/renderer.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Reaches Metal directly, through the render adapter; MoltenVK selectable as a fallback | A Metal System Trace of a frame, which has never been recorded; then working from the engine's own draws |
 | [PS4 GPU commands](layers/gpu-commands.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | All decoded; the engine's draws found, behind `BB_RENDER_BOUNDARY` | Taking draws from the engine |
-| [PS4 user data](layers/user-data.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | The walker runs for players; 92% of draw and 79% of dispatch stages skip it with `BB_RENDER_BOUNDARY=flat` | The rest of the draw kinds, then on by default |
+| [PS4 user data](layers/user-data.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | The walker runs for players; opt-in `BB_RENDER_BOUNDARY=flat` fills 94.5% of walker-using untessellated vertex/pixel stages in Central Yharnam (M6, `BB_PREP_WORKERS=0`), at +14 to +20 CPU pts | Removing PM4 decoding, then on by default |
 | [Shaders compiled during play](layers/shaders.md) | 97% `███████████████████░` | 292 of 300 shaders from game programs made ahead in one area, tessellation included; the renderer's own at start; opt-in | Geometry stages, the remaining forms, other areas, Vulkan's build path |
 | [PS4 textures and memory](layers/textures-memory.md) | 0% `░░░░░░░░░░░░░░░░░░░░` | Not started | Tracing where the engine creates and releases textures |
 
@@ -223,7 +223,7 @@ the test save, translator, no faults):
 |---|---|
 | The plan | This section |
 | The inventory | The shaders use the user data only to locate their resources (below) |
-| Mesh draws from the draw state | Done, opt-in (`BB_RENDER_BOUNDARY=flat`): mesh draws' flattened user data from the draw state on the workers and the GPU thread, without the walker; exact; the observer still costs 42 CPU points ([below](#n23s-design-the-flat-buffer-from-the-draw-state)) |
+| Mesh draws from the draw state | Done, opt-in (`BB_RENDER_BOUNDARY=flat`): flattened user data from the draw state on the workers and the GPU thread (`BB_PREP_WORKERS=0` included), with inline buffer lookup and no walker; exact; still costs +14 to +20 CPU pts at 40 FPS on Apple M6 (was 42 pts on M3 Pro before inline lookup and compact copies) ([below](#n23s-design-the-flat-buffer-from-the-draw-state)) |
 | The other draw kinds | The draw methods' other draws: done. Compute passes and the draws outside the methods: most read their sharps straight from the user-data registers, which needs no boundary ([below](#n24-the-other-draw-kinds-and-compute-passes)). Left: method draws whose program has no plan (6% of draw stages), the draws (2%) and surface operations (16% of dispatch stages) that walk tables |
 | Ahead of time | Designed and measured ([below](#shaders-ahead-of-time)): a true first play, with Metal's own system cache empty too, spends 8.4 s compiling MSL into libraries and 4.9 s building pipelines; the worst frame takes 4.9 s. Shaders compiling on worker threads and translated ahead of the GPU thread (opt-in) bring the stalls from 12 s to 7 s and the worst frame to 2.0 s. Next: a long session with `BB_SHADER_AHEAD=1` before it becomes the default, then the pipelines' 4.9 s, which need keys the shaders do not hold. The optional step builds its list on the player's device from the game's files; translating from such a list reproduced 314 of 315 variants. The step builds shaders from the files and pipelines from states the player's sessions noted. Next: the shaders it still misses, and areas other than Iosefka's Clinic |
 
@@ -323,7 +323,7 @@ Two kinds of dispatch reach libGnm (counted with `BB_RENDER_BOUNDARY=flat-check`
   `CgComputeState`). An entry hook there reads them into a record, libGnm's `dispatch` and
   `dispatchIndirect` file it and tag the packet, and the GPU thread, which prepares dispatches,
   learns each compute program's slots from the walker and then fills it from the record
-  (`GpuComputeFlat`). Exact: 3,514 sharps compared, 0 differing. A tenth of these dispatch
+  (`GpuStageFlat` / `LearnGpuStage`). Exact: 3,514 sharps compared, 0 differing. A tenth of these dispatch
   stages are filled; the rest belong to programs that also read a small engine-global buffer (3
   or 4 records, at the same address in every dispatch) through a table in memory, not from the
   compute state. Those keep the walker: filling it as a constant would go wrong unnoticed if the

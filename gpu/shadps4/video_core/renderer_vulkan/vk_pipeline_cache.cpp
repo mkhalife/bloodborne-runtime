@@ -2858,11 +2858,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     auto& info = program->info;
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
-    // N2.4: a compute pass's flattened user data from the engine's compute state
+    // N2.3/N2.4: a draw or compute pass's flattened user data from the engine's state
     // (BB_RENDER_BOUNDARY=flat), or the walker, which teaches the boundary the program's slots.
-    if (!BbRenderBoundary::GpuComputeFlat(program.get(), info, hw_stage)) {
+    if (!BbRenderBoundary::GpuStageFlat(program.get(), info, hw_stage)) {
         info.RefreshFlatBuf();
-        BbRenderBoundary::LearnCompute(program.get(), info, hw_stage);
+        BbRenderBoundary::LearnGpuStage(program.get(), info, hw_stage);
     }
     auto fetch = Shader::Gcn::ParseFetchShader(info);
 

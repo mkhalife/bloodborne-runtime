@@ -9,6 +9,7 @@
 // draw; the GPU ignores it. The packet reader runs later on the GPU thread: a tagged NOP followed
 // at once by a draw packet names that draw's record.
 #include "bbport_render_boundary.h"
+#include "bbport_render_boundary_core.h"
 #include "bbport_guest_call.h"
 #include "bbport_guest_code_hooks.h"
 #include "cpu/bbcpu.h"
@@ -165,6 +166,9 @@ struct Plan;
 const Plan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
 u64 image_base = 0;
 std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0}, next_number{1};
+std::atomic<u64> cb_lookup_checked{0}, cb_lookup_differ{0};
+std::atomic<bool> plans_dirty{false};
+bool report_stats = false;
 // N2.4's compute passes: commitCompute's calls, dispatches filed, libGnm dispatches without a
 // compute state pending.
 std::atomic<u64> compute_calls{0}, dispatches_filed{0}, gnm_dispatch_without_state{0};
@@ -183,7 +187,7 @@ void CountDispatchSite(u64 back) {
         }
     }
 }
-// The GPU thread's side (ObserveDispatch, GpuComputeFlat, LearnCompute): the dispatch's record.
+// The GPU thread's side (ObserveDispatch, GpuStageFlat, LearnGpuStage): the dispatch's record.
 Record gpu_compute_record;
 bool gpu_compute_has_record = false;
 struct ComputeTally {
@@ -206,7 +210,34 @@ void ForEachPart(const Record& r, F part) {
     part(offsetof(Record, vertex_stride), sizeof(Record) - offsetof(Record, vertex_stride));
 }
 
+void CopyFlatStage(Record::Resources& to, const Record::Resources& from, bool with_writable) {
+    const u32 used = std::min<u32>(from.textures, StageTextureSlots); // torn reads: clamped
+    std::memcpy(to.sampler, from.sampler, sizeof(from.sampler));
+    std::memcpy(to.constant_buffer_size, from.constant_buffer_size, sizeof(from.constant_buffer_size));
+    std::memcpy(to.constant_buffer_address, from.constant_buffer_address, sizeof(from.constant_buffer_address));
+    if (with_writable) {
+        std::memcpy(to.writable, from.writable, sizeof(from.writable));
+    } else {
+        std::memset(to.writable, 0, sizeof(to.writable));
+    }
+    to.textures = used;
+    if (used) {
+        std::memcpy(to.texture, from.texture, used * sizeof(u64));
+    }
+}
+
 void CopyRecord(Record& to, const Record& from) {
+    if (flat_mode == FlatFill) {
+        to.key = from.key;
+        to.compute = from.compute;
+        if (from.compute) {
+            CopyFlatStage(to.stage[0], from.stage[0], true);
+        } else {
+            CopyFlatStage(to.stage[Vertex], from.stage[Vertex], false);
+            CopyFlatStage(to.stage[Pixel], from.stage[Pixel], false);
+        }
+        return;
+    }
     ForEachPart(from, [&](std::size_t at, std::size_t size) {
         std::memcpy(reinterpret_cast<char*>(&to) + at, reinterpret_cast<const char*>(&from) + at, size);
     });
@@ -269,17 +300,21 @@ u32 SlotHash(const void* data, std::size_t size) {
 void ReadStage(u64 stage, int s, Record& d) {
     auto& r = d.stage[s];
     if (!Read<u64>(stage + StageShader)) {
+        r.textures = 0;
+        if (flat_mode == FlatFill) {
+            std::memset(r.sampler, 0, sizeof(r.sampler));
+            std::memset(r.constant_buffer_size, 0, sizeof(r.constant_buffer_size));
+            std::memset(pending.constant_buffer[s], 0, sizeof(pending.constant_buffer[s]));
+        }
         return;
     }
-    for (u32 i = 0; i < StageTextureSlots; ++i) {
-        r.texture[i] = Read<u64>(stage + StageTextures + 8 * i);
-        if (r.texture[i]) {
-            r.textures = i + 1;
-        }
+    const u32 active = BbRenderBoundaryCore::ActivePointerPrefix(
+        reinterpret_cast<const u64*>(stage + StageTextures), StageTextureSlots);
+    r.textures = active;
+    if (active) {
+        std::memcpy(r.texture, reinterpret_cast<const void*>(stage + StageTextures), active * sizeof(u64));
     }
-    for (u32 i = 0; i < 16; ++i) {
-        r.sampler[i] = Read<u64>(stage + StageSamplers + 8 * i);
-    }
+    std::memcpy(r.sampler, reinterpret_cast<const void*>(stage + StageSamplers), sizeof(r.sampler));
     for (u32 i = 0; i < 14; ++i) {
         const u64 buffer = Read<u64>(stage + StageConstantBuffers + 8 * i);
         pending.constant_buffer[s][i] = buffer;
@@ -321,6 +356,23 @@ void StartRecord() {
 
 void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapshot* r) {
     method_calls[tag].fetch_add(1, std::memory_order_relaxed);
+    const u64 state = r->rsi;
+    if (flat_mode == FlatFill) {
+        if (Read<u64>(state + Stages + Hull * StageSize + StageShader) ||
+            Read<u64>(state + Stages + Domain * StageSize + StageShader) ||
+            Read<u64>(state + Stages + Geometry * StageSize + StageShader)) {
+            pending.valid = false;
+            return;
+        }
+        Record& d = pending.record;
+        d.method = u32(tag);
+        d.compute = false;
+        pending.context = r->rdi;
+        ReadStage(state + Stages + Vertex * StageSize, Vertex, d);
+        ReadStage(state + Stages + Pixel * StageSize, Pixel, d);
+        pending.valid = true;
+        return;
+    }
     StartRecord();
     Record& d = pending.record;
     d.method = u32(tag);
@@ -329,7 +381,6 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     // recompiled library the hooked method runs in the translator, whose frame address stands in
     // that slot instead: bbcpu_guest_return gives the caller's back.
     d.mesh = bbcpu_guest_return(Read<u64>(r->rsp)) - image_base - MeshDraw < MeshDrawSize;
-    const u64 state = r->rsi;
     const u32 a = u32(r->rdx), b = u32(r->rcx), c = u32(r->r8);
     u32 first_index = 0;
     switch (tag) {
@@ -420,24 +471,58 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
     }
     // The binder has run: the buffer manager knows this draw's constant buffers.
     const u64 manager = pending.context + ContextBufferManager;
-    for (int s = 0; s < StageCount; ++s) {
+    const auto resolve_stage = [&](int s) {
         for (u32 i = 0; i < 14; ++i) {
-            if (const u64 buffer = pending.constant_buffer[s][i]) {
-                pending.record.stage[s].constant_buffer_address[i] = BbGuest::Call<u64>(
-                    image_base + BufferManagerAddressOf, manager, buffer + ConstantBufferHandle);
+            if (const u64 cb = pending.constant_buffer[s][i]) {
+                const u64 key = cb + ConstantBufferHandle;
+                if (flat_mode == FlatFill) {
+                    pending.record.stage[s].constant_buffer_address[i] =
+                        BbRenderBoundaryCore::LookupConstantBufferAddress(manager, key);
+                } else {
+                    const u64 guest_addr =
+                        BbGuest::Call<u64>(image_base + BufferManagerAddressOf, manager, key);
+                    if (flat_mode == FlatCheck) {
+                        const u64 fast_addr =
+                            BbRenderBoundaryCore::LookupConstantBufferAddress(manager, key);
+                        cb_lookup_checked.fetch_add(1, std::memory_order_relaxed);
+                        if (fast_addr != guest_addr) {
+                            const u64 n = cb_lookup_differ.fetch_add(1, std::memory_order_relaxed);
+                            if (n < 3) {
+                                std::printf("Render boundary: CB lookup differs: inline %#llx, guest %#llx\n",
+                                            static_cast<unsigned long long>(fast_addr),
+                                            static_cast<unsigned long long>(guest_addr));
+                            }
+                        }
+                    }
+                    pending.record.stage[s].constant_buffer_address[i] = guest_addr;
+                }
+            } else if (flat_mode == FlatFill) {
+                pending.record.stage[s].constant_buffer_address[i] = 0;
             }
         }
-    }
-    const u64 geometry = pending.context + ContextGeometryManager;
-    if (pending.managed_index) {
-        pending.record.index_start =
-            BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_index + BufferHandle) +
-            pending.managed_index_offset;
-    }
-    for (u32 n = 0; n < 32; ++n) {
-        if (pending.managed_vertex[n]) {
-            pending.record.vertex_address[n] +=
-                BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_vertex[n] + BufferHandle);
+    };
+    if (flat_mode == FlatFill) {
+        if (pending.record.compute) {
+            resolve_stage(0);
+        } else {
+            resolve_stage(Vertex);
+            resolve_stage(Pixel);
+        }
+    } else {
+        for (int s = 0; s < StageCount; ++s) {
+            resolve_stage(s);
+        }
+        const u64 geometry = pending.context + ContextGeometryManager;
+        if (pending.managed_index) {
+            pending.record.index_start =
+                BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_index + BufferHandle) +
+                pending.managed_index_offset;
+        }
+        for (u32 n = 0; n < 32; ++n) {
+            if (pending.managed_vertex[n]) {
+                pending.record.vertex_address[n] +=
+                    BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_vertex[n] + BufferHandle);
+            }
         }
     }
     const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
@@ -454,13 +539,17 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
 // N2.4: commitCompute (rsi: the context, rdx: the ComputeState): the dispatch's record.
 void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot* r) {
     compute_calls.fetch_add(1, std::memory_order_relaxed);
-    StartRecord();
+    if (flat_mode != FlatFill) {
+        StartRecord();
+    }
     Record& d = pending.record;
     d.compute = true;
     pending.context = r->rsi;
     const u64 stage = r->rdx + ComputeStage;
     const u64 shader = Read<u64>(stage + StageShader);
-    d.shader[0] = shader ? Read<u64>(shader + ShaderCode) : 0;
+    if (flat_mode != FlatFill) {
+        d.shader[0] = shader ? Read<u64>(shader + ShaderCode) : 0;
+    }
     ReadStage(stage, 0, d);
     for (u32 i = 0; i < WritableSlots; ++i) {
         d.stage[0].writable[i] = Read<u64>(r->rdx + ComputeWritable + 8 * i);
@@ -620,6 +709,7 @@ struct SlotMap {
     std::vector<std::array<u32, 4>> buffer_raw;
     std::vector<bool> buffer_raw_known;
     u64 draws = 0;
+    bool has_plan = false;
 };
 struct PairHash {
     std::size_t operator()(const std::pair<const void*, u64>& key) const {
@@ -1096,6 +1186,13 @@ void PublishPlans() {
     std::scoped_lock lock{plans_mutex};
     published_plans = std::move(plans);
     plans_generation.fetch_add(1, std::memory_order_release);
+    plans_dirty.store(false, std::memory_order_release);
+}
+
+void PublishIfDirty() {
+    if (plans_dirty.load(std::memory_order_acquire)) {
+        PublishPlans();
+    }
 }
 
 // The worker's view: the tag before the draw it prepares, that draw's record, its copy of the plans.
@@ -1259,7 +1356,8 @@ bool FillFrom(const Plan& plan, const Record::Resources& r, const Shader::Info& 
 // neither tessellated nor geometry-shaded (there the hardware's vertex stage runs the domain shader
 // or the copy shader); -1 for any other, which the walker fills.
 int FillStage(const Record& r, Shader::HwStage stage) {
-    if (r.shader[Hull] || r.shader[Domain] || r.shader[Geometry]) {
+    // In FlatFill mode, OnMethod already skips draws with hull, domain, or geometry shaders.
+    if (flat_mode != FlatFill && (r.shader[Hull] || r.shader[Domain] || r.shader[Geometry])) {
         return -1;
     }
     return stage == Shader::HwStage::Vertex ? int(Vertex) : stage == Shader::HwStage::Fragment ? int(Pixel) : -1;
@@ -1267,11 +1365,14 @@ int FillStage(const Record& r, Shader::HwStage stage) {
 
 void Report(u64 now) {
     if (flat_mode != FlatOff) {
-        PublishPlans();
+        if (flat_mode == FlatCheck || plans_dirty.load(std::memory_order_relaxed)) {
+            PublishPlans();
+        }
         std::printf("Render boundary: flat (%s): stages %llu, from the draw state %llu, without a record %llu "
                     "(registers only %llu), without a plan %llu, a resource without a sharp %llu; sharps compared %llu, differing %llu; "
                     "plans %zu (learnt programs without one: an image without a slot %llu, a sampler %llu, a "
-                    "buffer %llu, a buffer's V# unknown %llu); on the GPU thread from the draw state %llu, not %llu\n",
+                    "buffer %llu, a buffer's V# unknown %llu); on the GPU thread from the draw state %llu, not %llu; "
+                    "CB inline checked %llu, differing %llu\n",
                     flat_mode == FlatFill ? "fill" : "check",
                     static_cast<unsigned long long>(flat_tally.stages.load()),
                     static_cast<unsigned long long>(flat_tally.filled.load()),
@@ -1287,7 +1388,9 @@ void Report(u64 now) {
                     static_cast<unsigned long long>(incomplete.buffer),
                     static_cast<unsigned long long>(incomplete.buffer_raw),
                     static_cast<unsigned long long>(flat_tally.gpu_filled.load()),
-                    static_cast<unsigned long long>(flat_tally.gpu_failed.load()));
+                    static_cast<unsigned long long>(flat_tally.gpu_failed.load()),
+                    static_cast<unsigned long long>(cb_lookup_checked.load()),
+                    static_cast<unsigned long long>(cb_lookup_differ.load()));
     }
     std::printf("Render boundary: compute: commitCompute %llu, dispatches tagged %llu, libGnm dispatches without "
                 "a compute state %llu; dispatch packets %llu, with a record %llu; stages %llu, from the compute "
@@ -1466,46 +1569,134 @@ std::pair<u64, u64> CompareSharps(Shader::Info& info, std::vector<u32>& filled) 
     return {compared, differed};
 }
 
-bool GpuComputeFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
-    if (flat_mode != FlatFill || stage != Shader::HwStage::Compute || !gpu_compute_has_record) {
+bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
+    if (flat_mode != FlatFill || !info.srt_info.walker_func) {
         return false;
     }
-    ++compute_tally.stages;
+    if (stage == Shader::HwStage::Compute) {
+        if (!gpu_compute_has_record) {
+            return false;
+        }
+        ++compute_tally.stages;
+        const Plan* plan = WorkerPlan(program);
+        if (!plan) {
+            ++compute_tally.no_plan;
+            return false;
+        }
+        if (!FillFrom(*plan, gpu_compute_record.stage[0], info, info.flattened_ud_buf)) {
+            ++compute_tally.failed;
+            return false;
+        }
+        ++compute_tally.filled;
+        return true;
+    }
+    const int s = FillStage(gpu_record, stage);
+    if (s < 0) {
+        return false;
+    }
+    flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+    if (!gpu_has_record) {
+        flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     const Plan* plan = WorkerPlan(program);
     if (!plan) {
-        ++compute_tally.no_plan;
+        flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (!FillFrom(*plan, gpu_compute_record.stage[0], info, info.flattened_ud_buf)) {
-        ++compute_tally.failed;
+    if (!FillFrom(*plan, gpu_record.stage[s], info, info.flattened_ud_buf)) {
+        flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    ++compute_tally.filled;
+    flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-void LearnCompute(const void* program, Shader::Info& info, Shader::HwStage stage) {
-    if (stage != Shader::HwStage::Compute) {
+void LearnPrepared(const Record& d, const AmdGpu::Regs& regs, const Vulkan::PreparedDraw* prepared) {
+    const bool tessellated = regs.stage_enable.hs_en, geometry = regs.stage_enable.gs_en;
+    for (u32 i = 0; i < prepared->num_stages; ++i) {
+        const Vulkan::PreparedStage& p = prepared->stages[i];
+        if (!p.program || !p.program->info.srt_info.walker_func || WorkerPlan(p.program)) {
+            continue;
+        }
+        int s = -1;
+        switch (p.hw_stage) {
+        case Shader::HwStage::Fragment: s = Pixel; break;
+        case Shader::HwStage::Local: s = Vertex; break;
+        case Shader::HwStage::Hull: s = Hull; break;
+        case Shader::HwStage::Geometry: s = Geometry; break;
+        case Shader::HwStage::Export: s = tessellated ? Domain : Vertex; break;
+        case Shader::HwStage::Vertex: s = geometry ? -1 : tessellated ? Domain : Vertex; break;
+        default: break;
+        }
+        if (s != Vertex && s != Pixel) {
+            continue;
+        }
+        LearnStage(p, d, s);
+        auto it = slot_maps.find({p.program, 0});
+        if (it != slot_maps.end() && it->second.draws >= PlanDraws && !it->second.has_plan) {
+            it->second.has_plan = true;
+            plans_dirty.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stage) {
+    const bool is_compute = stage == Shader::HwStage::Compute;
+    if (!is_compute && (flat_mode == FlatOff || !info.srt_info.walker_func)) {
         return;
     }
-    if (!gpu_compute_has_record) {
-        ++(info.srt_info.walker_func ? compute_tally.unrecorded_tables : compute_tally.unrecorded_registers);
-        return;
+    const Record* rec = nullptr;
+    int s = -1;
+    if (is_compute) {
+        if (!gpu_compute_has_record) {
+            ++(info.srt_info.walker_func ? compute_tally.unrecorded_tables
+                                         : compute_tally.unrecorded_registers);
+            return;
+        }
+        rec = &gpu_compute_record;
+        s = 0;
+    } else {
+        if (!gpu_has_record) {
+            return;
+        }
+        s = FillStage(gpu_record, stage);
+        if (s < 0) {
+            return;
+        }
+        rec = &gpu_record;
     }
     const Plan* plan = flat_mode != FlatOff ? WorkerPlan(program) : nullptr;
     if (flat_mode == FlatCheck) {
-        ++compute_tally.stages;
-        if (!plan) {
-            ++compute_tally.no_plan;
-        } else {
-            thread_local std::vector<u32> filled;
-            if (!FillFrom(*plan, gpu_compute_record.stage[0], info, filled)) {
-                ++compute_tally.failed;
+        if (is_compute) {
+            ++compute_tally.stages;
+            if (!plan) {
+                ++compute_tally.no_plan;
             } else {
-                ++compute_tally.filled;
-                const auto [compared, differed] = CompareSharps(info, filled);
-                compute_tally.sharps += compared;
-                compute_tally.differed += differed;
+                thread_local std::vector<u32> filled;
+                if (!FillFrom(*plan, rec->stage[s], info, filled)) {
+                    ++compute_tally.failed;
+                } else {
+                    ++compute_tally.filled;
+                    const auto [compared, differed] = CompareSharps(info, filled);
+                    compute_tally.sharps += compared;
+                    compute_tally.differed += differed;
+                }
+            }
+        } else {
+            flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+            if (!plan) {
+                flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                thread_local std::vector<u32> filled;
+                if (!FillFrom(*plan, rec->stage[s], info, filled)) {
+                    flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+                    const auto [compared, differed] = CompareSharps(info, filled);
+                    flat_tally.sharps.fetch_add(compared, std::memory_order_relaxed);
+                    flat_tally.differed.fetch_add(differed, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -1539,7 +1730,20 @@ void LearnCompute(const void* program, Shader::Info& info, Shader::HwStage stage
     p.num_images = u32(images.size());
     p.num_samplers = u32(samplers.size());
     p.num_buffers = u32(buffers.size());
-    LearnStage(p, gpu_compute_record, 0);
+    LearnStage(p, *rec, s);
+    auto it = slot_maps.find({p.program, 0});
+    if (it != slot_maps.end() && it->second.draws >= PlanDraws && !it->second.has_plan) {
+        it->second.has_plan = true;
+        plans_dirty.store(true, std::memory_order_release);
+    }
+}
+
+void ClearGpuDraw() {
+    gpu_has_record = false;
+}
+
+void ClearGpuCompute() {
+    gpu_compute_has_record = false;
 }
 
 void NoteTag(const void* nop) {
@@ -1549,9 +1753,25 @@ void NoteTag(const void* nop) {
 
 void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32 index_offset, bool indirect,
                  const Vulkan::PreparedDraw* prepared, u64 reg_checksum) {
+    if (flat_mode == FlatFill) {
+        gpu_has_record = packet == tag_next && Find(tag_number, gpu_record) && !gpu_record.compute;
+        if (gpu_has_record && prepared &&
+            prepared->state.load(std::memory_order_acquire) == Vulkan::PreparedDraw::Ready &&
+            prepared->reg_checksum == reg_checksum) {
+            LearnPrepared(gpu_record, regs, prepared);
+        }
+        PublishIfDirty();
+        if (report_stats) {
+            const u64 now = NowMs();
+            if (now - last_report >= 5000) {
+                Report(now);
+            }
+        }
+        return;
+    }
     Record d;
     const bool found = packet == tag_next && Find(tag_number, d) && !d.compute;
-    if (flat_mode == FlatFill) {
+    if (flat_mode == FlatCheck) {
         gpu_has_record = found;
         if (gpu_has_record) {
             gpu_record = d;
@@ -1662,6 +1882,9 @@ void PatchImage(unsigned char* image, std::uint64_t) {
     take_mesh_draws = observing && std::strcmp(env, "mesh") == 0;
     flat_mode = !observing ? FlatOff : std::strcmp(env, "flat") == 0 ? FlatFill
               : std::strcmp(env, "flat-check") == 0 ? FlatCheck : FlatOff;
+    const char* rs = std::getenv("BB_RENDER_BOUNDARY_STATS");
+    const char* fs = std::getenv("BB_FRAME_STATS");
+    report_stats = (rs && rs[0] && rs[0] != '0') || (fs && fs[0] && fs[0] != '0');
     std::printf("Render boundary: observing draws%s (%d of %d hooks)\n",
                 take_mesh_draws ? ", mesh draws' resources from the draw state" : "", installed, wanted);
     last_report = NowMs();

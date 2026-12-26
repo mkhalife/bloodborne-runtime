@@ -539,6 +539,10 @@ target_link_libraries(pipeline-ahead-seen-test PRIVATE Vulkan::Headers fmt::fmt 
     magic_enum::magic_enum PkgConfig::XXHASH)
 target_compile_options(pipeline-ahead-seen-test PRIVATE -UNDEBUG -Wall -Wextra)
 
+add_executable(render-boundary-core-test EXCLUDE_FROM_ALL ../tests/test_render_boundary_core.cpp)
+target_include_directories(render-boundary-core-test PRIVATE shim)
+target_compile_options(render-boundary-core-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
 if (APPLE)
     add_executable(mtl-warm-archive-test EXCLUDE_FROM_ALL ../tests/test_mtl_warm_archive.mm
         shadps4/video_core/renderer_metal/mtl_pso_cache.mm
@@ -573,7 +577,8 @@ endif()
 if (BUILD_TESTING)
     set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test pacer-wait-test thermal-step-test copy-hoist-test metal-memory-accounting-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
-        cp-decoder-test settings-test trophy-queue-test upscaler-support-test pipeline-ahead-seen-test)
+        cp-decoder-test settings-test trophy-queue-test upscaler-support-test pipeline-ahead-seen-test
+        render-boundary-core-test)
     if (APPLE)
         list(APPEND BBGPU_TESTS mtl-warm-archive-test)
     endif()
