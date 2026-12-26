@@ -32,8 +32,9 @@ enum ImageFlagBits : u32 {
     GpuDirty = 1 << 2, ///< Contents have been modified from the GPU (valid data in buffer cache)
     Dirty = MaybeCpuDirty | CpuDirty | GpuDirty,
     GpuModified = 1 << 3, ///< Contents have been modified from the GPU
-    Registered = 1 << 6,  ///< True when the image is registered
-    Picked = 1 << 7,      ///< Temporary flag to mark the image as picked
+    Registered = 1 << 6,      ///< True when the image is registered
+    Picked = 1 << 7,          ///< Temporary flag to mark the image as picked
+    EngineImmutable = 1 << 8, ///< bbport (Layer C): backed by an immutable engine DeviceTexture
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -132,6 +133,15 @@ public:
     u8 prompt_icon{};  ///< bbport 0.6: the game's key-guide icon identified from its own bytes
     u8 prompt_atlas{}; ///< HUD atlas containing key-guide icons
     u32 prompt_upload{};
+    // bbport (Layer C): engine DeviceTexture lifetime metadata.
+    u64 engine_tex_gen = 0;
+    u64 engine_check_epoch = 0;
+    u8 engine_bind_flags = 0;
+    u8 engine_dim = 0;
+    u8 engine_f39 = 0;
+    u8 engine_f3a = 0;
+    bool engine_matched = false;
+    bool engine_unwatched = false; ///< track_addr set without page_manager watcher refcount
 
     ImageInfo info;
     Backend::Device* device{};

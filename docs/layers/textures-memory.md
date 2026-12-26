@@ -72,13 +72,63 @@ creates buffers and 2D textures from descriptions (size, mips, format, bind flag
 target, depth stencil and unordered access views onto them; the GUI's textures map sRGB
 formats to their linear ones the same way.
 
+## Engine lifetime tracking (`BB_TEX_LAYER`)
+
+`gpu/shim/bbport_tex_layer.{h,cpp}` and `bbport_tex_layer_core.h` hook `CG::Device::createShaderResourceView`
+(`0x2166b0a`, skipping `dim == 1` buffer SRVs) and both `CG::DeviceTexture` destructors (`0x216d1e0`
+and `0x216d1a0`) on Bloodborne 1.09. Each active `CG::DeviceTexture` is tracked with its backing GPU
+address (`+0x20`), byte size (`+0x2c`), dimension (`+0x38`), bind flags (`+0x3b`: `0x08` SRV,
+`0x20` RTV, `0x40` DSV, `0x80` UAV), and a monotonic generation counter. A texture is classified
+`EngineImmutable` when it has SRV (`0x08`), no writable bind flags (`0xe0`), no `GpuModified` flag,
+and `num_samples == 1`.
+
+When `BB_TEX_LAYER=1` (default on macOS/desktop; default `0` on iOS pending device A/B; `observe`
+keeps watchers active for telemetry):
+
+- `TextureCache::TrackImage` skips `tracker.UpdatePageWatchers<1>` for `EngineImmutable` images
+  (balancing `track_addr` / `track_addr_end` with `Image::engine_unwatched` so fast-path checks and
+  page refcounts stay consistent).
+- `FindTexture(Storage)`, `FindRenderTarget`, `FindDepthTarget`, and `InvalidateMemoryFromGPU`
+  untrack and clear `EngineImmutable` if a texture is ever written by the GPU (handling
+  compute-updated lookup textures on first write, restoring normal page watching).
+- `TextureCache::DrainEngineReleasedImages` runs at the start of `RunGarbageCollector` (before
+  budget early returns) and frees up to 32 released immutable images per tick once
+  `device.CompletedTick() >= image.tick_accessed_last`. `RegistryGeneration()` includes
+  `ReleaseEpoch()` while active, and `FindImage` checks `engine_tex_gen` against `ReleaseEpoch()`
+  (sampled before `LookupCovering`) so immediate address reuse triggers a refresh instead of
+  serving stale pixels.
+
+Measured across 4 zones on Apple M6 (`1024×720`, 40 FPS, Metal backend, `mac_pre_ota_gate.sh` with
+`BB_TEX_LAYER=1` and `BB_TEX_LAYER=observe` runs for `cpu_w_live`):
+
+| Zone | Live `dev_tex` | Images matched | Immutable images | Bytes matched | Immutable bytes | Watchers skipped | Prompt releases | `gpu_w_imm` | `cpu_w_live` (`observe`) |
+|---|---|---|---|---|---|---|---|---|---|
+| Central Yharnam | 4,900 (4,735 imm) | 1,417 / 1,614 (87.8%) | 1,317 (81.6%) | 443.2 / 548.2 MiB (80.8%) | 297.8 MiB (54.3%) | 1,325 | 8 (3.2 MiB) | 58 | 0 |
+| Cleric Beast | 4,529 (4,365 imm) | 1,151 / 1,348 (85.4%) | 1,058 (78.5%) | 439.3 / 544.4 MiB (80.7%) | 294.7 MiB (54.1%) | 1,058 | 0 | 56 | 0 |
+| Living Failures | 4,340 (4,175 imm) | 976 / 1,290 (75.7%) | 880 (68.2%) | 392.4 / 539.4 MiB (72.8%) | 245.0 MiB (45.4%) | 905 | 25 (7.2 MiB) | 58 | 0 |
+| Forbidden Woods | 2,941 (2,771 imm) | 764 / 963 (79.3%) | 660 (68.5%) | 339.3 / 447.9 MiB (75.8%) | 122.5 MiB (27.4%) | 660 | 0 | 57 | 0 |
+
+Across all 7 gate stages (`BB_TEX_LAYER=1`): `diff=0`, `unmatch_rel=0`, `stale=0`, `pend_drop=0`,
+and `0` new Metal validation errors (1 pre-existing `Copy From Texture Validation` during load
+reproduces identically with `BB_TEX_LAYER=0`). The 56–58 `gpu_w_imm` hits across the 4 zones
+(50 on `title_idle`) in active mode are compute-updated textures cleared once on their first GPU
+write. In `BB_TEX_LAYER=observe` runs across all 4 zones (watchers active), `cpu_w_live=0` after matching by exact generation.
+Alternating A/B in Central Yharnam (2 pairs, 40 FPS) held `40.00 FPS` on all runs (`157.8%` CPU /
+`79.3%` GPU idle off vs `162.3%` CPU / `78.8%` GPU idle on, within run-to-run noise; `ab_tex_on_2`
+posted `LoadMax=167.8 ms` and `MaxP99=29.40 ms`).
+
 ## Where it stands
 
-0%: this has not started. Textures are still inferred and held twice.
+0% native (per the layer rule: pixel storage is still copied from guest memory, so the second copy
+is not removed yet). Engine-driven lifetime and immutability tracking (`BB_TEX_LAYER=1`, default on
+macOS/desktop, opt-in on iOS) now covers `297.8` of `548.2 MiB` (`54.3%` of bytes; `81.6%` of
+images) in Central Yharnam, and `68.2–81.6%` of images (`27.4–54.3%` of bytes) across the 4 zones
+tested, with page watchers skipped and prompt unload on `CG::DeviceTexture` destruction.
 
 ## What is left
 
-Taking textures as the objects the engine creates and releases, which removes the second copy.
+Backing Metal textures directly from engine-owned pixel storage to remove the second copy, and
+extending lifetime tracking to render/depth targets and the remaining unmatched images.
 
 This layer exists on every platform, and it costs more on PCs with a separate GPU memory, where shared
 data has to be copied and kept in sync. Reading GPU results back there is slow, and the game assumes

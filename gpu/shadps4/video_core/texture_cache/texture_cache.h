@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include "video_core/renderer_backend/transfers.h"
+#include "bbport_tex_layer.h"
 #include "bbport_toggles.h"
 
 #include <condition_variable>
@@ -92,9 +93,11 @@ public:
     /// bbport (diagnostics): the images over [addr, addr + size), described briefly.
     std::string DescribeImagesIn(VAddr addr, u64 size);
 
-    /// bbport: changes whenever an image is registered or unregistered.
+    /// bbport: changes whenever an image is registered or unregistered (or an engine
+    /// DeviceTexture is released while BB_TEX_LAYER=1 is active).
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
-        return registry_generation.load(std::memory_order_acquire);
+        return registry_generation.load(std::memory_order_acquire) +
+               (BbTexLayer::Active() ? BbTexLayer::ReleaseEpoch() : 0);
     }
 
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
@@ -379,6 +382,12 @@ private:
     void UntrackImageHead(ImageId image_id);
     void UntrackImageTail(ImageId image_id);
 
+    /// bbport (Layer C): frees verified EngineImmutable images whose DeviceTexture was destroyed.
+    void DrainEngineReleasedImages();
+    void CheckEngineImmutableStale(ImageId image_id, Image& image);
+    void ClearEngineImmutableOnGpuWrite(ImageId image_id, Image& image, const char* kind,
+                                        bool locked);
+
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
 
     /// Removes the image and any views/surface metas that reference it.
@@ -453,6 +462,12 @@ private:
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};
+    struct DeferredEngineRelease {
+        u64 gpu_addr = 0;
+        u32 size = 0;
+        u64 gen = 0;
+    };
+    std::deque<DeferredEngineRelease> deferred_engine_releases;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
     std::atomic<bool> downloads_queued{false}; ///< download_images may be non-empty (checked without the lock)
