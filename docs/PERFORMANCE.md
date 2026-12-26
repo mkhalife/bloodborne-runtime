@@ -174,7 +174,10 @@ The MetalFX upscaler came from [bmy/bbport-mac](https://github.com/bmy/bbport-ma
   Metal heaps, two frames ahead, anisotropic filtering off.
 - MoltenVK without Metal argument buffers: about 85% slower here (the Wooloomooloo2 fork measured
   a gain on its build).
-- Skipping draws that render nothing; grouping hoisted copies by buffer pair.
+- Skipping draws that render nothing; grouping hoisted copies by buffer pair (October 2026 trial,
+  `vkCmdCopyBuffer` traces: 59.4/54.8 vs 54.5 encoders, 46.7/48.6 vs 46.3/47.7 FPS, no repeatable
+  gain; the trailing-pair contiguous coalescing in `vk_copy_hoist.h` is a tracking cleanup with
+  its performance effect not yet re-measured).
 - Rect lists as triangles, and fixed-quad tessellation as triangles (`BB_FIXED_QUAD_TRIANGLES=1`,
   MoltenVK): fewer compute encoders but 30–38 points more CPU and a worse p90. The Metal renderer
   uses Metal's tessellator instead.

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
-#include <map>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +15,7 @@
 #include "video_core/renderer_metal/mtl_vk_layer.h"
 #endif
 #include "video_core/renderer_vulkan/vk_backend_device.h"
+#include "video_core/renderer_vulkan/vk_copy_hoist.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_state.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -178,12 +178,23 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
     }
     static std::atomic<u64> hoisted{0}, conflicts{0}, unplaced{0};
     static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
+    bool any_nonzero = false;
     for (const auto& copy : copies) {
+        if (copy.src_offset > UINT64_MAX - copy.size || copy.dst_offset > UINT64_MAX - copy.size) {
+            return false;
+        }
+        if (copy.size == 0) {
+            continue;
+        }
+        any_nonzero = true;
         if (IsBufferAccessed(src, copy.src_offset, copy.size) ||
             IsBufferAccessed(dst, copy.dst_offset, copy.size, true)) {
             if (stats) ++conflicts;
             return false;
         }
+    }
+    if (!any_nonzero) {
+        return true;
     }
     // Copies hoisted before the same pass share one command and one barrier (each command of
     // its own was a Metal blit pass: ~120 a frame), unless one touches what an earlier one wrote
@@ -193,71 +204,102 @@ bool Runtime::CopyBufferBeforePass(const VideoCore::Buffer* src, const VideoCore
             vk::Buffer src, dst;
             std::vector<vk::BufferCopy> regions;
         };
+        struct BufferRange {
+            vk::Buffer handle;
+            u64 start, end; ///< [start, end)
+        };
         std::vector<Copy> copies;
-        std::vector<std::pair<u64, u64>> written, read; ///< by buffer handle: [start, end)
-        /// bbport (BB_HOIST_INTERVAL_SETS, default on): the same ranges merged, start -> end,
-        /// for logarithmic overlap checks; `sets` is fixed when the batch is made.
-        std::map<u64, u64> written_set, read_set;
+        std::vector<BufferRange> written, read;
+        /// bbport (BB_HOIST_INTERVAL_SETS, default on): per-buffer flat sorted interval sets
+        /// for O(log n) overlap lookup per buffer; `sets` is fixed when the batch is made.
+        PerBufferIntervalSets<vk::Buffer> written_set, read_set;
         bool sets{};
     };
     static std::shared_ptr<Batch> batch;
     static u64 batch_generation = ~0ull;
     // The batch grows over a whole pass: scanning every earlier range for each new copy grew
     // with the square of the hoisted copies (with exact read tracking nearly every copy-shader
-    // copy is hoisted). Merged interval sets answer the same question in logarithmic time.
+    // copy is hoisted). Per-buffer flat sorted interval sets keep overlap checks logarithmic
+    // per buffer in contiguous storage.
     static const bool sets = [] {
         const char* env = std::getenv("BB_HOIST_INTERVAL_SETS");
         return !(env && env[0] == '0');
     }();
-    const auto overlaps = [](const std::vector<std::pair<u64, u64>>& ranges, u64 start, u64 end) {
-        for (const auto& [a, b] : ranges) {
-            if (start < b && a < end) return true;
+    static const size_t max_grouped_regions = []() -> size_t {
+        const char* env = std::getenv("BB_COPIES_AS_COMPUTE");
+        return (env && env[0] == '0') ? 0 : 1024;
+    }();
+    static const u64 max_grouped_bytes = []() -> u64 {
+        const char* env = std::getenv("BB_COPIES_AS_COMPUTE");
+        if (env && env[0] == '0') {
+            return 0;
+        }
+        const char* lim = std::getenv("BB_COPY_COMPUTE_MAX");
+        return lim ? std::min<u64>(std::strtoull(lim, nullptr, 0), 1ull << 30) : 65536;
+    }();
+    const auto overlaps = [](const std::vector<Batch::BufferRange>& ranges, vk::Buffer handle,
+                             u64 start, u64 end) {
+        for (const auto& r : ranges) {
+            if (r.handle == handle && start < r.end && r.start < end) return true;
         }
         return false;
     };
-    const auto overlaps_set = [](const std::map<u64, u64>& set, u64 start, u64 end) {
-        auto it = set.upper_bound(start);
-        if (it != set.begin() && std::prev(it)->second > start) return true;
-        return it != set.end() && it->first < end;
-    };
-    const auto insert_set = [](std::map<u64, u64>& set, u64 start, u64 end) {
-        auto it = set.upper_bound(start);
-        if (it != set.begin() && std::prev(it)->second >= start) {
-            --it;
-            start = it->first;
-            end = std::max(end, it->second);
-            it = set.erase(it);
+    const vk::Buffer src_handle = src->Handle();
+    const vk::Buffer dst_handle = dst->Handle();
+    // Distinct handles can alias the same guest pages via overlapping pool windows (default
+    // without pieces; BB_POOL_SPLIT=0 turns them off) or when ObtainBuffer merges/retires a
+    // PoolPiece between src and dst lookups.
+    const auto cpu_may_alias = [](const VideoCore::Buffer* a, const VideoCore::Buffer* b) {
+        const u64 sa = a->SizeBytes(), sb = b->SizeBytes();
+        if (a->cpu_addr == 0 || b->cpu_addr == 0 || a->cpu_addr > UINT64_MAX - sa ||
+            b->cpu_addr > UINT64_MAX - sb) {
+            return a->cpu_addr != 0 && b->cpu_addr != 0;
         }
-        while (it != set.end() && it->first <= end) {
-            end = std::max(end, it->second);
-            it = set.erase(it);
-        }
-        set.emplace(start, end);
+        return a->cpu_addr < b->cpu_addr + sb && b->cpu_addr < a->cpu_addr + sa;
     };
-    const u64 base_src = reinterpret_cast<u64>(static_cast<VkBuffer>(src->Handle())) << 40;
-    const u64 base_dst = reinterpret_cast<u64>(static_cast<VkBuffer>(dst->Handle())) << 40;
+    const auto host_may_alias = [](const VideoCore::Buffer* a, const VideoCore::Buffer* b) {
+        if (a->mapped_data.empty() || b->mapped_data.empty()) return false;
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->mapped_data.data());
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->mapped_data.data());
+        const size_t sa = a->mapped_data.size(), sb = b->mapped_data.size();
+        if (a0 > UINTPTR_MAX - sa || b0 > UINTPTR_MAX - sb) return true;
+        return a0 < b0 + sb && b0 < a0 + sa;
+    };
+    // Imported pool windows/pieces leave cpu_addr == 0 while setting mapped_data; only fall back
+    // to treating dual-zero cpu_addr as aliasing when a host mapping is missing.
+    const bool both_mapped = !src->mapped_data.empty() && !dst->mapped_data.empty();
+    const bool cross_handle_alias =
+        src_handle != dst_handle &&
+        ((!both_mapped && src->cpu_addr == 0 && dst->cpu_addr == 0) || cpu_may_alias(src, dst) ||
+         host_may_alias(src, dst));
     bool joins = batch && batch_generation == scheduler.PassAnchorGeneration();
     for (const auto& copy : copies) {
         if (!joins) break;
-        const u64 s0 = base_src + copy.src_offset, d0 = base_dst + copy.dst_offset;
-        joins = batch->sets ? !overlaps_set(batch->written_set, s0, s0 + copy.size) &&
-                                  !overlaps_set(batch->written_set, d0, d0 + copy.size) &&
-                                  !overlaps_set(batch->read_set, d0, d0 + copy.size)
-                            : !overlaps(batch->written, s0, s0 + copy.size) &&
-                                  !overlaps(batch->written, d0, d0 + copy.size) &&
-                                  !overlaps(batch->read, d0, d0 + copy.size);
+        if (copy.size == 0) continue;
+        const u64 s0 = copy.src_offset, s1 = s0 + copy.size;
+        const u64 d0 = copy.dst_offset, d1 = d0 + copy.size;
+        joins = batch->sets ? !batch->written_set.Overlaps(src_handle, s0, s1) &&
+                                  !batch->written_set.Overlaps(dst_handle, d0, d1) &&
+                                  !batch->read_set.Overlaps(dst_handle, d0, d1)
+                            : !overlaps(batch->written, src_handle, s0, s1) &&
+                                  !overlaps(batch->written, dst_handle, d0, d1) &&
+                                  !overlaps(batch->read, dst_handle, d0, d1);
     }
     const auto note = [&](Batch& b) {
         const auto regions = ConvertRegions<vk::BufferCopy>(copies);
-        b.copies.push_back({src->Handle(), dst->Handle(), {regions.begin(), regions.end()}});
+        AppendCoalescedCopies(b.copies, src_handle, dst_handle,
+                              std::span<const vk::BufferCopy>{regions}, !cross_handle_alias,
+                              max_grouped_regions, max_grouped_bytes);
         for (const auto& copy : copies) {
-            const u64 r0 = base_src + copy.src_offset, w0 = base_dst + copy.dst_offset;
+            if (copy.size == 0) continue;
+            const u64 r0 = copy.src_offset, r1 = r0 + copy.size;
+            const u64 w0 = copy.dst_offset, w1 = w0 + copy.size;
             if (b.sets) {
-                insert_set(b.read_set, r0, r0 + copy.size);
-                insert_set(b.written_set, w0, w0 + copy.size);
+                b.read_set.Insert(src_handle, r0, r1);
+                b.written_set.Insert(dst_handle, w0, w1);
             } else {
-                b.read.emplace_back(r0, r0 + copy.size);
-                b.written.emplace_back(w0, w0 + copy.size);
+                b.read.push_back({src_handle, r0, r1});
+                b.written.push_back({dst_handle, w0, w1});
             }
         }
     };
