@@ -3929,7 +3929,34 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     if (!on_helper) prompts->Update();
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
+    std::array<u64, TextureSet::MaxImages> local_hashes;
+    const AmdGpu::Image* sharps = prepared ? prepared->image_sharps : nullptr;
+    const u64* hashes = prepared ? prepared->image_hashes : nullptr;
+    const u32 num_images = static_cast<u32>(stage.images.size());
+    bool set_memo_eligible = !on_helper && num_images > 0 &&
+                             num_images <= TextureSet::MaxImages &&
+                             !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
+                             !FrameCapture::Active();
+    if (set_memo_eligible) {
+        for (u32 i = 0; i < num_images; ++i) {
+            if (stage.images[i].is_written ||
+                stage.images[i].mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+                set_memo_eligible = false;
+                break;
+            }
+        }
+    }
+    if (set_memo_eligible && !prepared) {
+        for (u32 i = 0; i < num_images; ++i) {
+            local_sharps[i] = stage.images[i].GetSharp(stage);
+            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        }
+        sharps = local_sharps.data();
+        hashes = local_hashes.data();
+    }
+    if (set_memo_eligible && sharps &&
+        BindTexturesFromSet(stage, sharps, hashes, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             set_writes[write_index++] = {.slot = binding.unified++,
@@ -3958,8 +3985,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
-        const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+        const auto tsharp = sharps ? sharps[image_index] : image_desc.GetSharp(stage);
         // bbport: a hash lookup per texture per draw for a diagnostic only.
         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -3995,6 +4021,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(false);
             image_descriptor_array_sizes.push_back(1);
+            set_ok = false;
             continue;
         }
 
@@ -4008,9 +4035,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                      !image_desc.needs_native && !image_desc.is_written &&
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
 
-        auto& desc_entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
+        auto& desc_entry = hashes ? CachedImageDescEntry(tsharp, image_desc, hashes[image_index])
+                                  : CachedImageDescEntry(tsharp, image_desc);
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
         const auto debug_native = [&](const VideoCore::Image& image) {
             if (!scene_debug_frame || proxy_candidate || !image.scene_proxy) return;
@@ -4296,20 +4322,14 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     return sig;
 }
 
-bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                                     u32 first_image_idx, bool& barrier, TextureSet*& slot) {
+bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Image* sharps,
+                                     const u64* hashes, u32 first_image_idx, bool& barrier,
+                                     TextureSet*& slot) {
+    // Caller (BindTextures) checks TextureSetMemo enabled, !FrameCapture::Active(),
+    // 1 <= count <= TextureSet::MaxImages, !is_written, and mip_fallback_mode == None.
     const u32 count = static_cast<u32>(stage.images.size());
-    if (!prepared || count == 0 || count > TextureSet::MaxImages ||
-        BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
-        return false;
-    }
-    for (const auto& image : stage.images) {
-        if (image.is_written || image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
-            return false;
-        }
-    }
-    u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
-                                   reinterpret_cast<u64>(&stage));
+    ASSERT(sharps && hashes && count > 0 && count <= TextureSet::MaxImages);
+    u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64), reinterpret_cast<u64>(&stage));
     key |= 1; // 0 marks an empty slot
     auto& set = texture_sets[key % texture_sets.size()];
     slot = &set;
@@ -4317,8 +4337,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     const bool match = set.key == key && set.stage == &stage && set.count == count &&
                        set.generation == generation &&
                        set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                  prepared->image_hashes);
+                       std::equal(set.hashes.begin(), set.hashes.begin() + count, hashes);
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
@@ -4326,7 +4345,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         set.stage = &stage;
         set.count = 0;
         set.generation = ~0ull;
-        std::copy_n(prepared->image_hashes, count, set.hashes.begin());
+        std::copy_n(hashes, count, set.hashes.begin());
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
@@ -4358,7 +4377,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
-            image_infos.push_back({.view = NullImageView(stage.images[i], prepared->image_sharps[i]),
+            image_infos.push_back({.view = NullImageView(stage.images[i], sharps[i]),
                                    .layout = VideoCore::Backend::GeneralLayout});
             continue;
         }
