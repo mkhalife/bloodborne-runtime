@@ -651,7 +651,9 @@ void bb_rt_frame_tick(int slot, uint64_t period_ns) {
     const kern_return_t kr=thread_policy_set(s->port,THREAD_TIME_CONSTRAINT_POLICY,
                                              (thread_policy_t)&p,
                                              THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    atomic_store_explicit(&s->declared,kr==KERN_SUCCESS ? 1 : 0,memory_order_relaxed);
+    const int prev_declared=atomic_load_explicit(&s->declared,memory_order_relaxed);
+    atomic_store_explicit(&s->declared,bb_rt_next_declared(prev_declared,kr==KERN_SUCCESS),
+                          memory_order_relaxed);
     uint32_t fc=0;
     if (kr==KERN_SUCCESS) {
         s->fail_count=0;

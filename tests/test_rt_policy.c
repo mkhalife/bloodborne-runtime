@@ -66,6 +66,13 @@ int main(void) {
     assert(bb_rt_is_stalled(100u * ms, 350u * ms, period_40) == 1);
     assert(bb_rt_is_stalled(500u * ms, 400u * ms, period_40) == 0); /* clock backwards guard */
 
+    /* 9. Failed re-declaration preserves declared=1 so the watchdog/teardown still restore
+     *    standard policy; initial failure leaves declared=0. */
+    assert(bb_rt_next_declared(0, 0) == 0);
+    assert(bb_rt_next_declared(0, 1) == 1);
+    assert(bb_rt_next_declared(1, 0) == 1);
+    assert(bb_rt_next_declared(1, 1) == 1);
+
     printf("rt-policy-test: OK\n");
     return 0;
 }

@@ -123,14 +123,16 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     frame_count.fetch_add(1, std::memory_order_relaxed);
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
     float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, Frame30);
-    measured_period_ns.store(std::uint64_t(dt * 1.0e9f), std::memory_order_relaxed);
+    measured_period_ns.store(ThermalStepState::MeasuredPeriodNs(measured, Frame30),
+                             std::memory_order_relaxed);
     // Opt-in thermal-adaptive frame-rate step-down (BB_THERMAL_STEP_DOWN=1; default 0).
     if (ThermalStepEnabled()) {
         const std::uint64_t now_ns = MonotonicNsNow();
         const bool dirty = limit_dirty.exchange(false, std::memory_order_acq_rel);
         if (dirty || last_thermal_check_ns == 0 || now_ns - last_thermal_check_ns >= 1'000'000'000ULL) {
-            // If FrameStep paused >5 s (loading/suspend), restart the calm hysteresis window.
-            if (!dirty && last_thermal_check_ns != 0 && now_ns - last_thermal_check_ns > 5'000'000'000ULL) {
+            // If FrameStep paused >5 s (loading/suspend), restart the calm hysteresis window
+            // even when a live limit update set dirty.
+            if (ThermalStepState::ShouldRestartCalmAfterPause(last_thermal_check_ns, now_ns)) {
                 thermal_step.calm_since_ns = 0;
             }
             last_thermal_check_ns = now_ns;

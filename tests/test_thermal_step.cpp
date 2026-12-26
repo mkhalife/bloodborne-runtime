@@ -40,6 +40,36 @@ int main() {
     assert(st.Update(60, 2, 130 * Sec) == 30 && st.Active());
     assert(st.Update(60, -1, 131 * Sec) == 60 && !st.Active());
 
+    // Pause >5 s restarts calm hysteresis window regardless of dirty flag (checked via helper
+    // used in FrameStep before calling Update).
+    assert(st.Update(60, 2, 140 * Sec) == 30 && st.Active());
+    assert(st.Update(60, 0, 141 * Sec) == 30 && st.Active()); // calm_since_ns = 141 s
+    assert(!ThermalStepState::ShouldRestartCalmAfterPause(0, 150 * Sec));
+    assert(!ThermalStepState::ShouldRestartCalmAfterPause(141 * Sec, 146 * Sec)); // exactly 5 s
+    assert(ThermalStepState::ShouldRestartCalmAfterPause(141 * Sec, 146 * Sec + 1)); // >5 s
+    assert(!ThermalStepState::ShouldRestartCalmAfterPause(146 * Sec, 141 * Sec)); // clock backwards
+    // Simulate a dirty=true wakeup after a 10 s pause while already active and calming.
+    if (ThermalStepState::ShouldRestartCalmAfterPause(141 * Sec, 151 * Sec)) {
+        st.calm_since_ns = 0;
+    }
+    assert(st.Update(60, 0, 151 * Sec) == 30 && st.Active()); // restarts calm at 151 s
+    assert(st.Update(60, 0, 180 * Sec) == 30 && st.Active()); // 29 s elapsed since 151 s
+    assert(st.Update(60, 0, 181 * Sec) == 60 && !st.Active()); // 30 s elapsed -> recovered
+
+    // Unclamped measured_period_ns preserves slow frames above 33.3 ms up to the 50 ms cap.
+    constexpr float kFrame30 = 1.0f / 30.0f;
+    const std::uint64_t kFrame30Ns = std::uint64_t(double(kFrame30) * 1.0e9);
+    const std::uint64_t p40 = ThermalStepState::MeasuredPeriodNs(0.040f, kFrame30);
+    assert(p40 == std::uint64_t(double(0.040f) * 1.0e9) && p40 > 33'333'334ULL &&
+           p40 < 40'000'001ULL);
+    assert(ThermalStepState::MeasuredPeriodNs(0.080f, kFrame30) == 50'000'000ULL);
+    const std::uint64_t p16 = ThermalStepState::MeasuredPeriodNs(0.016f, kFrame30);
+    assert(p16 == std::uint64_t(double(0.016f) * 1.0e9) && p16 > 15'999'000ULL &&
+           p16 < 16'001'000ULL);
+    assert(ThermalStepState::MeasuredPeriodNs(-1.0f, kFrame30) == kFrame30Ns);
+    assert(ThermalStepState::MeasuredPeriodNs(0.0f, kFrame30) == kFrame30Ns);
+    assert(ThermalStepState::MeasuredPeriodNs(1.0f / 0.0f, kFrame30) == kFrame30Ns);
+
     std::puts("thermal-step-test: OK");
     return 0;
 }

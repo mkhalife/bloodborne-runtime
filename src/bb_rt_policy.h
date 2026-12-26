@@ -33,6 +33,12 @@ static inline void bb_rt_window_reset_declaration(BbRtWindow *w) {
     w->last_declared_ns = 0;
 }
 
+/* On a successful policy set, mark declared=1. On failure, leave declared unchanged so a prior
+ * active RT policy remains tracked by the stall watchdog and unregister teardown. */
+static inline int bb_rt_next_declared(int prev_declared, int succeeded) {
+    return succeeded ? 1 : prev_declared;
+}
+
 /* Records one frame's CPU time in nanoseconds and returns the new computation window to declare,
  * or 0 if still warming up or within the 12.5% hysteresis band of the last declaration. */
 static inline uint64_t bb_rt_window_update(BbRtWindow *w, uint64_t frame_cpu_ns,
