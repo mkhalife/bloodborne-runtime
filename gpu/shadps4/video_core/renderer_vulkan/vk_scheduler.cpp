@@ -555,7 +555,10 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
                 ~DoneGuard() {
                     state->done.fetch_add(1, std::memory_order_seq_cst);
                     if (state->waiters.load(std::memory_order_seq_cst) != 0) {
-                        std::scoped_lock lk{state->mutex};
+                        {
+                            // Barrier lock: wait until any waiter past its check enters cv.wait.
+                            std::scoped_lock lk{state->mutex};
+                        }
                         state->cv.notify_all();
                     }
                 }
@@ -1031,13 +1034,19 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             for (auto& task : ordered) {
                 task->Execute({});
             }
-            std::scoped_lock lk{recorder_mutex};
-            for (auto& task : ordered) {
-                free_chunks.push_back(std::move(task));
+            bool idle = false;
+            {
+                std::scoped_lock lk{recorder_mutex};
+                for (auto& task : ordered) {
+                    free_chunks.push_back(std::move(task));
+                }
+                ordered.clear();
+                ordered_running = false;
+                idle = RecordingIdle();
             }
-            ordered.clear();
-            ordered_running = false;
-            recorder_idle_cv.notify_all();
+            if (idle) {
+                recorder_idle_cv.notify_all();
+            }
             continue;
         }
         // The segment's command buffer is begun by the first chunk; it is ended at the
@@ -1047,14 +1056,18 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             cmdbuf = BeginCommandBuffer(*worker.pool);
         }
         chunk->Execute(cmdbuf);
+        bool idle = false;
         {
             std::scoped_lock lk{recorder_mutex};
             ++chunk->batch->recorded[chunk->segment];
             free_chunks.push_back(std::move(chunk));
             worker.busy = false;
             if (worker.queue.empty()) {
-                recorder_idle_cv.notify_all();
+                idle = RecordingIdle();
             }
+        }
+        if (idle) {
+            recorder_idle_cv.notify_all();
         }
     }
 }

@@ -19,6 +19,7 @@
 #include "cpu/bbcpu.h"
 #include <unistd.h>
 
+extern "C" void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size);
 extern "C" void runtime_memory_note_write(uintptr_t address, uint64_t size);
 
 namespace BbGuestHooks {
@@ -64,10 +65,10 @@ constexpr std::array<CallSite, 2> MemcpySites = {{
 }};
 std::array<std::atomic<u64>, MemcpySites.size()> hits{};
 
-/// The game's memcpy at those sites: the GPU side is told before (its write traps lift: no fault
-/// per page) and after the copy (the data now there), as for file reads.
+/// The game's memcpy at those sites: lift GPU write traps before the copy (via the watch bitmap,
+/// without notifying unprotected pages) and tell the GPU side after the copy (the data now there).
 void* LoaderCopy(void* dst, const void* src, std::size_t size) {
-    runtime_memory_note_write(reinterpret_cast<u64>(dst), size);
+    runtime_memory_prepare_cpu_write(reinterpret_cast<u64>(dst), size);
     std::memcpy(dst, src, size);
     runtime_memory_note_write(reinterpret_cast<u64>(dst), size);
     return dst;

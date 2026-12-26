@@ -673,7 +673,10 @@ public:
                 ~DoneGuard() {
                     self->host_copies_done.store(seq, std::memory_order_seq_cst);
                     if (self->host_copies_waiters.load(std::memory_order_seq_cst) != 0) {
-                        std::scoped_lock lk{self->host_copies_cv_mutex};
+                        {
+                            // Barrier lock: wait until any waiter past its check enters cv.wait.
+                            std::scoped_lock lk{self->host_copies_cv_mutex};
+                        }
                         self->host_copies_cv.notify_all();
                     }
                 }
