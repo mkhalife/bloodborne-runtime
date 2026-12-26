@@ -247,23 +247,50 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
-        const bool did_submit_done = submit_done.exchange(false);
-        if (did_submit_done) {
-            VideoCore::EndCapture();
-        }
-        // BB_SUBMIT_LOCK=decode: pop any frame completed by the submissions decoded above so
-        // submit_done, NoteFramesRetired, and IdleSignal coalesce onto one Flush().
+        static const bool coalesce_submits = [] {
+            const char* env = std::getenv("BB_COALESCE_SUBMITS");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        bool did_submit_done = false;
         u64 decoded_frame = 0;
-        {
-            std::scoped_lock lk{submit_mutex};
-            while (!frame_ends.empty() && frame_ends.front().first <= decoded_total) {
-                decoded_frame = frame_ends.front().second;
-                frame_ends.pop_front();
+        if (coalesce_submits) {
+            did_submit_done = submit_done.exchange(false);
+            if (did_submit_done) {
+                VideoCore::EndCapture();
             }
-        }
-        if (decoded_frame != 0 && !rasterizer) {
-            Libraries::GnmDriver::NoteFramesRetired(decoded_frame);
-            decoded_frame = 0;
+            // BB_SUBMIT_LOCK=decode: pop any frame completed by the submissions decoded above so
+            // submit_done, NoteFramesRetired, and IdleSignal coalesce onto one Flush().
+            {
+                std::scoped_lock lk{submit_mutex};
+                while (!frame_ends.empty() && frame_ends.front().first <= decoded_total) {
+                    decoded_frame = frame_ends.front().second;
+                    frame_ends.pop_front();
+                }
+            }
+            if (decoded_frame != 0 && !rasterizer) {
+                Libraries::GnmDriver::NoteFramesRetired(decoded_frame);
+                decoded_frame = 0;
+            }
+        } else {
+            if (submit_done.exchange(false)) {
+                VideoCore::EndCapture();
+                if (rasterizer && rasterizer->PipeSignals()) {
+                    // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
+                    // frame (this thread decodes the next one meanwhile instead of waiting for it).
+                    static constexpr u8 none = 0;
+                    rasterizer->RunInOrder(
+                        [](Vulkan::Rasterizer& r, const u8*) {
+                            r.OnSubmit();
+                            r.Flush();
+                        },
+                        &none, 0);
+                } else if (rasterizer) {
+                    rasterizer->OnSubmit();
+                    rasterizer->Flush();
+                }
+            }
+            // BB_SUBMIT_LOCK=decode: a frame ended after its submissions were all decoded.
+            SignalDecodedFrames();
         }
 
         // bbport: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
