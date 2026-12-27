@@ -547,6 +547,11 @@ add_executable(tex-layer-core-test EXCLUDE_FROM_ALL ../tests/test_tex_layer_core
 target_include_directories(tex-layer-core-test PRIVATE shim)
 target_compile_options(tex-layer-core-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 
+add_executable(copy-pool-test EXCLUDE_FROM_ALL ../tests/test_copy_pool.cpp shim/bbport_copy.cpp)
+target_include_directories(copy-pool-test PRIVATE shim shadps4)
+target_link_libraries(copy-pool-test PRIVATE Threads::Threads)
+target_compile_options(copy-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+
 if (APPLE)
     add_executable(mtl-warm-archive-test EXCLUDE_FROM_ALL ../tests/test_mtl_warm_archive.mm
         shadps4/video_core/renderer_metal/mtl_pso_cache.mm
@@ -582,7 +587,7 @@ if (BUILD_TESTING)
     set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test pacer-wait-test thermal-step-test copy-hoist-test metal-memory-accounting-test range-set-test barrier-tracker-test stage-specialization-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
         cp-decoder-test settings-test trophy-queue-test upscaler-support-test pipeline-ahead-seen-test
-        render-boundary-core-test tex-layer-core-test)
+        render-boundary-core-test tex-layer-core-test copy-pool-test)
     if (APPLE)
         list(APPEND BBGPU_TESTS mtl-warm-archive-test)
     endif()

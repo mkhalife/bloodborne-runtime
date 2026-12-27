@@ -79,19 +79,21 @@ public:
         while (true) {
             Task task;
             {
-                std::scoped_lock lk{mutex};
-                if (pending == 0 && epochs.size() == 1 && !draining) {
-                    return;
-                }
-                if (!async_tasks.empty()) {
-                    task = std::move(async_tasks.front());
-                    async_tasks.pop_front();
+                std::unique_lock lk{mutex};
+                while (true) {
+                    if (pending == 0 && epochs.size() == 1 && !draining) {
+                        return;
+                    }
+                    if (!async_tasks.empty()) {
+                        task = std::move(async_tasks.front());
+                        async_tasks.pop_front();
+                        break;
+                    }
+                    done_cv.wait(lk);
                 }
             }
             if (task.run) {
                 RunAsync(task);
-            } else {
-                std::this_thread::yield();
             }
         }
     }
@@ -108,8 +110,11 @@ public:
         cv.notify_all();
         Work(*job);
         // Workers only call the task for indices below count, all done before this returns.
-        while (job->done.load(std::memory_order_acquire) < count) {
-            std::this_thread::yield();
+        if (job->done.load(std::memory_order_acquire) < count) {
+            std::unique_lock lk{job->done_mutex};
+            job->done_cv.wait(lk, [&] {
+                return job->done.load(std::memory_order_acquire) >= count;
+            });
         }
         std::scoped_lock lk{mutex};
         if (current == job) {
@@ -133,6 +138,8 @@ private:
         std::size_t count{};
         std::atomic<std::size_t> next{0};
         std::atomic<std::size_t> done{0};
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
     };
 
     void RunAsync(Task& task) {
@@ -172,6 +179,10 @@ private:
             lk.lock();
         }
         draining = false;
+        if (pending == 0 && epochs.size() == 1) {
+            lk.unlock();
+            done_cv.notify_all();
+        }
     }
 
     static void Work(Job& job) {
@@ -179,7 +190,10 @@ private:
         in_copy_thread = true;
         for (std::size_t i; (i = job.next.fetch_add(1, std::memory_order_relaxed)) < job.count;) {
             (*job.task)(i);
-            job.done.fetch_add(1, std::memory_order_release);
+            if (job.done.fetch_add(1, std::memory_order_acq_rel) + 1 == job.count) {
+                std::lock_guard lk{job.done_mutex};
+                job.done_cv.notify_all();
+            }
         }
         in_copy_thread = was;
     }
@@ -214,6 +228,7 @@ private:
     std::vector<std::thread> threads;
     std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::shared_ptr<Job> current;
     u64 generation = 0;
     bool stop = false;
