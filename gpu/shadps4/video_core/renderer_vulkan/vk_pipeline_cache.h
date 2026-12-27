@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <shared_mutex>
@@ -53,6 +54,10 @@ struct Program {
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,
     /// whose user data the GPU thread rewrites every draw). Guarded by programs_mutex.
     std::unique_ptr<Shader::Info> info_template;
+    /// bbport: cached render-boundary compiled plan pointer and negative-cache generation
+    /// (bbport_render_boundary.cpp).
+    mutable std::atomic<const void*> flat_plan_ptr{nullptr};
+    mutable std::atomic<std::uint64_t> flat_plan_gen{0};
 
     Program() = default;
     Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)

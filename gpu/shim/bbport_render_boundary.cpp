@@ -137,14 +137,31 @@ struct Record {
     u64 input_layout;       // the draw state's (+0x0): it decides which slot each attribute reads
 };
 
+using BbRenderBoundaryCore::CaptureTable;
+using BbRenderBoundaryCore::CompactFlagCompute;
+using BbRenderBoundaryCore::CompactFlagOverflow;
+using BbRenderBoundaryCore::CompactFlatSlot;
+using BbRenderBoundaryCore::CompactFlatSnapshot;
+using BbRenderBoundaryCore::CompactReadResult;
+using BbRenderBoundaryCore::CompiledPlan;
+using BbRenderBoundaryCore::MaxCompactCbSizes;
+using BbRenderBoundaryCore::MaxCompactValues;
+using BbRenderBoundaryCore::PlanOp;
+using BbRenderBoundaryCore::PlanOpKind;
+
 struct Pending {
     bool valid;
+    bool compact;
     Record record;
     u64 context;
     u64 constant_buffer[StageCount][14]; // the CgConstantBuffer objects, by slot
     u64 managed_index;                   // the managed index buffer's CgBuffer, and its offset
     u64 managed_index_offset;
     u64 managed_vertex[32];              // the managed vertex buffers' CgBuffers, by slot
+    CompactFlatSnapshot compact_snap;
+    u64 compact_cb_ptrs[MaxCompactCbSizes];
+    u8 compact_cb_pos[MaxCompactCbSizes];
+    u8 compact_cb_total;
 };
 thread_local Pending pending;
 
@@ -155,6 +172,7 @@ struct Slot {
     Record record;
 };
 Slot* slots = nullptr;
+CompactFlatSlot* compact_slots = nullptr; // FlatFill L2-resident ring (4 MiB)
 bool observing = false;
 bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
 /// N2.3: BB_RENDER_BOUNDARY=flat-check (the worker also fills the flattened user data of mesh
@@ -162,13 +180,14 @@ bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
 /// walker).
 enum FlatMode { FlatOff, FlatCheck, FlatFill };
 FlatMode flat_mode = FlatOff;
-struct Plan;
-const Plan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
+const CompiledPlan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
+void SyncCaptureTable();
 u64 image_base = 0;
 std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0}, next_number{1};
 std::atomic<u64> cb_lookup_checked{0}, cb_lookup_differ{0};
 std::atomic<bool> plans_dirty{false};
 bool report_stats = false;
+bool track_stats = false; // report_stats || flat_mode != FlatFill (keeps flat-check/observe identical)
 // N2.4's compute passes: commitCompute's calls, dispatches filed, libGnm dispatches without a
 // compute state pending.
 std::atomic<u64> compute_calls{0}, dispatches_filed{0}, gnm_dispatch_without_state{0};
@@ -190,6 +209,8 @@ void CountDispatchSite(u64 back) {
 // The GPU thread's side (ObserveDispatch, GpuStageFlat, LearnGpuStage): the dispatch's record.
 Record gpu_compute_record;
 bool gpu_compute_has_record = false;
+thread_local std::shared_ptr<const CaptureTable> tl_capture_table;
+thread_local u64 tl_capture_gen = 0;
 struct ComputeTally {
     u64 packets = 0, found = 0, stages = 0, filled = 0, no_plan = 0, failed = 0, sharps = 0, differed = 0;
     // Dispatch stages without a record (the surface operations'): whose program walks resource
@@ -231,8 +252,11 @@ void CopyRecord(Record& to, const Record& from) {
         to.key = from.key;
         to.compute = from.compute;
         if (from.compute) {
+            to.shader[0] = from.shader[0];
             CopyFlatStage(to.stage[0], from.stage[0], true);
         } else {
+            to.shader[Vertex] = from.shader[Vertex];
+            to.shader[Pixel] = from.shader[Pixel];
             CopyFlatStage(to.stage[Vertex], from.stage[Vertex], false);
             CopyFlatStage(to.stage[Pixel], from.stage[Pixel], false);
         }
@@ -253,6 +277,7 @@ void File(const Record& record) {
     if (s & 1 || !slot.sequence.compare_exchange_strong(s, s + 1, std::memory_order_acquire)) {
         return; // another thread is writing it: drop this one
     }
+    std::atomic_thread_fence(std::memory_order_release);
     CopyRecord(slot.record, record);
     slot.sequence.store(s + 2, std::memory_order_release);
 }
@@ -354,8 +379,54 @@ void StartRecord() {
     pending.managed_index = 0;
 }
 
+bool FindCompactOrFull(u64 key, CompactFlatSnapshot& compact_out, Record& full_out, bool& is_compact) {
+    if (compact_slots) {
+        const CompactReadResult res = BbRenderBoundaryCore::ReadCompactSlot(compact_slots, key, compact_out);
+        if (res == CompactReadResult::Hit) {
+            is_compact = true;
+            return true;
+        }
+        if (res == CompactReadResult::Overflow) {
+            is_compact = false;
+            return Find(key, full_out);
+        }
+        return false;
+    }
+    is_compact = false;
+    return Find(key, full_out);
+}
+
+void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
+                         CompactFlatSnapshot& snap, u8& val_cursor, u8& cb_cursor) {
+    snap.plan_id[stage_idx] = plan.capture_id;
+    snap.tex_base[stage_idx] = val_cursor;
+    snap.tex_count[stage_idx] = plan.cap_tex_count;
+    for (u32 i = 0; i < plan.cap_tex_count; ++i) {
+        snap.values[val_cursor++] = Read<u64>(stage + StageTextures + 8u * plan.cap_tex_slots[i]);
+    }
+    snap.samp_base[stage_idx] = val_cursor;
+    snap.samp_count[stage_idx] = plan.cap_samp_count;
+    for (u32 i = 0; i < plan.cap_samp_count; ++i) {
+        snap.values[val_cursor++] = Read<u64>(stage + StageSamplers + 8u * plan.cap_samp_slots[i]);
+    }
+    snap.cb_base[stage_idx] = val_cursor;
+    snap.cb_size_base[stage_idx] = cb_cursor;
+    snap.cb_count[stage_idx] = plan.cap_cb_count;
+    for (u32 i = 0; i < plan.cap_cb_count; ++i) {
+        const u64 buffer = Read<u64>(stage + StageConstantBuffers + 8u * plan.cap_cb_slots[i]);
+        const u8 vpos = val_cursor++;
+        pending.compact_cb_ptrs[cb_cursor] = buffer;
+        pending.compact_cb_pos[cb_cursor] = vpos;
+        snap.cb_sizes[cb_cursor] = buffer ? Read<u32>(buffer + ConstantBufferSize) : 0u;
+        snap.values[vpos] = 0;
+        ++cb_cursor;
+    }
+}
+
 void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapshot* r) {
-    method_calls[tag].fetch_add(1, std::memory_order_relaxed);
+    if (track_stats) {
+        method_calls[tag].fetch_add(1, std::memory_order_relaxed);
+    }
     const u64 state = r->rsi;
     if (flat_mode == FlatFill) {
         if (Read<u64>(state + Stages + Hull * StageSize + StageShader) ||
@@ -364,15 +435,44 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
             pending.valid = false;
             return;
         }
+        const u64 vs_stage = state + Stages + Vertex * StageSize;
+        const u64 ps_stage = state + Stages + Pixel * StageSize;
+        const u64 vs_shader = Read<u64>(vs_stage + StageShader);
+        const u64 ps_shader = Read<u64>(ps_stage + StageShader);
+        const u64 vs_code = vs_shader ? Read<u64>(vs_shader + ShaderCode) : 0;
+        const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
+        SyncCaptureTable();
+        if (tl_capture_table && vs_code && ps_code) {
+            const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
+            const CompiledPlan* ps_cp = tl_capture_table->Find(ps_code);
+            if (vs_cp && ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)) {
+                u8 val_cursor = 0;
+                u8 cb_cursor = 0;
+                pending.compact_snap.flags = 0;
+                CaptureCompactStage(vs_stage, 0, *vs_cp, pending.compact_snap, val_cursor, cb_cursor);
+                CaptureCompactStage(ps_stage, 1, *ps_cp, pending.compact_snap, val_cursor, cb_cursor);
+                pending.compact_snap.values_total = val_cursor;
+                pending.compact_snap.cb_size_total = cb_cursor;
+                pending.compact_cb_total = cb_cursor;
+                pending.context = r->rdi;
+                pending.compact = true;
+                pending.valid = true;
+                return;
+            }
+        }
+        pending.compact = false;
         Record& d = pending.record;
         d.method = u32(tag);
         d.compute = false;
+        d.shader[Vertex] = vs_code;
+        d.shader[Pixel] = ps_code;
         pending.context = r->rdi;
-        ReadStage(state + Stages + Vertex * StageSize, Vertex, d);
-        ReadStage(state + Stages + Pixel * StageSize, Pixel, d);
+        ReadStage(vs_stage, Vertex, d);
+        ReadStage(ps_stage, Pixel, d);
         pending.valid = true;
         return;
     }
+    pending.compact = false;
     StartRecord();
     Record& d = pending.record;
     d.method = u32(tag);
@@ -442,18 +542,33 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
 bool FileAndTag(const Core::GuestRegisterSnapshot* r);
 
 void __attribute__((sysv_abi)) OnGnmDraw(u64, const Core::GuestRegisterSnapshot* r) {
-    if (!pending.valid || pending.record.compute) {
-        gnm_without_method.fetch_add(1, std::memory_order_relaxed);
+    if (!pending.valid || (!pending.compact && pending.record.compute)) {
+        if (track_stats) {
+            gnm_without_method.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
-    // Only the method's own draw takes the record: a draw the method makes through something else
-    // first (a fast-clear resolve when a render target changes) returns elsewhere.
-    const u64 back = Read<u64>(r->rsp) - image_base, method = pending.record.method;
-    if (back - method_offsets[method] >= method_sizes[method]) {
-        gnm_nested.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (!pending.compact) {
+        // Only the method's own draw takes the record: a draw the method makes through something else
+        // first (a fast-clear resolve when a render target changes) returns elsewhere.
+        const u64 back = Read<u64>(r->rsp) - image_base, method = pending.record.method;
+        if (back - method_offsets[method] >= method_sizes[method]) {
+            if (track_stats) {
+                gnm_nested.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+    } else {
+        const u64 back = Read<u64>(r->rsp) - image_base;
+        // Fast range check across all 6 CG::GraphicsContext draw methods (0x21696c0..0x2169b92).
+        if (back - method_offsets[0] >= (method_offsets[Methods - 1] + method_sizes[Methods - 1] - method_offsets[0])) {
+            if (track_stats) {
+                gnm_nested.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
     }
-    if (FileAndTag(r)) {
+    if (FileAndTag(r) && track_stats) {
         filed.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -466,11 +581,29 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
     u32* at = reinterpret_cast<u32*>(Read<u64>(buffer + CommandPointer));
     const u64 end = Read<u64>(buffer + CommandEnd);
     if (end < reinterpret_cast<u64>(at + 3)) {
-        no_room.fetch_add(1, std::memory_order_relaxed); // the draw refills the buffer itself
+        if (track_stats) {
+            no_room.fetch_add(1, std::memory_order_relaxed); // the draw refills the buffer itself
+        }
         return false;
     }
     // The binder has run: the buffer manager knows this draw's constant buffers.
     const u64 manager = pending.context + ContextBufferManager;
+    if (pending.compact) {
+        for (u32 i = 0; i < pending.compact_cb_total; ++i) {
+            const u64 cb = pending.compact_cb_ptrs[i];
+            pending.compact_snap.values[pending.compact_cb_pos[i]] =
+                cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+        }
+        const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
+        pending.compact_snap.key = number;
+        BbRenderBoundaryCore::WriteCompactSlot(compact_slots, pending.compact_snap);
+        at[0] = NopTwoDwords;
+        at[1] = TagPayload;
+        at[2] = u32(number);
+        const u64 next = reinterpret_cast<u64>(at + 3);
+        std::memcpy(reinterpret_cast<void*>(buffer + CommandPointer), &next, sizeof(next));
+        return true;
+    }
     const auto resolve_stage = [&](int s) {
         for (u32 i = 0; i < 14; ++i) {
             if (const u64 cb = pending.constant_buffer[s][i]) {
@@ -528,6 +661,10 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
     const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
     pending.record.key = number;
     File(pending.record);
+    if (compact_slots) {
+        BbRenderBoundaryCore::WriteCompactOverflow(
+            compact_slots, number, pending.record.compute ? CompactFlagCompute : 0u);
+    }
     at[0] = NopTwoDwords;
     at[1] = TagPayload;
     at[2] = u32(number);
@@ -538,18 +675,19 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
 
 // N2.4: commitCompute (rsi: the context, rdx: the ComputeState): the dispatch's record.
 void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot* r) {
-    compute_calls.fetch_add(1, std::memory_order_relaxed);
+    if (track_stats) {
+        compute_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     if (flat_mode != FlatFill) {
         StartRecord();
     }
+    pending.compact = false;
     Record& d = pending.record;
     d.compute = true;
     pending.context = r->rsi;
     const u64 stage = r->rdx + ComputeStage;
     const u64 shader = Read<u64>(stage + StageShader);
-    if (flat_mode != FlatFill) {
-        d.shader[0] = shader ? Read<u64>(shader + ShaderCode) : 0;
-    }
+    d.shader[0] = shader ? Read<u64>(shader + ShaderCode) : 0;
     ReadStage(stage, 0, d);
     for (u32 i = 0; i < WritableSlots; ++i) {
         d.stage[0].writable[i] = Read<u64>(r->rdx + ComputeWritable + 8 * i);
@@ -560,12 +698,14 @@ void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot*
 // libGnm's dispatch after commitCompute: the dispatch takes the compute record (a draw method's
 // record is left for its own draw).
 void __attribute__((sysv_abi)) OnGnmDispatch(u64, const Core::GuestRegisterSnapshot* r) {
-    if (!pending.valid || !pending.record.compute) {
-        gnm_dispatch_without_state.fetch_add(1, std::memory_order_relaxed);
-        CountDispatchSite(bbcpu_guest_return(Read<u64>(r->rsp)) - image_base);
+    if (!pending.valid || pending.compact || !pending.record.compute) {
+        if (track_stats) {
+            gnm_dispatch_without_state.fetch_add(1, std::memory_order_relaxed);
+            CountDispatchSite(bbcpu_guest_return(Read<u64>(r->rsp)) - image_base);
+        }
         return;
     }
-    if (FileAndTag(r)) {
+    if (FileAndTag(r) && track_stats) {
         dispatches_filed.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -709,8 +849,24 @@ struct SlotMap {
     std::vector<std::array<u32, 4>> buffer_raw;
     std::vector<bool> buffer_raw_known;
     u64 draws = 0;
+    u64 code_address = 0;
+    bool code_ambiguous = false;
     bool has_plan = false;
+    bool plan_dirty = true;
 };
+
+void NoteCodeAddress(SlotMap& map, u64 code_address) {
+    if (!code_address || map.code_ambiguous) {
+        return;
+    }
+    if (!map.code_address) {
+        map.code_address = code_address;
+        map.plan_dirty = true;
+    } else if (map.code_address != code_address) {
+        map.code_ambiguous = true;
+        map.plan_dirty = true;
+    }
+}
 struct PairHash {
     std::size_t operator()(const std::pair<const void*, u64>& key) const {
         return std::hash<const void*>()(key.first) ^ std::hash<u64>()(key.second) * 0x9e3779b97f4a7c15ull;
@@ -720,16 +876,20 @@ struct PairHash {
 std::unordered_map<std::pair<const void*, u64>, SlotMap, PairHash> slot_maps;
 
 template <std::size_t N>
-void Narrow(std::vector<std::bitset<N>>& list, std::size_t k, const std::bitset<N>& candidates, bool started) {
+bool Narrow(std::vector<std::bitset<N>>& list, std::size_t k, const std::bitset<N>& candidates, bool started) {
+    bool changed = false;
     if (list.size() <= k) {
         list.resize(k + 1);
         list[k].set();
+        changed = true;
     }
+    const std::bitset<N> before = list[k];
     if (!started) {
         list[k] = candidates;
     } else {
         list[k] &= candidates;
     }
+    return changed || list[k] != before;
 }
 
 template <std::size_t N>
@@ -932,6 +1092,9 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
         sampler_hash[slot] = r.sampler[slot] ? SlotHash(reinterpret_cast<const void*>(r.sampler[slot]), 16) : 0;
     }
     SlotMap& map = slot_maps[{p.program, 0}];
+    if (s >= 0 && s < StageCount) {
+        NoteCodeAddress(map, d.shader[s]);
+    }
     for (u32 k = 0; k < p.num_images; ++k) {
         const u32 hash = SlotHash(&p.image_sharps[k], sizeof(AmdGpu::Image));
         std::bitset<ImageSlots> candidates;
@@ -940,7 +1103,9 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
         }
         ++resources.read[Texture];
         resources.found[Texture] += candidates.any();
-        Narrow(map.images, k, candidates, map.started);
+        if (Narrow(map.images, k, candidates, map.started)) {
+            map.plan_dirty = true;
+        }
     }
     for (u32 k = 0; k < p.num_samplers; ++k) {
         const u32 hash = SlotHash(&p.sampler_sharps[k], 16);
@@ -950,7 +1115,9 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
         }
         ++resources.read[Sampler];
         resources.found[Sampler] += candidates.any();
-        Narrow(map.samplers, k, candidates, map.started);
+        if (Narrow(map.samplers, k, candidates, map.started)) {
+            map.plan_dirty = true;
+        }
     }
     ++map.draws;
     if (flat_mode != FlatOff && p.program && p.flat) {
@@ -969,6 +1136,9 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
                 map.buffer_raw[k][i] = loaded && ok ? p.flat[fetch.offsets[i]] : fetch.immediates[i];
             }
             map.buffer_raw_known[k] = ok;
+            if (ok) {
+                map.plan_dirty = true;
+            }
         }
     }
     for (u32 k = 0; k < p.num_buffers; ++k) {
@@ -989,7 +1159,9 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
             ++resources.read[ConstantBuffer];
             resources.found[ConstantBuffer] += candidates.any();
         }
-        Narrow(map.buffers, k, candidates, map.started);
+        if (Narrow(map.buffers, k, candidates, map.started)) {
+            map.plan_dirty = true;
+        }
     }
     map.started = true;
     if (take_mesh_draws && d.mesh) {
@@ -1095,29 +1267,62 @@ void ReportSlotMaps() {
 // default samplers) is filled only while its candidates still agree: the right slot is always
 // among them, so then any gives its sharp.
 constexpr u64 PlanDraws = 256;
-// Candidate slots by resource, as lists (usually one slot: testing all 128 bits of every image
-// of every draw was the fill's main cost).
-using Candidates = std::vector<u8>;
-template <std::size_t N>
-Candidates CandidatesOf(const std::bitset<N>& bits) {
-    Candidates slots;
-    for (u32 i = 0; i < N; ++i) {
-        if (bits[i]) {
-            slots.push_back(u8(i));
-        }
-    }
-    return slots;
+using Plans = std::unordered_map<const void*, const CompiledPlan*>;
+std::mutex plans_mutex;
+// Immutable CompiledPlan objects owned for the lifetime of the process so Program::flat_plan_ptr
+// and CaptureTable pointers remain valid without locking or refcounting on hot paths.
+std::vector<std::unique_ptr<CompiledPlan>> plans_archive;
+std::vector<u64> invalidated_capture_ids;
+std::shared_ptr<const Plans> published_plans;
+std::shared_ptr<const CaptureTable> published_capture_table;
+std::atomic<u64> plans_generation{0};
+u64 next_capture_id = 1;
+
+bool IsCaptureInvalidatedLocked(u64 capture_id) {
+    return std::find(invalidated_capture_ids.begin(), invalidated_capture_ids.end(), capture_id) !=
+           invalidated_capture_ids.end();
 }
 
-struct Plan {
-    std::vector<Candidates> images, samplers;
-    std::vector<std::bitset<BufferSlots>> buffers; // all bits: the null buffer
-    std::vector<std::array<u32, 4>> buffer_raw;
-};
-using Plans = std::unordered_map<const void*, Plan>;
-std::mutex plans_mutex;
-std::shared_ptr<const Plans> published_plans;
-std::atomic<u64> plans_generation{0};
+void InvalidateCaptureIds(u64 bad_a, u64 bad_b) {
+    if (!bad_a && !bad_b) {
+        return;
+    }
+    std::scoped_lock lock{plans_mutex};
+    bool added = false;
+    for (const u64 id : {bad_a, bad_b}) {
+        if (id && !IsCaptureInvalidatedLocked(id)) {
+            invalidated_capture_ids.push_back(id);
+            added = true;
+        }
+    }
+    if (!added || !published_capture_table) {
+        return;
+    }
+    auto next_table = std::make_shared<CaptureTable>(*published_capture_table);
+    bool changed = false;
+    for (auto& entry : next_table->entries) {
+        if (entry.plan && (entry.plan->capture_id == bad_a || entry.plan->capture_id == bad_b)) {
+            entry.plan = nullptr; // mark ambiguous so reused shader address stops compact capture
+            changed = true;
+        }
+    }
+    if (changed) {
+        published_capture_table = std::move(next_table);
+        plans_generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void InvalidateCaptureMismatch(const CompiledPlan& plan, const CompactFlatSnapshot& snap, int stage_idx) {
+    if (stage_idx < 0 || stage_idx > 1) {
+        return;
+    }
+    const u64 bad_a = plan.capture_id;
+    const u64 bad_b = snap.plan_id[stage_idx];
+    if (bad_a == bad_b) {
+        return;
+    }
+    InvalidateCaptureIds(bad_a, bad_b);
+}
 struct FlatTally {
     std::atomic<u64> stages, filled, no_record, no_plan, failed, sharps, differed, gpu_filled, gpu_failed;
     // Of the stages without a record (or not a vertex or pixel stage of an untessellated draw): those
@@ -1126,7 +1331,9 @@ struct FlatTally {
 } flat_tally;
 // The GPU thread's record of the draw it is drawing (ObserveDraw, flat mode).
 Record gpu_record;
+CompactFlatSnapshot gpu_compact;
 bool gpu_has_record = false;
+bool gpu_has_compact = false;
 
 // Buffer candidates that are all writable resources: the object holds the whole V#.
 bool WritableOnly(const std::bitset<BufferSlots>& bits) {
@@ -1138,6 +1345,173 @@ bool WritableOnly(const std::bitset<BufferSlots>& bits) {
     return bits.any();
 }
 
+template <typename T>
+bool FillOpOffsets(const Shader::SharpFetch<T>& fetch, u32 max_dwords, u32 flat_size, PlanOp& op) {
+    op.load_mask = 0;
+    op.dword_count = u8(max_dwords);
+    for (u32 i = 0; i < max_dwords && i < Shader::SharpFetch<T>::N; ++i) {
+        if (!((fetch.load_mask >> i) & 1u)) {
+            continue;
+        }
+        if (fetch.offsets[i] >= flat_size || fetch.offsets[i] > UINT16_MAX) {
+            return false;
+        }
+        op.load_mask |= u8(1u << i);
+        op.offsets[i] = u16(fetch.offsets[i]);
+    }
+    return true;
+}
+
+std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const SlotMap& map) {
+    const Shader::Info& info = prog->info_template ? *prog->info_template : prog->info;
+    const u32 flat_size = info.srt_info.flattened_bufsize_dw;
+    if (map.images.size() != info.images.size() || map.samplers.size() != info.samplers.size() ||
+        map.buffers.size() != info.buffers.size()) {
+        return nullptr;
+    }
+    auto plan = std::make_unique<CompiledPlan>();
+    plan->capture_id = next_capture_id++;
+    plan->flat_bufsize_dw = flat_size;
+    plan->expected_images = u32(info.images.size());
+    plan->expected_samplers = u32(info.samplers.size());
+    plan->expected_buffers = u32(info.buffers.size());
+    bool fits_compact = !map.code_ambiguous && map.code_address != 0;
+
+    for (u32 k = 0; k < info.images.size(); ++k) {
+        const auto& bits = map.images[k];
+        PlanOp op{};
+        op.kind = PlanOpKind::Image;
+        if (!FillOpOffsets(info.images[k].sharp_fetch, 8u, flat_size, op)) {
+            return nullptr;
+        }
+        op.cand_offset = u16(plan->candidates.size());
+        for (u32 slot = 0; slot < ImageSlots; ++slot) {
+            if (!bits[slot]) {
+                continue;
+            }
+            plan->candidates.push_back(u8(slot));
+            u8 cidx = 0;
+            if (fits_compact && slot < StageTextureSlots &&
+                BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_tex_slots, u8(slot), StageTextureSlots, cidx)) {
+                plan->compact_cands.push_back(cidx);
+            } else {
+                fits_compact = false;
+                plan->compact_cands.push_back(0);
+            }
+        }
+        const std::size_t added = plan->candidates.size() - op.cand_offset;
+        if (added == 0 || added > 255u || plan->candidates.size() > UINT16_MAX) {
+            return nullptr;
+        }
+        op.cand_count = u8(added);
+        plan->ops.push_back(op);
+    }
+
+    for (u32 k = 0; k < info.samplers.size(); ++k) {
+        const auto& bits = map.samplers[k];
+        PlanOp op{};
+        op.kind = PlanOpKind::Sampler;
+        if (!FillOpOffsets(info.samplers[k].sharp_fetch, 4u, flat_size, op)) {
+            return nullptr;
+        }
+        op.cand_offset = u16(plan->candidates.size());
+        for (u32 slot = 0; slot < 16u; ++slot) {
+            if (!bits[slot]) {
+                continue;
+            }
+            plan->candidates.push_back(u8(slot));
+            u8 cidx = 0;
+            if (fits_compact &&
+                BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_samp_slots, u8(slot), 16u, cidx)) {
+                plan->compact_cands.push_back(cidx);
+            } else {
+                fits_compact = false;
+                plan->compact_cands.push_back(0);
+            }
+        }
+        const std::size_t added = plan->candidates.size() - op.cand_offset;
+        if (added == 0 || added > 255u || plan->candidates.size() > UINT16_MAX) {
+            return nullptr;
+        }
+        op.cand_count = u8(added);
+        plan->ops.push_back(op);
+    }
+
+    for (u32 k = 0; k < info.buffers.size(); ++k) {
+        const auto& bits = map.buffers[k];
+        if (info.buffers[k].IsSpecial() || bits.all()) {
+            continue;
+        }
+        if (WritableOnly(bits)) {
+            fits_compact = false;
+            PlanOp op{};
+            op.kind = PlanOpKind::WritableBuf;
+            if (!FillOpOffsets(info.buffers[k].sharp_fetch, 4u, flat_size, op)) {
+                return nullptr;
+            }
+            op.cand_offset = u16(plan->candidates.size());
+            for (u32 w = 0; w < WritableSlots; ++w) {
+                if (!bits[ConstantBufferSlots + w]) {
+                    continue;
+                }
+                plan->candidates.push_back(u8(w));
+                plan->compact_cands.push_back(0);
+            }
+            const std::size_t added = plan->candidates.size() - op.cand_offset;
+            if (added == 0 || added > 255u || plan->candidates.size() > UINT16_MAX) {
+                return nullptr;
+            }
+            op.cand_count = u8(added);
+            plan->ops.push_back(op);
+            continue;
+        }
+        for (u32 w = 0; w < WritableSlots; ++w) {
+            if (bits[ConstantBufferSlots + w]) {
+                return nullptr; // mixed CB and writable: walker decides
+            }
+        }
+        PlanOp op{};
+        op.kind = PlanOpKind::ConstBuffer;
+        if (!FillOpOffsets(info.buffers[k].sharp_fetch, 4u, flat_size, op)) {
+            return nullptr;
+        }
+        if (k >= map.buffer_raw.size()) {
+            return nullptr;
+        }
+        std::memcpy(op.raw, map.buffer_raw[k].data(), sizeof(op.raw));
+        op.cand_offset = u16(plan->candidates.size());
+        for (u32 c = 0; c < ConstantBufferSlots; ++c) {
+            if (!bits[c]) {
+                continue;
+            }
+            plan->candidates.push_back(u8(c));
+            u8 cidx = 0;
+            if (fits_compact &&
+                BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_cb_slots, u8(c), ConstantBufferSlots, cidx)) {
+                plan->compact_cands.push_back(cidx);
+            } else {
+                fits_compact = false;
+                plan->compact_cands.push_back(0);
+            }
+        }
+        const std::size_t added = plan->candidates.size() - op.cand_offset;
+        if (added == 0 || added > 255u || plan->candidates.size() > UINT16_MAX) {
+            return nullptr;
+        }
+        op.cand_count = u8(added);
+        plan->ops.push_back(op);
+    }
+
+    const u32 cap_total = u32(plan->cap_tex_slots.size() + plan->cap_samp_slots.size() + plan->cap_cb_slots.size());
+    if (fits_compact && cap_total <= MaxCompactValues && plan->cap_cb_slots.size() <= MaxCompactCbSizes) {
+        plan->fits_compact = true;
+        plan->cap_tex_count = u8(plan->cap_tex_slots.size());
+        plan->cap_samp_count = u8(plan->cap_samp_slots.size());
+        plan->cap_cb_count = u8(plan->cap_cb_slots.size());
+    }
+    return plan;
+}
+
 // Why learnt programs have no plan (the last PublishPlans): a resource of each kind with no
 // candidate slot, or a buffer whose V# dwords the walker never gave.
 struct Incomplete {
@@ -1146,12 +1520,15 @@ struct Incomplete {
 
 void PublishPlans() {
     auto plans = std::make_shared<Plans>();
+    auto capture = std::make_shared<CaptureTable>();
     Incomplete why;
-    for (const auto& [key, map] : slot_maps) {
+    std::scoped_lock lock{plans_mutex};
+    const std::shared_ptr<const Plans> prev = published_plans;
+    capture->Init(slot_maps.size());
+    for (auto& [key, map] : slot_maps) {
         if (key.second != 0 || map.draws < PlanDraws) {
             continue; // vertex attribute maps, or not learnt long enough
         }
-        Plan plan;
         bool images = true, samplers = true, buffers = true, raw = true;
         for (const auto& bits : map.images) {
             images = images && bits.any();
@@ -1164,27 +1541,44 @@ void PublishPlans() {
             const bool known = k < map.buffer_raw_known.size() && map.buffer_raw_known[k];
             buffers = buffers && (bits.all() || bits.any());
             raw = raw && (bits.all() || !bits.any() || known || WritableOnly(bits));
-            plan.buffer_raw.push_back(known ? map.buffer_raw[k] : std::array<u32, 4>{});
         }
         const bool complete = images && samplers && buffers && raw;
         why.image += !images;
         why.sampler += !samplers;
         why.buffer += !buffers;
         why.buffer_raw += !raw;
-        for (const auto& bits : map.images) {
-            plan.images.push_back(CandidatesOf(bits));
+        if (!complete) {
+            continue;
         }
-        for (const auto& bits : map.samplers) {
-            plan.samplers.push_back(CandidatesOf(bits));
+        const CompiledPlan* compiled = nullptr;
+        if (prev && (flat_mode == FlatFill || !map.plan_dirty)) {
+            const auto existing = prev->find(key.first);
+            if (existing != prev->end()) {
+                compiled = existing->second;
+            }
         }
-        plan.buffers = map.buffers;
-        if (complete) {
-            plans->emplace(key.first, std::move(plan));
+        if (!compiled) {
+            const auto* prog = static_cast<const Vulkan::Program*>(key.first);
+            if (!prog) {
+                continue;
+            }
+            auto owned = CompilePlan(prog, map);
+            if (!owned) {
+                continue;
+            }
+            compiled = owned.get();
+            plans_archive.push_back(std::move(owned));
+        }
+        map.plan_dirty = false;
+        plans->emplace(key.first, compiled);
+        if (compiled->fits_compact && !map.code_ambiguous && map.code_address &&
+            !IsCaptureInvalidatedLocked(compiled->capture_id)) {
+            capture->Insert(map.code_address, compiled);
         }
     }
     incomplete = why;
-    std::scoped_lock lock{plans_mutex};
     published_plans = std::move(plans);
+    published_capture_table = std::move(capture);
     plans_generation.fetch_add(1, std::memory_order_release);
     plans_dirty.store(false, std::memory_order_release);
 }
@@ -1199,158 +1593,188 @@ void PublishIfDirty() {
 thread_local u32 worker_tag_number = 0;
 thread_local const void* worker_tag_next = nullptr;
 thread_local bool worker_has_record = false;
+thread_local bool worker_has_compact = false;
 thread_local Record worker_record;
+thread_local CompactFlatSnapshot worker_compact;
 thread_local std::shared_ptr<const Plans> worker_plans;
 thread_local u64 worker_plans_generation = 0;
 
-const Plan* WorkerPlan(const void* program) {
-    const u64 generation = plans_generation.load(std::memory_order_acquire);
+void SyncWorkerPlans(u64 generation) {
     if (generation != worker_plans_generation) {
         std::scoped_lock lock{plans_mutex};
         worker_plans = published_plans;
         worker_plans_generation = generation;
     }
+}
+
+void SyncCaptureTable() {
+    const u64 generation = plans_generation.load(std::memory_order_acquire);
+    if (generation != tl_capture_gen) {
+        std::scoped_lock lock{plans_mutex};
+        tl_capture_table = published_capture_table;
+        tl_capture_gen = generation;
+    }
+}
+
+const CompiledPlan* WorkerPlan(const void* program) {
+    if (!program) {
+        return nullptr;
+    }
+    const auto* prog = static_cast<const Vulkan::Program*>(program);
+    if (flat_mode == FlatFill) {
+        if (const void* cached = prog->flat_plan_ptr.load(std::memory_order_acquire)) {
+            return static_cast<const CompiledPlan*>(cached);
+        }
+        const u64 generation = plans_generation.load(std::memory_order_acquire);
+        if (prog->flat_plan_gen.load(std::memory_order_acquire) == generation) {
+            return nullptr;
+        }
+        SyncWorkerPlans(generation);
+        if (!worker_plans) {
+            return nullptr;
+        }
+        const auto it = worker_plans->find(program);
+        if (it == worker_plans->end()) {
+            prog->flat_plan_gen.store(generation, std::memory_order_release);
+            return nullptr;
+        }
+        const CompiledPlan* plan = it->second;
+        prog->flat_plan_ptr.store(plan, std::memory_order_release);
+        return plan;
+    }
+    const u64 generation = plans_generation.load(std::memory_order_acquire);
+    SyncWorkerPlans(generation);
     if (!worker_plans) {
         return nullptr;
     }
     const auto it = worker_plans->find(program);
-    return it == worker_plans->end() ? nullptr : &it->second;
+    return it == worker_plans->end() ? nullptr : it->second;
 }
 
-// The dwords of a sharp the shader loads from the flattened user data, written where it loads them.
-template <typename T, std::size_t N>
-bool Place(const Shader::SharpFetch<T>& fetch, const std::array<u32, N>& dwords, std::vector<u32>& flat) {
-    for (u32 i = 0; i < N && i < Shader::SharpFetch<T>::N; ++i) {
-        if (!((fetch.load_mask >> i) & 1)) {
-            continue;
-        }
-        if (fetch.offsets[i] >= flat.size()) {
-            return false;
-        }
-        flat[fetch.offsets[i]] = dwords[i];
-    }
-    return true;
-}
-
-// The flattened user data of `info`'s stage from the draw state: the user-data registers, then
-// each resource's sharp at its offsets. False when a resource has no sharp there.
-// The sharp of a resource with candidate slots `bits`, if every candidate holds the same one
-// (`read` gives a slot's object address, or 0 for an empty slot).
-template <std::size_t Dwords>
-bool AgreedSharp(const Candidates& slots, auto read, std::array<u32, Dwords>& out) {
-    bool found = false;
-    for (const u8 slot : slots) {
-        const u64 address = read(slot);
-        if (!address) {
-            return false;
-        }
-        std::array<u32, Dwords> dwords;
-        std::memcpy(dwords.data(), reinterpret_cast<const void*>(address), sizeof(dwords));
-        if (!found) {
-            out = dwords;
-            found = true;
-        } else if (dwords != out) {
-            return false; // the candidates disagree now: the walker decides
-        }
-    }
-    return found;
-}
-
-bool FillFrom(const Plan& plan, const Record::Resources& r, const Shader::Info& info, std::vector<u32>& flat) {
-    if (plan.images.size() != info.images.size() || plan.samplers.size() != info.samplers.size() ||
-        plan.buffers.size() != info.buffers.size()) {
+bool FillFromCompiled(const CompiledPlan& plan, const Record::Resources& r,
+                      const Shader::Info& info, std::vector<u32>& flat) {
+    if (plan.expected_images != info.images.size() ||
+        plan.expected_samplers != info.samplers.size() ||
+        plan.expected_buffers != info.buffers.size()) {
         return false;
     }
-    flat.assign(info.srt_info.flattened_bufsize_dw, 0);
-    if (flat.size() < info.user_data.size()) {
+    if (!BbRenderBoundaryCore::PrepareFlatBuffer(
+            flat, plan.flat_bufsize_dw,
+            std::span<const u32>(info.user_data.data(), info.user_data.size()))) {
         return false;
     }
-    std::memcpy(flat.data(), info.user_data.data(), info.user_data.size_bytes());
-    for (u32 k = 0; k < info.images.size(); ++k) {
-        std::array<u32, 8> dwords;
-        const auto texture = [&](u32 slot) {
-            if (slot >= StageTextureSlots) {
-                const u64 object = r.writable[slot - StageTextureSlots];
-                return object ? object + WritableSharp : 0;
-            }
-            return slot < r.textures && r.texture[slot] ? r.texture[slot] + TextureSharp : 0;
-        };
-        if (!AgreedSharp(plan.images[k], texture, dwords) || !Place(info.images[k].sharp_fetch, dwords, flat)) {
-            return false;
-        }
-    }
-    for (u32 k = 0; k < info.samplers.size(); ++k) {
-        std::array<u32, 4> dwords;
-        const auto sampler = [&](u32 slot) { return r.sampler[slot]; };
-        if (!AgreedSharp(plan.samplers[k], sampler, dwords) || !Place(info.samplers[k].sharp_fetch, dwords, flat)) {
-            return false;
-        }
-    }
-    for (u32 k = 0; k < info.buffers.size(); ++k) {
-        const auto& bits = plan.buffers[k];
-        if (info.buffers[k].IsSpecial() || bits.all()) {
-            continue; // the renderer's own buffer, or the null buffer: nothing loaded for it
-        }
-        if (WritableOnly(bits)) { // every candidate object with the same V#
-            std::array<u32, 4> dwords;
+    for (const PlanOp& op : plan.ops) {
+        switch (op.kind) {
+        case PlanOpKind::Image: {
+            u32 dwords[8];
             bool found = false;
-            for (u32 w = 0; w < WritableSlots; ++w) {
-                if (!bits[ConstantBufferSlots + w]) {
-                    continue;
+            for (u32 c = 0; c < op.cand_count; ++c) {
+                const u8 slot = plan.candidates[op.cand_offset + c];
+                const u64 address = slot >= StageTextureSlots
+                                        ? (r.writable[slot - StageTextureSlots]
+                                               ? r.writable[slot - StageTextureSlots] + WritableSharp
+                                               : 0)
+                                        : (slot < r.textures && r.texture[slot] ? r.texture[slot] + TextureSharp : 0);
+                if (!address) {
+                    return false;
                 }
+                if (!found) {
+                    std::memcpy(dwords, reinterpret_cast<const void*>(address), sizeof(dwords));
+                    found = true;
+                } else {
+                    u32 other[8];
+                    std::memcpy(other, reinterpret_cast<const void*>(address), sizeof(other));
+                    if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
+                        return false;
+                    }
+                }
+            }
+            if (!found) {
+                return false;
+            }
+            BbRenderBoundaryCore::ScatterPlanDwords(op, dwords, flat);
+            break;
+        }
+        case PlanOpKind::Sampler: {
+            u32 dwords[4];
+            bool found = false;
+            for (u32 c = 0; c < op.cand_count; ++c) {
+                const u8 slot = plan.candidates[op.cand_offset + c];
+                const u64 address = r.sampler[slot];
+                if (!address) {
+                    return false;
+                }
+                if (!found) {
+                    std::memcpy(dwords, reinterpret_cast<const void*>(address), sizeof(dwords));
+                    found = true;
+                } else {
+                    u32 other[4];
+                    std::memcpy(other, reinterpret_cast<const void*>(address), sizeof(other));
+                    if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
+                        return false;
+                    }
+                }
+            }
+            if (!found) {
+                return false;
+            }
+            BbRenderBoundaryCore::ScatterPlanDwords(op, dwords, flat);
+            break;
+        }
+        case PlanOpKind::ConstBuffer: {
+            s32 first_slot = -1;
+            for (u32 c = 0; c < op.cand_count; ++c) {
+                const u8 slot = plan.candidates[op.cand_offset + c];
+                if (!r.constant_buffer_address[slot]) {
+                    return false;
+                }
+                if (first_slot < 0) {
+                    first_slot = s32(slot);
+                } else if (r.constant_buffer_address[slot] != r.constant_buffer_address[first_slot] ||
+                           r.constant_buffer_size[slot] != r.constant_buffer_size[first_slot]) {
+                    return false;
+                }
+            }
+            if (first_slot < 0) {
+                return false;
+            }
+            u32 dwords[4];
+            BbRenderBoundaryCore::PackConstBufferDwords(
+                op.raw, r.constant_buffer_address[first_slot], r.constant_buffer_size[first_slot], dwords);
+            BbRenderBoundaryCore::ScatterPlanDwords(op, dwords, flat);
+            break;
+        }
+        case PlanOpKind::WritableBuf: {
+            u32 dwords[4];
+            bool found = false;
+            for (u32 c = 0; c < op.cand_count; ++c) {
+                const u8 w = plan.candidates[op.cand_offset + c];
                 if (!r.writable[w]) {
                     return false;
                 }
-                std::array<u32, 4> v;
-                std::memcpy(v.data(), reinterpret_cast<const void*>(r.writable[w] + WritableSharp), sizeof(v));
-                if (found && v != dwords) {
-                    return false;
+                if (!found) {
+                    std::memcpy(dwords, reinterpret_cast<const void*>(r.writable[w] + WritableSharp), sizeof(dwords));
+                    found = true;
+                } else {
+                    u32 other[4];
+                    std::memcpy(other, reinterpret_cast<const void*>(r.writable[w] + WritableSharp), sizeof(other));
+                    if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
+                        return false;
+                    }
                 }
-                dwords = v;
-                found = true;
             }
-            if (!Place(info.buffers[k].sharp_fetch, dwords, flat)) {
+            if (!found) {
                 return false;
             }
-            continue;
+            BbRenderBoundaryCore::ScatterPlanDwords(op, dwords, flat);
+            break;
         }
-        // Every candidate slot with the same address and size (a constant buffer and a writable
-        // resource both: the walker decides).
-        for (u32 w = 0; w < WritableSlots; ++w) {
-            if (bits[ConstantBufferSlots + w]) {
-                return false;
-            }
-        }
-        s32 slot = -1;
-        for (u32 c = 0; c < ConstantBufferSlots; ++c) {
-            if (!bits[c]) {
-                continue;
-            }
-            if (!r.constant_buffer_address[c]) {
-                return false;
-            }
-            if (slot < 0) {
-                slot = s32(c);
-            } else if (r.constant_buffer_address[c] != r.constant_buffer_address[slot] ||
-                       r.constant_buffer_size[c] != r.constant_buffer_size[slot]) {
-                return false;
-            }
-        }
-        if (slot < 0) {
-            return false;
-        }
-        AmdGpu::Buffer sharp;
-        std::memcpy(&sharp, plan.buffer_raw[k].data(), sizeof(sharp));
-        sharp.base_address = r.constant_buffer_address[slot];
-        sharp.num_records = (r.constant_buffer_size[slot] + 15) / 16;
-        std::array<u32, 4> dwords;
-        std::memcpy(dwords.data(), &sharp, sizeof(dwords));
-        if (!Place(info.buffers[k].sharp_fetch, dwords, flat)) {
-            return false;
         }
     }
     return true;
 }
+
+static_assert(offsetof(AmdGpu::Buffer, num_records) == 8, "PackConstBufferDwords layout");
 
 // The record's stage of a draw's shader stage: the vertex and pixel shaders of a draw that is
 // neither tessellated nor geometry-shaded (there the hardware's vertex stage runs the domain shader
@@ -1472,42 +1896,104 @@ void WorkerNoteTag(const void* nop) {
 void WorkerDraw(const void* packet) {
     // N2.4: every method draw with a record, not only mesh draws (the plans are learnt from all of
     // them, and the GPU thread's check holds for all).
-    worker_has_record =
-        packet == worker_tag_next && Find(worker_tag_number, worker_record) && !worker_record.compute;
+    if (packet != worker_tag_next) {
+        worker_has_record = false;
+        worker_has_compact = false;
+        return;
+    }
+    const bool ok = FindCompactOrFull(worker_tag_number, worker_compact, worker_record, worker_has_compact);
+    worker_has_record = ok && (worker_has_compact ? (worker_compact.flags & CompactFlagCompute) == 0
+                                                  : !worker_record.compute);
+    if (!worker_has_record) {
+        worker_has_compact = false;
+    }
 }
 
 bool WorkerFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
     if (flat_mode != FlatFill) {
         return false;
     }
-    flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
-    const int s = FillStage(worker_record, stage);
-    if (!worker_has_record || s < 0) {
-        flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
-        flat_tally.no_record_registers.fetch_add(!info.srt_info.walker_func, std::memory_order_relaxed);
+    if (track_stats) {
+        flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!worker_has_record) {
+        if (track_stats) {
+            flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
+            flat_tally.no_record_registers.fetch_add(!info.srt_info.walker_func, std::memory_order_relaxed);
+        }
         return false;
     }
-    const Plan* plan = WorkerPlan(program);
+    const int s = worker_has_compact
+                      ? (stage == Shader::HwStage::Vertex ? 0 : stage == Shader::HwStage::Fragment ? 1 : -1)
+                      : FillStage(worker_record, stage);
+    if (s < 0) {
+        if (track_stats) {
+            flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
+            flat_tally.no_record_registers.fetch_add(!info.srt_info.walker_func, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    const CompiledPlan* plan = WorkerPlan(program);
     if (!plan) {
-        flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
+        if (worker_has_compact && worker_compact.plan_id[s]) {
+            InvalidateCaptureIds(0, worker_compact.plan_id[s]);
+        }
+        if (track_stats) {
+            flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    if (!FillFrom(*plan, worker_record.stage[s], info, info.flattened_ud_buf)) {
-        flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+    const bool ok = worker_has_compact
+                        ? BbRenderBoundaryCore::FillFromCompact(
+                              *plan, worker_compact, s,
+                              std::span<const u32>(info.user_data.data(), info.user_data.size()),
+                              info.flattened_ud_buf)
+                        : FillFromCompiled(*plan, worker_record.stage[s], info, info.flattened_ud_buf);
+    if (!ok) {
+        if (worker_has_compact && worker_compact.plan_id[s] != plan->capture_id) {
+            InvalidateCaptureMismatch(*plan, worker_compact, s);
+        }
+        if (track_stats) {
+            flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+    if (track_stats) {
+        flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
 bool GpuFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
-    const int s = FillStage(gpu_record, stage);
-    const Plan* plan = s >= 0 && gpu_has_record ? WorkerPlan(program) : nullptr;
-    if (!plan || !FillFrom(*plan, gpu_record.stage[s], info, info.flattened_ud_buf)) {
-        flat_tally.gpu_failed.fetch_add(1, std::memory_order_relaxed);
+    if (!gpu_has_record) {
+        if (track_stats) {
+            flat_tally.gpu_failed.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    flat_tally.gpu_filled.fetch_add(1, std::memory_order_relaxed);
+    const int s = gpu_has_compact
+                      ? (stage == Shader::HwStage::Vertex ? 0 : stage == Shader::HwStage::Fragment ? 1 : -1)
+                      : FillStage(gpu_record, stage);
+    const CompiledPlan* plan = s >= 0 ? WorkerPlan(program) : nullptr;
+    const bool ok =
+        plan && (gpu_has_compact
+                     ? BbRenderBoundaryCore::FillFromCompact(
+                           *plan, gpu_compact, s,
+                           std::span<const u32>(info.user_data.data(), info.user_data.size()),
+                           info.flattened_ud_buf)
+                     : FillFromCompiled(*plan, gpu_record.stage[s], info, info.flattened_ud_buf));
+    if (!ok) {
+        if (plan && gpu_has_compact && gpu_compact.plan_id[s] != plan->capture_id) {
+            InvalidateCaptureMismatch(*plan, gpu_compact, s);
+        }
+        if (track_stats) {
+            flat_tally.gpu_failed.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    if (track_stats) {
+        flat_tally.gpu_filled.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -1524,13 +2010,13 @@ void WorkerCheckFlat(const void* program, Shader::Info& info, Shader::HwStage st
         flat_tally.no_record_registers.fetch_add(!info.srt_info.walker_func, std::memory_order_relaxed);
         return;
     }
-    const Plan* plan = WorkerPlan(program);
+    const CompiledPlan* plan = WorkerPlan(program);
     if (!plan) {
         flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     thread_local std::vector<u32> filled;
-    if (!FillFrom(*plan, worker_record.stage[s], info, filled)) {
+    if (!FillFromCompiled(*plan, worker_record.stage[s], info, filled)) {
         flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1544,9 +2030,13 @@ void WorkerCheckFlat(const void* program, Shader::Info& info, Shader::HwStage st
 // ---- N2.4: compute passes, on the GPU thread (dispatches are prepared there) ----
 
 void ObserveDispatch(const void* packet) {
-    ++compute_tally.packets;
+    if (track_stats) {
+        ++compute_tally.packets;
+    }
     gpu_compute_has_record = packet == tag_next && Find(tag_number, gpu_compute_record) && gpu_compute_record.compute;
-    compute_tally.found += gpu_compute_has_record;
+    if (track_stats) {
+        compute_tally.found += gpu_compute_has_record;
+    }
 }
 
 // The sharps `info`'s resources give from its flattened user data and from `filled`: how many
@@ -1577,38 +2067,70 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         if (!gpu_compute_has_record) {
             return false;
         }
-        ++compute_tally.stages;
-        const Plan* plan = WorkerPlan(program);
+        if (track_stats) {
+            ++compute_tally.stages;
+        }
+        const CompiledPlan* plan = WorkerPlan(program);
         if (!plan) {
-            ++compute_tally.no_plan;
+            if (track_stats) {
+                ++compute_tally.no_plan;
+            }
             return false;
         }
-        if (!FillFrom(*plan, gpu_compute_record.stage[0], info, info.flattened_ud_buf)) {
-            ++compute_tally.failed;
+        if (!FillFromCompiled(*plan, gpu_compute_record.stage[0], info, info.flattened_ud_buf)) {
+            if (track_stats) {
+                ++compute_tally.failed;
+            }
             return false;
         }
-        ++compute_tally.filled;
+        if (track_stats) {
+            ++compute_tally.filled;
+        }
         return true;
     }
-    const int s = FillStage(gpu_record, stage);
+    const int s = gpu_has_compact
+                      ? (stage == Shader::HwStage::Vertex ? 0 : stage == Shader::HwStage::Fragment ? 1 : -1)
+                      : FillStage(gpu_record, stage);
     if (s < 0) {
         return false;
     }
-    flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+    if (track_stats) {
+        flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!gpu_has_record) {
-        flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
+        if (track_stats) {
+            flat_tally.no_record.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    const Plan* plan = WorkerPlan(program);
+    const CompiledPlan* plan = WorkerPlan(program);
     if (!plan) {
-        flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
+        if (gpu_has_compact && gpu_compact.plan_id[s]) {
+            InvalidateCaptureIds(0, gpu_compact.plan_id[s]);
+        }
+        if (track_stats) {
+            flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    if (!FillFrom(*plan, gpu_record.stage[s], info, info.flattened_ud_buf)) {
-        flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+    const bool ok = gpu_has_compact
+                        ? BbRenderBoundaryCore::FillFromCompact(
+                              *plan, gpu_compact, s,
+                              std::span<const u32>(info.user_data.data(), info.user_data.size()),
+                              info.flattened_ud_buf)
+                        : FillFromCompiled(*plan, gpu_record.stage[s], info, info.flattened_ud_buf);
+    if (!ok) {
+        if (gpu_has_compact && gpu_compact.plan_id[s] != plan->capture_id) {
+            InvalidateCaptureMismatch(*plan, gpu_compact, s);
+        }
+        if (track_stats) {
+            flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     }
-    flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+    if (track_stats) {
+        flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -1650,14 +2172,16 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
     int s = -1;
     if (is_compute) {
         if (!gpu_compute_has_record) {
-            ++(info.srt_info.walker_func ? compute_tally.unrecorded_tables
-                                         : compute_tally.unrecorded_registers);
+            if (track_stats) {
+                ++(info.srt_info.walker_func ? compute_tally.unrecorded_tables
+                                             : compute_tally.unrecorded_registers);
+            }
             return;
         }
         rec = &gpu_compute_record;
         s = 0;
     } else {
-        if (!gpu_has_record) {
+        if (!gpu_has_record || gpu_has_compact) {
             return;
         }
         s = FillStage(gpu_record, stage);
@@ -1666,7 +2190,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
         }
         rec = &gpu_record;
     }
-    const Plan* plan = flat_mode != FlatOff ? WorkerPlan(program) : nullptr;
+    const CompiledPlan* plan = flat_mode != FlatOff ? WorkerPlan(program) : nullptr;
     if (flat_mode == FlatCheck) {
         if (is_compute) {
             ++compute_tally.stages;
@@ -1674,7 +2198,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
                 ++compute_tally.no_plan;
             } else {
                 thread_local std::vector<u32> filled;
-                if (!FillFrom(*plan, rec->stage[s], info, filled)) {
+                if (!FillFromCompiled(*plan, rec->stage[s], info, filled)) {
                     ++compute_tally.failed;
                 } else {
                     ++compute_tally.filled;
@@ -1689,7 +2213,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
                 flat_tally.no_plan.fetch_add(1, std::memory_order_relaxed);
             } else {
                 thread_local std::vector<u32> filled;
-                if (!FillFrom(*plan, rec->stage[s], info, filled)) {
+                if (!FillFromCompiled(*plan, rec->stage[s], info, filled)) {
                     flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
@@ -1740,6 +2264,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
 
 void ClearGpuDraw() {
     gpu_has_record = false;
+    gpu_has_compact = false;
 }
 
 void ClearGpuCompute() {
@@ -1754,8 +2279,18 @@ void NoteTag(const void* nop) {
 void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32 index_offset, bool indirect,
                  const Vulkan::PreparedDraw* prepared, u64 reg_checksum) {
     if (flat_mode == FlatFill) {
-        gpu_has_record = packet == tag_next && Find(tag_number, gpu_record) && !gpu_record.compute;
-        if (gpu_has_record && prepared &&
+        if (packet != tag_next) {
+            gpu_has_record = false;
+            gpu_has_compact = false;
+        } else {
+            const bool ok = FindCompactOrFull(tag_number, gpu_compact, gpu_record, gpu_has_compact);
+            gpu_has_record = ok && (gpu_has_compact ? (gpu_compact.flags & CompactFlagCompute) == 0
+                                                    : !gpu_record.compute);
+            if (!gpu_has_record) {
+                gpu_has_compact = false;
+            }
+        }
+        if (gpu_has_record && !gpu_has_compact && prepared &&
             prepared->state.load(std::memory_order_acquire) == Vulkan::PreparedDraw::Ready &&
             prepared->reg_checksum == reg_checksum) {
             LearnPrepared(gpu_record, regs, prepared);
@@ -1845,6 +2380,14 @@ void PatchImage(unsigned char* image, std::uint64_t) {
         std::printf("Render boundary: not with BB_DRAW_CENSUS=1 (the same hooks)\n");
         return;
     }
+    const bool want_flat_fill = std::strcmp(env, "flat") == 0;
+    const char* rs = std::getenv("BB_RENDER_BOUNDARY_STATS");
+    const char* fs = std::getenv("BB_FRAME_STATS");
+    report_stats = (rs && rs[0] && rs[0] != '0') || (fs && fs[0] && fs[0] != '0');
+    track_stats = report_stats || !want_flat_fill;
+    // Keep compute hooks identical whether BB_RENDER_BOUNDARY_STATS is on or off (print-only flag).
+    const bool hook_compute = true;
+
     image_base = reinterpret_cast<u64>(image);
     slots = new Slot[Slots]();
     // The prologues the draw census checks (bbport_draw_census.cpp).
@@ -1857,7 +2400,7 @@ void PatchImage(unsigned char* image, std::uint64_t) {
         void* at = image + offset;
         for (const auto& bytes : {std::span<const u8>(r15), std::span<const u8>(r14), std::span<const u8>(rbx),
                                   std::span<const u8>(cmp_esi), std::span<const u8>(xor_eax)}) {
-            if (Core::InstallGuestCodeHook(at, bytes, tag, hook)) {
+            if (Core::InstallGuestCodeHookGprOnly(at, bytes, tag, hook)) {
                 return true;
             }
         }
@@ -1872,19 +2415,21 @@ void PatchImage(unsigned char* image, std::uint64_t) {
         installed += install(offset, GnmTag, OnGnmDraw);
         ++wanted;
     }
-    installed += install(CommitCompute, ComputeTag, OnCompute);
-    ++wanted;
-    for (const u64 offset : gnm_dispatch_offsets) {
-        installed += install(offset, GnmDispatchTag, OnGnmDispatch);
+    if (hook_compute) {
+        installed += install(CommitCompute, ComputeTag, OnCompute);
         ++wanted;
+        for (const u64 offset : gnm_dispatch_offsets) {
+            installed += install(offset, GnmDispatchTag, OnGnmDispatch);
+            ++wanted;
+        }
     }
     observing = installed == wanted;
     take_mesh_draws = observing && std::strcmp(env, "mesh") == 0;
-    flat_mode = !observing ? FlatOff : std::strcmp(env, "flat") == 0 ? FlatFill
+    flat_mode = !observing ? FlatOff : want_flat_fill ? FlatFill
               : std::strcmp(env, "flat-check") == 0 ? FlatCheck : FlatOff;
-    const char* rs = std::getenv("BB_RENDER_BOUNDARY_STATS");
-    const char* fs = std::getenv("BB_FRAME_STATS");
-    report_stats = (rs && rs[0] && rs[0] != '0') || (fs && fs[0] && fs[0] != '0');
+    if (flat_mode == FlatFill) {
+        compact_slots = new CompactFlatSlot[BbRenderBoundaryCore::CompactSlots]();
+    }
     std::printf("Render boundary: observing draws%s (%d of %d hooks)\n",
                 take_mesh_draws ? ", mesh draws' resources from the draw state" : "", installed, wanted);
     last_report = NowMs();

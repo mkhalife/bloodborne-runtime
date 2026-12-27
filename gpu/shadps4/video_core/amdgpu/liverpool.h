@@ -103,8 +103,7 @@ struct Liverpool {
     static constexpr u64 NoSeq = ~0ull;
     u64 gfx_submit_seq{};
     static u64 HashRegisterPacket(u64 checksum, const u32* words, u32 count);
-    /// bbport: whether any consumer reads gfx_reg_checksum (draw-preparation workers, or render
-    /// boundary observation).
+    /// bbport: whether any consumer reads gfx_reg_checksum (draw-preparation workers).
     bool TrackGfxRegChecksum() const noexcept;
     /// `dirty` (draw-preparation scanner) records the register blocks written; `track_checksum`
     /// must remain true for draw-preparation workers and scanners.

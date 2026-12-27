@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -119,6 +120,214 @@ int main() {
     assert(ActivePointerPrefix(ptrs, 12) == 8);
     ptrs[11] = 42;
     assert(ActivePointerPrefix(ptrs, 12) == 12);
+
+    // CompactFlatSlot ring: wrap, seq-lock, overflow
+    using BbRenderBoundaryCore::AddUniqueCapSlot;
+    using BbRenderBoundaryCore::CanPackTwoStages;
+    using BbRenderBoundaryCore::CaptureTable;
+    using BbRenderBoundaryCore::CompactFlagCompute;
+    using BbRenderBoundaryCore::CompactFlagOverflow;
+    using BbRenderBoundaryCore::CompactFlatSlot;
+    using BbRenderBoundaryCore::CompactFlatSnapshot;
+    using BbRenderBoundaryCore::CompactReadResult;
+    using BbRenderBoundaryCore::CompactSlots;
+    using BbRenderBoundaryCore::CompiledPlan;
+    using BbRenderBoundaryCore::FillFromCompact;
+    using BbRenderBoundaryCore::MaxCompactCbSizes;
+    using BbRenderBoundaryCore::MaxCompactValues;
+    using BbRenderBoundaryCore::PackConstBufferDwords;
+    using BbRenderBoundaryCore::PlanOp;
+    using BbRenderBoundaryCore::PlanOpKind;
+    using BbRenderBoundaryCore::PrepareFlatBuffer;
+    using BbRenderBoundaryCore::ReadCompactSlot;
+    using BbRenderBoundaryCore::WriteCompactOverflow;
+    using BbRenderBoundaryCore::WriteCompactSlot;
+
+    static_assert(sizeof(CompactFlatSlot) == 512);
+    auto ring = std::make_unique<CompactFlatSlot[]>(CompactSlots);
+
+    CompactFlatSnapshot snap{};
+    snap.key = 42;
+    snap.plan_id[0] = 101;
+    snap.plan_id[1] = 202;
+    snap.tex_count[0] = 1;
+    snap.samp_count[0] = 1;
+    snap.cb_count[0] = 1;
+    snap.tex_base[0] = 0;
+    snap.samp_base[0] = 1;
+    snap.cb_base[0] = 2;
+    snap.cb_size_base[0] = 0;
+    snap.values_total = 3;
+    snap.cb_size_total = 1;
+
+    // Fake engine texture object (32B T# at +0x10) and sampler object (16B S# at +0x00)
+    alignas(16) std::uint32_t tex_obj_a[12] = {};
+    alignas(16) std::uint32_t tex_obj_b[12] = {};
+    for (int i = 0; i < 8; ++i) {
+        tex_obj_a[4 + i] = 0x1000u + std::uint32_t(i);
+        tex_obj_b[4 + i] = 0x2000u + std::uint32_t(i);
+    }
+    alignas(16) std::uint32_t samp_obj[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+    snap.values[0] = reinterpret_cast<std::uint64_t>(tex_obj_a);
+    snap.values[1] = reinterpret_cast<std::uint64_t>(samp_obj);
+    snap.values[2] = 0x0000001234567890ull;
+    snap.cb_sizes[0] = 33; // (33 + 15) / 16 == 3
+
+    assert(WriteCompactSlot(ring.get(), snap));
+
+    CompactFlatSnapshot read_out{};
+    assert(ReadCompactSlot(ring.get(), 42, read_out) == CompactReadResult::Hit);
+    assert(read_out.key == 42 && read_out.plan_id[0] == 101 && read_out.values_total == 3);
+    assert(read_out.cb_sizes[0] == 33 && read_out.values[2] == 0x0000001234567890ull);
+    // Miss on wrong key
+    assert(ReadCompactSlot(ring.get(), 99, read_out) == CompactReadResult::Miss);
+
+    // Wraparound overwrites same bucket
+    CompactFlatSnapshot snap_wrap = snap;
+    snap_wrap.key = 42 + CompactSlots;
+    assert(WriteCompactSlot(ring.get(), snap_wrap));
+    assert(ReadCompactSlot(ring.get(), 42, read_out) == CompactReadResult::Miss);
+    assert(ReadCompactSlot(ring.get(), 42 + CompactSlots, read_out) == CompactReadResult::Hit);
+
+    // Odd sequence rejects write and causes read miss
+    ring[42].sequence.fetch_or(1u, std::memory_order_relaxed);
+    assert(!WriteCompactSlot(ring.get(), snap));
+    assert(ReadCompactSlot(ring.get(), 42 + CompactSlots, read_out) == CompactReadResult::Miss);
+    ring[42].sequence.fetch_and(~1u, std::memory_order_relaxed);
+
+    // Overflow marker
+    WriteCompactOverflow(ring.get(), 77, CompactFlagCompute);
+    assert(ReadCompactSlot(ring.get(), 77, read_out) == CompactReadResult::Overflow);
+    assert((read_out.flags & CompactFlagCompute) != 0);
+    assert((read_out.flags & CompactFlagOverflow) != 0);
+
+    // Compiled POD plan + FillFromCompact
+    CompiledPlan vs_plan{};
+    vs_plan.capture_id = 101;
+    vs_plan.flat_bufsize_dw = 24;
+    vs_plan.fits_compact = true;
+    std::uint8_t cidx = 0;
+    assert(AddUniqueCapSlot(vs_plan.cap_tex_slots, 5, 128, cidx) && cidx == 0);
+    assert(AddUniqueCapSlot(vs_plan.cap_tex_slots, 5, 128, cidx) && cidx == 0); // dedup
+    assert(AddUniqueCapSlot(vs_plan.cap_samp_slots, 2, 16, cidx) && cidx == 0);
+    assert(AddUniqueCapSlot(vs_plan.cap_cb_slots, 3, 14, cidx) && cidx == 0);
+    vs_plan.cap_tex_count = 1;
+    vs_plan.cap_samp_count = 1;
+    vs_plan.cap_cb_count = 1;
+
+    PlanOp img_op{};
+    img_op.kind = PlanOpKind::Image;
+    img_op.cand_count = 1;
+    img_op.cand_offset = 0;
+    img_op.load_mask = 0xff;
+    img_op.dword_count = 8;
+    for (std::uint16_t i = 0; i < 8; ++i) img_op.offsets[i] = std::uint16_t(4 + i);
+    vs_plan.candidates.push_back(5);
+    vs_plan.compact_cands.push_back(0);
+    vs_plan.ops.push_back(img_op);
+
+    PlanOp samp_op{};
+    samp_op.kind = PlanOpKind::Sampler;
+    samp_op.cand_count = 1;
+    samp_op.cand_offset = 1;
+    samp_op.load_mask = 0x0f;
+    samp_op.dword_count = 4;
+    for (std::uint16_t i = 0; i < 4; ++i) samp_op.offsets[i] = std::uint16_t(12 + i);
+    vs_plan.candidates.push_back(2);
+    vs_plan.compact_cands.push_back(0);
+    vs_plan.ops.push_back(samp_op);
+
+    PlanOp cb_op{};
+    cb_op.kind = PlanOpKind::ConstBuffer;
+    cb_op.cand_count = 1;
+    cb_op.cand_offset = 2;
+    cb_op.load_mask = 0x0f;
+    cb_op.dword_count = 4;
+    for (std::uint16_t i = 0; i < 4; ++i) cb_op.offsets[i] = std::uint16_t(16 + i);
+    cb_op.raw[1] = 0x000400ffu; // stride bits + dirty low byte (replaced by addr>>32)
+    cb_op.raw[3] = 0x55aa1234u;
+    vs_plan.candidates.push_back(3);
+    vs_plan.compact_cands.push_back(0);
+    vs_plan.ops.push_back(cb_op);
+
+    const std::uint32_t user_data[4] = {1, 2, 3, 4};
+    std::vector<std::uint32_t> flat(20, 0x77777777u); // grow from 20 -> 24
+    assert(FillFromCompact(vs_plan, snap, 0, user_data, flat));
+    assert(flat.size() == 24);
+    for (int i = 0; i < 4; ++i) assert(flat[i] == user_data[i]);
+    for (int i = 0; i < 8; ++i) assert(flat[4 + i] == 0x1000u + std::uint32_t(i));
+    for (int i = 0; i < 4; ++i) assert(flat[12 + i] == samp_obj[i]);
+    std::uint32_t expected_cb[4];
+    PackConstBufferDwords(cb_op.raw, 0x0000001234567890ull, 33, expected_cb);
+    assert(expected_cb[0] == 0x34567890u);
+    assert(expected_cb[1] == 0x00040012u);
+    assert(expected_cb[2] == 3u);
+    assert(expected_cb[3] == 0x55aa1234u);
+    for (int i = 0; i < 4; ++i) assert(flat[16 + i] == expected_cb[i]);
+    // Newly grown tail [20..24) must be zeroed
+    for (int i = 20; i < 24; ++i) assert(flat[i] == 0u);
+
+    // PrepareFlatBuffer zeroes the full buffer so null buffers and gaps never retain stale V#s
+    flat[22] = 0xfeedfaceu;
+    flat[23] = 0xdeadbeefu;
+    assert(PrepareFlatBuffer(flat, 24, user_data));
+    for (int i = 0; i < 4; ++i) assert(flat[i] == user_data[i]);
+    for (int i = 4; i < 24; ++i) assert(flat[i] == 0u);
+
+    // Mismatched plan_id falls back cleanly
+    CompactFlatSnapshot wrong_plan = snap;
+    wrong_plan.plan_id[0] = 999;
+    assert(!FillFromCompact(vs_plan, wrong_plan, 0, user_data, flat));
+
+    // Multi-candidate disagreement falls back cleanly
+    CompiledPlan disagree_plan = vs_plan;
+    disagree_plan.cap_tex_count = 2;
+    disagree_plan.ops[0].cand_count = 2;
+    disagree_plan.ops[0].cand_offset = 0;
+    disagree_plan.compact_cands = {0, 1, 0, 0};
+    disagree_plan.ops[1].cand_offset = 2;
+    disagree_plan.ops[2].cand_offset = 3;
+    CompactFlatSnapshot disagree_snap = snap;
+    disagree_snap.tex_count[0] = 2;
+    disagree_snap.samp_base[0] = 2;
+    disagree_snap.cb_base[0] = 3;
+    disagree_snap.values_total = 4;
+    disagree_snap.values[0] = reinterpret_cast<std::uint64_t>(tex_obj_a);
+    disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_b);
+    disagree_snap.values[2] = reinterpret_cast<std::uint64_t>(samp_obj);
+    disagree_snap.values[3] = 0x0000001234567890ull;
+    assert(!FillFromCompact(disagree_plan, disagree_snap, 0, user_data, flat));
+    // When both candidates agree, fill succeeds
+    disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_a);
+    assert(FillFromCompact(disagree_plan, disagree_snap, 0, user_data, flat));
+
+    // CanPackTwoStages boundary test (slot-cap fallback)
+    CompiledPlan big_a{}, big_b{};
+    big_a.fits_compact = true;
+    big_b.fits_compact = true;
+    big_a.cap_tex_count = 24;
+    big_b.cap_tex_count = 24;
+    assert(CanPackTwoStages(big_a, big_b)); // 48 == MaxCompactValues
+    big_b.cap_tex_count = 25;
+    assert(!CanPackTwoStages(big_a, big_b)); // 49 > MaxCompactValues
+    big_b.cap_tex_count = 0;
+    big_a.cap_cb_count = MaxCompactCbSizes;
+    big_b.cap_cb_count = 1;
+    assert(!CanPackTwoStages(big_a, big_b)); // 17 > MaxCompactCbSizes
+
+    // CaptureTable lookup + ambiguous code_address guard
+    CaptureTable table;
+    table.Init(4);
+    table.Insert(0x100000, &vs_plan);
+    assert(table.Find(0x100000) == &vs_plan);
+    assert(table.Find(0x200000) == nullptr);
+    table.Insert(0x100000, &disagree_plan); // ambiguous -> nullptr sentinel
+    assert(table.Find(0x100000) == nullptr);
+
+    // Oversized write rejected cleanly
+    CompactFlatSnapshot too_big = snap;
+    too_big.values_total = MaxCompactValues + 1;
+    assert(!WriteCompactSlot(ring.get(), too_big));
 
     std::puts("render-boundary-core test passed");
     return 0;

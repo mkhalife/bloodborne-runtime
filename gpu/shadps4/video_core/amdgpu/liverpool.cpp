@@ -951,8 +951,7 @@ bool Liverpool::CpDecoderEnabled() {
 }
 
 bool Liverpool::TrackGfxRegChecksum() const noexcept {
-    return (rasterizer && rasterizer->GetDrawPreparation().Enabled()) ||
-           BbRenderBoundary::Observing();
+    return rasterizer && rasterizer->GetDrawPreparation().Enabled();
 }
 
 BbCp::Decoder& Liverpool::CpDecoder() {

@@ -46,9 +46,12 @@ struct Hook {
     const std::uint8_t* skip_flag = nullptr;
     std::uintptr_t site = 0;
     std::size_t length = 0;
+    bool gpr_readonly = false;
 };
+constexpr std::size_t HookHashSize = 1024;
 std::mutex hook_mutex;
 std::array<Hook, MaxHooks> hooks;
+std::array<std::atomic<std::uint16_t>, HookHashSize> hook_hash{}; // 0 = empty, i+1 = hooks[i]
 std::atomic<std::size_t> hook_count{0};
 
 std::uint8_t* area = nullptr;
@@ -138,7 +141,16 @@ void WriteCode(std::uint8_t* code, const std::uint8_t* bytes, std::size_t size) 
     }
 }
 
+std::size_t HookBucket(std::uintptr_t trap) {
+    return (trap ^ (trap >> 4)) & (HookHashSize - 1);
+}
+
 const Hook* HookAt(std::uintptr_t trap) {
+    const std::uint16_t slot = hook_hash[HookBucket(trap)].load(std::memory_order_acquire);
+    if (slot != 0) {
+        const Hook& h = hooks[slot - 1];
+        if (h.trap == trap) return &h;
+    }
     const std::size_t count = hook_count.load(std::memory_order_acquire);
     for (std::size_t i = 0; i < count; ++i) {
         if (hooks[i].trap == trap) return &hooks[i];
@@ -163,6 +175,15 @@ int BbcpuTrap(BbGuestRegs* r) {
     const Hook* h = HookAt(r->rip - 1);
     if (!h) {
         return 0;
+    }
+    if (h->gpr_readonly) {
+        GuestRegisterSnapshot s; // GPR-only: skip zeroing 672B, bbcpu_trap_state, and YMM copies
+        s.rax = r->r[0], s.rcx = r->r[1], s.rdx = r->r[2], s.rbx = r->r[3];
+        s.rsp = r->r[4], s.rbp = r->r[5], s.rsi = r->r[6], s.rdi = r->r[7];
+        s.r8 = r->r[8], s.r9 = r->r[9], s.r10 = r->r[10], s.r11 = r->r[11];
+        s.r12 = r->r[12], s.r13 = r->r[13], s.r14 = r->r[14], s.r15 = r->r[15];
+        h->fn(h->tag, &s);
+        return 1;
     }
     BbTrapState state{};
     const bool full = bbcpu_trap_state(&state) != 0;
@@ -211,6 +232,15 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
         }
         signal(SIGTRAP, SIG_DFL);
         raise(SIGTRAP);
+        return;
+    }
+    if (h->gpr_readonly) {
+        GuestRegisterSnapshot s;
+        s.rax = g[REG_RAX], s.rbx = g[REG_RBX], s.rcx = g[REG_RCX], s.rdx = g[REG_RDX];
+        s.rsi = g[REG_RSI], s.rdi = g[REG_RDI], s.rbp = g[REG_RBP], s.rsp = g[REG_RSP];
+        s.r8 = g[REG_R8], s.r9 = g[REG_R9], s.r10 = g[REG_R10], s.r11 = g[REG_R11];
+        s.r12 = g[REG_R12], s.r13 = g[REG_R13], s.r14 = g[REG_R14], s.r15 = g[REG_R15];
+        h->fn(h->tag, &s);
         return;
     }
     GuestRegisterSnapshot s{};
@@ -278,7 +308,7 @@ void KeepGuestCodeWritable() {
 
 namespace {
 bool Install(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag, GuestCodeHook hook,
-             const std::uint8_t* skip_flag, bool after) {
+             const std::uint8_t* skip_flag, bool after, bool gpr_readonly) {
     auto* code = static_cast<std::uint8_t*>(address);
     if (!hook || expected.size() < NearJumpBytes) {
         return false;
@@ -338,9 +368,12 @@ bool Install(void* address, std::span<const std::uint8_t> expected, std::uint64_
 #endif
     area_used += (stub_size + 15) & ~std::size_t(15);
 
-    hooks[count] = Hook{reinterpret_cast<std::uintptr_t>(stub + trap_at), tag, hook, skip_flag, begin,
-                        expected.size()};
+    const std::uintptr_t trap_addr = reinterpret_cast<std::uintptr_t>(stub + trap_at);
+    hooks[count] = Hook{trap_addr, tag, hook, skip_flag, begin, expected.size(), gpr_readonly};
     hook_count.store(count + 1, std::memory_order_release);
+    std::uint16_t expected_slot = 0;
+    hook_hash[HookBucket(trap_addr)].compare_exchange_strong(
+        expected_slot, static_cast<std::uint16_t>(count + 1), std::memory_order_release);
     InstallTrapHandler();
 
     // The site: a jump to the stub, the rest of the span filled with nops.
@@ -356,12 +389,17 @@ bool Install(void* address, std::span<const std::uint8_t> expected, std::uint64_
 
 bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
                           GuestCodeHook hook, const std::uint8_t* skip_flag) {
-    return Install(address, expected, tag, hook, skip_flag, false);
+    return Install(address, expected, tag, hook, skip_flag, false, false);
+}
+
+bool InstallGuestCodeHookGprOnly(void* address, std::span<const std::uint8_t> expected,
+                                 std::uint64_t tag, GuestCodeHook hook) {
+    return Install(address, expected, tag, hook, nullptr, false, true);
 }
 
 bool InstallGuestCodeHookAfter(void* address, std::span<const std::uint8_t> expected, std::uint64_t tag,
                                GuestCodeHook hook) {
-    return Install(address, expected, tag, hook, nullptr, true);
+    return Install(address, expected, tag, hook, nullptr, true, false);
 }
 
 } // namespace Core

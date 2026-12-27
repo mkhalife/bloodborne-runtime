@@ -49,6 +49,11 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_
                           std::uint64_t tag, GuestCodeHook hook,
                           const std::uint8_t* skip_flag = nullptr);
 
+/// Same as InstallGuestCodeHook, for read-only observers that only inspect general-purpose
+/// registers (skips rflags, MXCSR, YMM copies, and register writeback on bbcpu).
+bool InstallGuestCodeHookGprOnly(void* address, std::span<const std::uint8_t> expected_instructions,
+                                 std::uint64_t tag, GuestCodeHook hook);
+
 /// The same, but the hook runs after the replaced instructions (it sees what they stored). Not in
 /// bbport's interface: bloodborne-runtime's, for observers that adjust a store.
 bool InstallGuestCodeHookAfter(void* address, std::span<const std::uint8_t> expected_instructions,

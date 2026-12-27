@@ -31,12 +31,16 @@ stages (including register-only ones) was 92% of draw and 79% of dispatch stages
 
 0% for players: the walker runs for everyone, because that mode is a developer switch. In that
 mode the shaders themselves do not change: the same flat buffer is filled another way, and programs
-still learn their slots from the walker. Reconstructing the flat buffer alongside PS4 command
-decoding remains a net CPU cost at 40 FPS on Apple M6 (alternating 2-pair Central Yharnam A/B:
-`off` 155.5–170.0% CPU, mean 162.8%, GPU thread idle 75.4–79.4%; `flat` 181.5–184.0% CPU, mean
-182.8%, GPU thread idle 69.2–73.5%; roughly +14 to +20 CPU points depending on window).
+still learn their slots from the walker. With dead `TrackGfxRegChecksum()` removed, GPR-only
+render-boundary hooks (skipping 672 B snapshots and 1 KiB YMM copies), a 1024-entry hash lookup,
+and a compact 4 MiB L2-resident `CompactFlatSlot[8192]` ring with plan-guided capture and
+`CompiledPlan` POD arrays (cached on `Vulkan::Program`), `BB_RENDER_BOUNDARY=flat` breaks even at
+40 FPS on Apple M6 (`BB_PREP_WORKERS=0`, Central Yharnam `1024×720`, alternating 2-pair A/B:
+`off` 170.7% / 161.5%, mean 166.1%; `flat` 176.0% / 157.0%, mean 166.5%, +0.4 points;
+2,073,160 of 2,192,451 draw stages filled, 94.6%). `flat-check` across two runs verified 42.2M
+sharps (`differing 0`) and 40.8M inline CB lookups (`differing 0`).
 
 ## What is left
 
-Removing PM4 command decoding so draws come straight from the engine instead of paying both the
-observer hooks and packet decoding, then enabling the mode by default.
+Bypassing `CG::ResourceBinder::commitStageResources` for planned stages and removing PM4 command
+decoding so draws come straight from the engine, then enabling the mode by default.
