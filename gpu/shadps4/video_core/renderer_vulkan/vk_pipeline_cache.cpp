@@ -675,20 +675,32 @@ void PipelineCache::NoteForCompile(const PipelineSelection& selection) {
         selection.graphics_key.fixed_quad_outer) {
         return;
     }
-    constexpr u32 control = u32(SwStage::TessellationControl), eval = u32(SwStage::TessellationEval);
+    constexpr u32 control = u32(SwStage::TessellationControl), eval = u32(SwStage::TessellationEval),
+                  geom = u32(SwStage::Geometry);
     const bool tessellated = selection.infos[control] && selection.infos[eval];
+    const bool geometry = selection.infos[geom] && !tessellated;
+    if (geometry &&
+        (selection.infos[geom]->stores.GetAny(Shader::IR::Attribute::RenderTargetIndex) ||
+         selection.infos[geom]->stores.GetAny(Shader::IR::Attribute::ViewportIndex))) {
+        return; // Metal's geometry shader emulator does not support layered/viewport outputs yet
+    }
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         if (selection.infos[stage] && stage != vertex && stage != fragment &&
-            !(tessellated && (stage == control || stage == eval))) {
-            return; // the step builds vertex and pixel pairs, and tessellated draws
+            !(tessellated && (stage == control || stage == eval)) &&
+            !(geometry && stage == geom)) {
+            return; // the step builds vertex/pixel, tessellated, and ES+GS draws (skipping LsHsEsGs)
         }
     }
     // A tessellated draw: its vertex program is the local one, and the key keeps the hull and
-    // domain programs where it keeps their stage hashes.
+    // domain programs where it keeps their stage hashes. A geometry draw: its vertex program is
+    // the export one, and the key keeps the geometry program in stage_hashes[Geometry].
     auto key = selection.graphics_key;
     if (tessellated) {
         key.stage_hashes[control] = selection.infos[control]->pgm_hash;
         key.stage_hashes[eval] = selection.infos[eval]->pgm_hash;
+    }
+    if (geometry) {
+        key.stage_hashes[geom] = selection.infos[geom]->pgm_hash;
     }
     NotePipeline(Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "pipelines-seen.bin",
                  {.vertex = selection.infos[vertex]->pgm_hash,
@@ -1506,6 +1518,8 @@ struct AheadShader {
 static std::vector<AheadShader> ahead_queue;
 /// Each tessellated set's hull and domain SPIR-V (0: not translated).
 static std::map<TessStages, std::pair<u64, u64>> tess_spirv;
+/// Each geometry set's GS SPIR-V (0: not translated), keyed by {export_vs, geometry}.
+static std::map<GeomStages, u64> geom_spirv;
 // Bindings can each hold something else (a copy between two formats, a volume written from a
 // plane): the last translation's shape, and the guess for each binding of the next one.
 static struct {
@@ -1585,9 +1599,10 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
             }
             const u64 hull = pipeline.key.stage_hashes[u32(SwStage::TessellationControl)];
             const u64 domain = pipeline.key.stage_hashes[u32(SwStage::TessellationEval)];
+            const u64 geom = pipeline.key.stage_hashes[u32(SwStage::Geometry)];
             const u64 id = XXH3_64bits_withSeed(&pipeline.key, sizeof(pipeline.key),
                                                 pipeline.vertex ^ pipeline.pixel << 1 ^
-                                                    hull << 2 ^ domain << 3);
+                                                    hull << 2 ^ domain << 3 ^ geom << 4);
             if (ids.insert(id).second) {
                 unique_planned.push_back(pipeline);
                 unique_ids.push_back(id);
@@ -1643,9 +1658,16 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
                 continue;
             }
             // A tessellated draw: its hull and domain translations for this local program.
+            // A geometry draw: its geometry translation for this export program (skipping LsHsEsGs).
             constexpr u32 control_stage = u32(SwStage::TessellationControl),
-                          eval_stage = u32(SwStage::TessellationEval);
+                          eval_stage = u32(SwStage::TessellationEval),
+                          geom_stage = u32(SwStage::Geometry);
             const u64 hull = pipeline.key.stage_hashes[control_stage];
+            const u64 geom = pipeline.key.stage_hashes[geom_stage];
+            if (hull != 0 && geom != 0) {
+                ++skipped; // LsHsEsGs has no Metal path
+                continue;
+            }
             std::pair<u64, u64> tess{};
             if (hull != 0) {
                 const auto it = tess_spirv.find(
@@ -1655,6 +1677,15 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
                     continue;
                 }
                 tess = it->second;
+            }
+            u64 geom_spv = 0;
+            if (geom != 0) {
+                const auto it = geom_spirv.find({pipeline.vertex, geom});
+                if (it == geom_spirv.end() || it->second == 0) {
+                    ++no_shader;
+                    continue;
+                }
+                geom_spv = it->second;
             }
             constexpr u32 vertex_stage = u32(SwStage::Vertex), pixel_stage = u32(SwStage::Fragment);
             std::array<vk::ShaderModule, MaxShaderStages> stages{};
@@ -1684,6 +1715,15 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
                 stages[control_stage] = control->second;
                 stages[eval_stage] = eval->second;
                 has[control_stage] = has[eval_stage] = true;
+            }
+            if (geom != 0) {
+                const auto geom_module = modules.find(geom_spv);
+                if (geom_module == modules.end()) {
+                    ++no_shader;
+                    continue;
+                }
+                stages[geom_stage] = geom_module->second;
+                has[geom_stage] = true;
             }
             std::vector<MetalShadow::VertexInput> inputs;
             for (u32 attribute = 0; attribute < MaxVertexBufferCount &&
@@ -2108,10 +2148,18 @@ void PipelineCache::CompileAheadWork() {
             if (const u64 domain = p.key.stage_hashes[u32(SwStage::TessellationEval)]) {
                 needed_programs.insert(domain);
             }
+            if (const u64 geom = p.key.stage_hashes[u32(SwStage::Geometry)]) {
+                needed_programs.insert(geom);
+            }
         }
     }
     const char* game_dir = std::getenv("BB_GAME_DIR");
     const ShaderScan scan = ScanGameShaders(game_dir ? game_dir : ".");
+    const auto geom_sets = GeometrySets(scan);
+    std::unordered_set<u64> paired_exports;
+    for (const auto& set : geom_sets) {
+        paired_exports.insert(set.export_vs);
+    }
     const auto& blob = scan.code;
     static std::array<u32, Shader::ShaderParams::NumShaderUserData> zero_ud{};
     const auto start_time = std::chrono::steady_clock::now();
@@ -2281,15 +2329,22 @@ void PipelineCache::CompileAheadWork() {
             }
             continue;
         }
-        if (kind == 7 || shader.domain) {
+        if (kind == 3 || kind == 7 || shader.domain) {
             continue; // translated below, with the programs they run with
         }
         if (seen_mode && !needed_programs.contains(hash)) {
             continue;
         }
+        if (kind == 5 && !seen_mode && !paired_exports.contains(hash)) {
+            continue; // unpaired export shader (e.g. stream-out or unused eboot stubs)
+        }
         const bool fragment = kind == 2;
         const bool local = kind == 6; // the vertex stage of a tessellated draw
-        const auto hw = fragment ? HwStage::Fragment : local ? HwStage::Local : HwStage::Vertex;
+        const bool export_vs = kind == 5; // the vertex stage of a geometry-shader draw
+        const auto hw = fragment    ? HwStage::Fragment
+                        : local     ? HwStage::Local
+                        : export_vs ? HwStage::Export
+                                    : HwStage::Vertex;
         const auto sw = fragment ? SwStage::Fragment : SwStage::Vertex;
         const std::span<const u32> code{blob.data() + offset / 4, length / 4};
         const auto& input_order = shader.input_order;
@@ -2357,6 +2412,9 @@ void PipelineCache::CompileAheadWork() {
                 if (local) {
                     rt.props.num_input_vgprs = (rsrc1 >> 24) & 3;
                     rt.hw.ls.ls_stride = shader.ls_stride;
+                } else if (export_vs) {
+                    rt.props.num_input_vgprs = (rsrc1 >> 24) & 3;
+                    rt.hw.es.vertex_data_size = shader.es_vertex_data_size;
                 } else {
                     rt.props.num_input_vgprs = exe ? 0 : 3;
                     // The only output map the game sets; a shader with no such export is unchanged.
@@ -2538,6 +2596,100 @@ void PipelineCache::CompileAheadWork() {
         std::printf("Shader compile: tessellation: %zu hull, %zu domain translations, %u stage sets, "
                     "%u with a stage not translated\n",
                     hull_spirv.size(), domain_spirv.size(), triples, missing);
+        std::fflush(stdout);
+
+        // Geometry: each geometry program paired with the export vertex program that feeds it.
+        // The ES->GS ring item size comes from the export shader's header; the output primitive,
+        // max vertices, output item size, copy shader and output control come from the GS header.
+        std::set<GeomStages> to_translate(geom_sets.begin(), geom_sets.end());
+        if (seen_mode) {
+            for (const auto& p : seen) {
+                if (IsCompute(p)) {
+                    continue;
+                }
+                const u64 geom = p.key.stage_hashes[u32(SwStage::Geometry)];
+                const u64 hull = p.key.stage_hashes[u32(SwStage::TessellationControl)];
+                if (geom && !hull && p.vertex && by_hash.contains(p.vertex) && by_hash.contains(geom)) {
+                    to_translate.insert({p.vertex, geom});
+                }
+            }
+        }
+        std::map<std::pair<u64, u32>, u64> gs_spirv; // by GS hash and ES ring item size
+        u32 geom_pairs = 0, geom_missing = 0;
+        for (const GeomStages& set : to_translate) {
+            if (seen_mode && (!needed_programs.contains(set.export_vs) ||
+                              !needed_programs.contains(set.geometry))) {
+                continue;
+            }
+            const auto es_it = by_hash.find(set.export_vs);
+            const auto gs_it = by_hash.find(set.geometry);
+            if (es_it == by_hash.end() || gs_it == by_hash.end()) {
+                continue;
+            }
+            const ScannedShader* es = es_it->second;
+            const ScannedShader* gs = gs_it->second;
+            if (gs->gs_streamout || gs->copy_length == 0) {
+                continue;
+            }
+            auto it = gs_spirv.find({gs->hash, es->es_vertex_data_size});
+            if (it == gs_spirv.end()) {
+                ++programs;
+                Shader::RuntimeInfo rt{};
+                rt.Initialize(HwStage::Geometry, SwStage::Geometry);
+                rt.props.num_user_data = (gs->rsrc2 >> 1) & 0x1f;
+                rt.props.num_input_vgprs = (gs->rsrc1 >> 24) & 3;
+                rt.props.num_allocated_vgprs = ((gs->rsrc1 & 0x3f) + 1) * 4;
+                rt.props.fp_round_mode32 = AmdGpu::FpRoundMode((gs->rsrc1 >> 12) & 3);
+                rt.props.fp_round_mode16_64 = AmdGpu::FpRoundMode((gs->rsrc1 >> 14) & 3);
+                rt.props.fp_denorm_mode32 = AmdGpu::FpDenormMode((gs->rsrc1 >> 16) & 3);
+                rt.props.fp_denorm_mode16_64 = AmdGpu::FpDenormMode((gs->rsrc1 >> 18) & 3);
+                const auto out_ctl = std::bit_cast<AmdGpu::VsOutputControl>(gs->gs_vs_output_control);
+                rt.hw.gs.num_outputs = MapOutputs(rt.hw.gs.outputs, out_ctl);
+                rt.hw.gs.output_vertices = gs->gs_max_vert_out;
+                const auto inst_cnt = std::bit_cast<AmdGpu::GsInstances>(gs->gs_instance_cnt);
+                rt.hw.gs.num_invocations = inst_cnt.IsEnabled() ? inst_cnt.count : 1;
+                rt.hw.gs.in_primitive = static_cast<AmdGpu::PrimitiveType>(gs->gs_in_primitive);
+                const auto out_prim = std::bit_cast<AmdGpu::GsOutPrimitiveType>(gs->gs_out_prim);
+                for (u32 stream_id = 0; stream_id < Shader::GsMaxOutputStreams; ++stream_id) {
+                    rt.hw.gs.out_primitive[stream_id] = out_prim.GetPrimitiveType(stream_id);
+                }
+                rt.hw.gs.in_vertex_data_size = es->es_vertex_data_size;
+                rt.hw.gs.out_vertex_data_size = gs->gs_vert_itemsize;
+                rt.hw.gs.mode = AmdGpu::GsScenario::ScenarioG;
+                rt.hw.gs.vs_copy =
+                    std::span<const u32>{blob.data() + gs->copy_offset / 4, gs->copy_length / 4};
+                rt.hw.gs.vs_copy_hash = gs->copy_hash;
+                const std::span<const u32> code{blob.data() + gs->offset / 4, gs->length / 4};
+                const Shader::ShaderParams params{
+                    .user_data = std::span<const u32, Shader::ShaderParams::NumShaderUserData>{
+                        zero_ud.data(), Shader::ShaderParams::NumShaderUserData},
+                    .code = code,
+                    .hash = gs->hash,
+                };
+                watch_ticket.fetch_add(1);
+                translating_classes = {};
+                list_last_spirv = 0;
+                const int why =
+                    TranslateForCompile(HwStage::Geometry, SwStage::Geometry, params, rt, code,
+                                        nullptr, nullptr);
+                u64 made = 0;
+                if (why != 0) {
+                    ++(why == 2 ? asserts : why == 3 ? exceptions : faults);
+                    std::printf("Shader compile: not translated (%s): %s %s\n",
+                                why == 2 ? "assertion" : why == 3 ? "exception" : "fault",
+                                gs->bundle.c_str(), gs->name.c_str());
+                } else {
+                    made = list_last_spirv;
+                }
+                it = gs_spirv.emplace(std::pair{gs->hash, es->es_vertex_data_size}, made).first;
+            }
+            ++geom_pairs;
+            geom_missing += it->second == 0;
+            geom_spirv[set] = it->second;
+        }
+        std::printf("Shader compile: geometry: %zu gs translations, %u stage sets, %u with a stage "
+                    "not translated\n",
+                    gs_spirv.size(), geom_pairs, geom_missing);
         std::fflush(stdout);
     }
     watch_stop.store(true);
@@ -2722,6 +2874,7 @@ void PipelineCache::CompileAheadWork() {
     list_spirv.clear();
     program_spirv.clear();
     tess_spirv.clear();
+    geom_spirv.clear();
     const size_t pruned = MetalShadow::PruneWarmModules();
     std::printf("Shader compile: %u programs, %zu shaders, %u already compiled, %zu warm modules "
                 "pruned, %u faults, %u asserts, %u exceptions, %u timeouts, %.1f s\n",

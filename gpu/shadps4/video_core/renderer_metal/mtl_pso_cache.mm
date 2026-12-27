@@ -1614,6 +1614,16 @@ const GeometryPipeline* PsoCache::GetGeometryPipeline(const Vulkan::GraphicsPipe
         } while (false);
     }
 
+    if (warming) {
+        warm_error = error;
+        if (warming_to_archive && error.empty() && pipeline->render) {
+            RecordPipeline(*impl, record, !from_archive, kernel_hits);
+        }
+        static const RenderPipeline built_render{};
+        static const GeometryPipeline built{.render = &built_render};
+        return error.empty() && pipeline->render ? &built : nullptr;
+    }
+
     if (!error.empty()) {
         LOG_ERROR(Render, "Metal geometry pipeline ({}): {}", StageHashes(key), error);
         pipeline->render = nullptr; // failed entries are remembered by their key

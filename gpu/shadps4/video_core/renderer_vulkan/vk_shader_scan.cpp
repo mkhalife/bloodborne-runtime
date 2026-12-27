@@ -231,9 +231,12 @@ public:
     void Add(std::string_view data, size_t header, size_t footer, bool executable,
              std::string_view bundle = {}, std::string name = {}) {
         const u64 hash = Read<u64>(data, footer + 16) & 0xffffffffULL;
-        if (const u32 kind = u8(data[header + 8]);
-            !bundle.empty() && (kind == 6 || kind == 7 || (kind == 1 && name.ends_with(".dpo")))) {
-            out.tess_files.push_back({std::string{bundle}, name, hash});
+        if (const u32 kind = u8(data[header + 8]); !bundle.empty()) {
+            if (kind == 6 || kind == 7 || (kind == 1 && name.ends_with(".dpo"))) {
+                out.tess_files.push_back({std::string{bundle}, name, hash});
+            } else if (kind == 3 || kind == 5) {
+                out.geom_files.push_back({std::string{bundle}, name, hash});
+            }
         }
         if (seen.contains(hash)) {
             return;
@@ -242,12 +245,43 @@ public:
         std::memcpy(w.data(), data.data() + header + 8,
                     std::min(sizeof(w), data.size() - header - 8));
         const u32 kind = w[0] & 0xff;
-        if (kind != 1 && kind != 2 && kind != 4 && kind != 6 && kind != 7) {
+        if (kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 &&
+            kind != 7) {
             return;
         }
-        seen.insert(hash);
         const size_t code = header + w[4] + 0x10;
         const size_t length = Read<u32>(data, footer + 8) >> 8;
+        if (code + length > data.size()) {
+            return;
+        }
+
+        // Geometry shaders (kind 3) carry an embedded copy shader (vs_copy) after the GS usage
+        // slots, with a second OrbShdr footer that also holds the resource table.
+        size_t copy_code = 0, copy_footer = 0, copy_length = 0;
+        u64 copy_hash = 0;
+        u32 copy_word_base = 0;
+        if (kind == 3) {
+            const u32 gs_slots = w[2] >> 24;
+            copy_word_base = 16 + gs_slots;
+            if (copy_word_base + 10 > w.size() || w[copy_word_base + 3] != 0xffffffffu) {
+                return;
+            }
+            copy_code = header + w[copy_word_base + 2] + 0x10;
+            if (copy_code >= data.size()) {
+                return;
+            }
+            copy_footer = data.find("OrbShdr", copy_code);
+            if (copy_footer == data.npos || copy_footer + 24 > data.size()) {
+                return;
+            }
+            copy_length = Read<u32>(data, copy_footer + 8) >> 8;
+            if (copy_code + copy_length > data.size()) {
+                return;
+            }
+            copy_hash = Read<u64>(data, copy_footer + 16) & 0xffffffffULL;
+        }
+
+        seen.insert(hash);
 
         ScannedShader shader{.hash = hash, .kind = kind, .rsrc1 = w[6], .rsrc2 = w[7],
                              .colour = w[9], .enable = w[10], .executable = executable,
@@ -259,9 +293,10 @@ public:
         shader.depth_control = w[14];
         shader.word15 = w[15];
         {
-            const size_t next = shader.executable ? data.find("OrbShdr", footer + 8) : data.npos;
+            const size_t res_footer = kind == 3 ? copy_footer : footer;
+            const size_t next = shader.executable ? data.find("OrbShdr", res_footer + 8) : data.npos;
             const auto [ro_types, rw_types] =
-                ParseImageTypes(data, footer, next == data.npos ? data.size() : next - footer);
+                ParseImageTypes(data, res_footer, next == data.npos ? data.size() : next - res_footer);
             shader.ro_image_types = ro_types;
             shader.rw_image_types = rw_types;
         }
@@ -291,6 +326,57 @@ public:
             }
             shader.domain = shader.name.ends_with(".dpo");
             AddAttributes(shader, data, footer, w, w[11] & 0xff);
+        }
+        if (kind == 3) {
+            shader.gs_streamout = w[8] != 0;
+            shader.gs_out_prim = w[9];
+            shader.gs_instance_cnt = w[10];
+            shader.gs_vert_itemsize = w[11];
+            shader.gs_max_vert_out = w[15];
+            shader.gs_vs_output_control = w[copy_word_base + 8];
+            shader.copy_offset = out.code.size() * 4;
+            shader.copy_length = copy_length;
+            shader.copy_hash = copy_hash;
+            out.code.resize(out.code.size() + (copy_length + 3) / 4);
+            std::memcpy(reinterpret_cast<char*>(out.code.data()) + shader.copy_offset,
+                        data.data() + copy_code, copy_length);
+            const u32 exports = (w[copy_word_base + 9] >> 8) & 0xff;
+            const size_t table_bytes = (2u * exports + 3u) & ~size_t(3u);
+            if (table_bytes <= code) {
+                const size_t table = code - table_bytes;
+                for (u32 i = 0; i < exports; ++i) {
+                    shader.exports.push_back(u8(Read<u16>(data, table + i * 2)));
+                }
+            }
+            // Infer input primitive from the GS wave's ES-ring MUBUF loads (glc+slc): V0 only =
+            // PointList (1), V0+V1 = LineList (2), V0+V1+V3 = TriangleList (4).
+            u32 in_prim = 1;
+            const u32* gs_words = out.code.data() + shader.offset / 4;
+            const size_t gs_dwords = length / 4;
+            for (size_t i = 0; i + 1 < gs_dwords; ++i) {
+                const u32 dw0 = gs_words[i], dw1 = gs_words[i + 1];
+                if ((dw0 >> 26) == 0x38) {
+                    const u32 op = (dw0 >> 18) & 0x7f;
+                    const bool glc = ((dw0 >> 14) & 1) != 0;
+                    const bool slc = ((dw1 >> 22) & 1) != 0;
+                    if (glc && slc && op >= 0x0c && op <= 0x0f) {
+                        const u32 vaddr = dw1 & 0xff;
+                        if (vaddr == 3) {
+                            in_prim = 4; // TriangleList
+                        } else if (vaddr == 1 && in_prim < 2) {
+                            in_prim = 2; // LineList
+                        }
+                        ++i; // 64-bit MUBUF instruction
+                    }
+                }
+            }
+            shader.gs_in_primitive = in_prim;
+        }
+        if (kind == 5) {
+            // An export program feeds a geometry shader: attribute count in w[8], ES->GS ring
+            // item size (in dwords) in w[9].
+            shader.es_vertex_data_size = w[9];
+            AddAttributes(shader, data, footer, w, w[8] & 0xff);
         }
         if (kind == 6) {
             // A local program has no export registers: its attribute count comes first, then

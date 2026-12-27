@@ -134,6 +134,13 @@ std::string AsPatches(std::string state, u32 points) {
     return state;
 }
 
+/// A state drawn with `prim` (PointList / LineList / TriangleList) for a geometry shader's input.
+std::string AsPrimitive(std::string state, u32 prim) {
+    auto& primitive = state[state.size() - 4];
+    primitive = char((u8(primitive) & ~0x1f) | (prim & 0x1f));
+    return state;
+}
+
 /// One state: `colours` empty for a pass that writes only depth.
 std::string MakeState(std::span<const u64> colours, u32 blend, u32 write_mask, u32 z, u32 topology) {
     GraphicsPipelineKey key{};
@@ -894,16 +901,78 @@ std::vector<TessStages> TessellationSets(const ShaderScan& scan) {
     return {sets.begin(), sets.end()};
 }
 
+std::vector<GeomStages> GeometrySets(const ShaderScan& scan) {
+    using File = ShaderScan::File;
+    const auto stem = [](const File& f) { return std::string_view{f.name}.substr(0, f.name.size() - 4); };
+    std::unordered_map<u64, const ScannedShader*> by_hash;
+    for (const auto& p : scan.shaders) {
+        by_hash.emplace(p.hash, &p);
+    }
+    std::vector<const File*> exports, geoms;
+    for (const auto& f : scan.geom_files) {
+        const auto it = by_hash.find(f.hash);
+        if (it == by_hash.end() || f.name.size() < 4) {
+            continue;
+        }
+        if (it->second->kind == 5) {
+            exports.push_back(&f);
+        } else if (it->second->kind == 3) {
+            const auto& gs = *it->second;
+            const auto inst = std::bit_cast<AmdGpu::GsInstances>(gs.gs_instance_cnt);
+            const auto out_prim =
+                std::bit_cast<AmdGpu::GsOutPrimitiveType>(gs.gs_out_prim).GetPrimitiveType(0);
+            if (gs.gs_streamout || gs.gs_max_vert_out == 0 ||
+                (inst.IsEnabled() && inst.count > 1) ||
+                (out_prim != AmdGpu::GsOutputPrimitiveType::TriangleStrip &&
+                 out_prim != AmdGpu::GsOutputPrimitiveType::LineStrip)) {
+                continue;
+            }
+            geoms.push_back(&f);
+        }
+    }
+    const auto pairs = [&](const File& e, const File& g) {
+        if (e.bundle != g.bundle) {
+            return false;
+        }
+        const auto es = stem(e), gs = stem(g);
+        if (es == gs) {
+            return true;
+        }
+        if (e.bundle == "gxffxshader") {
+            if (es.starts_with("vs_vfx_") && gs.starts_with("gs_vfx_")) {
+                const auto er = es.substr(7), gr = gs.substr(7);
+                if (er == gr || (gr.starts_with(er) && gr.ends_with("generatesdw"))) {
+                    return true;
+                }
+                if (er == "grid" && (gr == "gsarray" || gr == "gsarrayline")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    std::set<GeomStages> sets;
+    for (const File* g : geoms) {
+        for (const File* e : exports) {
+            if (pairs(*e, *g)) {
+                sets.insert({e->hash, g->hash});
+            }
+        }
+    }
+    return {sets.begin(), sets.end()};
+}
+
 void NotePipeline(const std::filesystem::path& path, const AheadPipeline& pipeline) {
     static std::mutex mutex;
     static std::unordered_map<std::filesystem::path, std::unordered_set<u64>> noted_by_path;
     const auto id_of = [](const AheadPipeline& p) {
-        // A tessellated draw's hull and domain programs are part of what it is.
+        // A tessellated draw's hull/domain programs and a geometry draw's GS are part of what it is.
         const u64 hull = p.key.stage_hashes[u32(Shader::SwStage::TessellationControl)];
         const u64 domain = p.key.stage_hashes[u32(Shader::SwStage::TessellationEval)];
+        const u64 geom = p.key.stage_hashes[u32(Shader::SwStage::Geometry)];
         return XXH3_64bits_withSeed(reinterpret_cast<const char*>(&p.key) + FormatsStart,
                                     sizeof(p.key) - FormatsStart,
-                                    p.vertex ^ p.pixel << 1 ^ hull << 2 ^ domain << 3);
+                                    p.vertex ^ p.pixel << 1 ^ hull << 2 ^ domain << 3 ^ geom << 4);
     };
     std::scoped_lock lock{mutex};
     std::error_code ec;
@@ -1020,7 +1089,7 @@ std::vector<AheadPipeline> PlanPipelines(const ShaderScan& scan, std::span<const
     for (const auto& [vertex_hash, pixel_hash] : pairs) {
         const auto vertex = shaders.find(vertex_hash);
         const auto pixel = shaders.find(pixel_hash);
-        if (vertex == shaders.end() || pixel == shaders.end()) {
+        if (vertex == shaders.end() || pixel == shaders.end() || vertex->second->kind != 1) {
             continue;
         }
         std::set<std::string> states;
@@ -1135,6 +1204,68 @@ std::vector<AheadPipeline> PlanPipelines(const ShaderScan& scan, std::span<const
             }
         }
     }
+    // Geometry-shader draws: each Metal-buildable (non-layered, non-streamout) export + geometry
+    // set with the pixel programs in its bundle that read what the copy shader exports, drawn with
+    // the geometry shader's input primitive.
+    for (const auto& set : GeometrySets(scan)) {
+        const auto es = shaders.find(set.export_vs), gs = shaders.find(set.geometry);
+        if (es == shaders.end() || gs == shaders.end() || gs->second->IsLayeredGeometry()) {
+            continue;
+        }
+        const std::set<u8> exports(gs->second->exports.begin(), gs->second->exports.end());
+        const auto reads_exports = [&](const ScannedShader& pixel) {
+            return std::ranges::all_of(pixel.pixel_inputs,
+                                       [&](u8 input) { return exports.contains(input); });
+        };
+        std::vector<const ScannedShader*> pixels;
+        for (const auto& shader : scan.shaders) {
+            if (shader.kind == 2 && shader.bundle == gs->second->bundle &&
+                (shader.bundle == "gxffxshader" || shader.pixel_inputs.size() == exports.size()) &&
+                reads_exports(shader)) {
+                pixels.push_back(&shader);
+            }
+        }
+        const auto* layout = EngineLayout(*es->second);
+        const auto sets = layout ? std::vector<Formats>{*layout} : formats.For(*es->second);
+        for (const ScannedShader* pixel : pixels) {
+            std::set<std::string> base;
+            if (const auto model = model_states.find(pixel->hash); model != model_states.end()) {
+                base = model->second;
+            } else {
+                ParticleStates(base);
+                if (pixel->name.find("generatesdw") != std::string::npos) {
+                    const std::array rg{Rg16f};
+                    base.insert(MakeState(rg, NoBlend, 0xf, DepthOnly, TriangleList));
+                    base.insert(MakeState({}, NoBlend, 0, DepthOnly, TriangleList));
+                }
+            }
+            std::set<std::string> states;
+            for (const auto& state : base) {
+                states.insert(AsPrimitive(state, gs->second->gs_in_primitive));
+            }
+            if (const auto kind = fine.find(FineKind(*pixel)); kind != fine.end()) {
+                for (auto& state : Top(kind->second, StatesPerKind)) {
+                    if ((u8(state[state.size() - 4]) & 0x1f) == (gs->second->gs_in_primitive & 0x1f)) {
+                        states.insert(std::move(state));
+                    }
+                }
+            }
+            for (const auto& formats_set : sets) {
+                for (const auto& state : states) {
+                    if (WritesDepth(*pixel) && !HasDepth(state)) {
+                        continue;
+                    }
+                    AheadPipeline pipeline{.vertex = set.export_vs, .pixel = pixel->hash};
+                    auto* bytes = reinterpret_cast<char*>(&pipeline.key);
+                    std::memcpy(bytes + StateStart, state.data(), state.size());
+                    std::memcpy(bytes + FormatsStart, formats_set.data(),
+                                formats_set.size() * sizeof(u32));
+                    pipeline.key.stage_hashes[u32(Shader::SwStage::Geometry)] = set.geometry;
+                    out.push_back(pipeline);
+                }
+            }
+        }
+    }
     // Depth only, with no pixel shader: the engine's simple vertex programs.
     for (const auto& shader : scan.shaders) {
         if (shader.kind != 1 || shader.domain || shader.bundle == "gxflvershader" ||
@@ -1176,39 +1307,59 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
     const auto whole = [&](const AheadPipeline& raw) {
         const auto pipeline = clean(raw);
         const auto* bytes = reinterpret_cast<const char*>(&pipeline.key);
-        return fmt::format("{:x}|{:x}|{:x}|{:x}|", pipeline.vertex, pipeline.pixel,
+        return fmt::format("{:x}|{:x}|{:x}|{:x}|{:x}|", pipeline.vertex, pipeline.pixel,
                            pipeline.key.stage_hashes[u32(Shader::SwStage::TessellationControl)],
-                           pipeline.key.stage_hashes[u32(Shader::SwStage::TessellationEval)]) +
+                           pipeline.key.stage_hashes[u32(Shader::SwStage::TessellationEval)],
+                           pipeline.key.stage_hashes[u32(Shader::SwStage::Geometry)]) +
                std::string{bytes + FormatsStart, sizeof(pipeline.key) - FormatsStart};
     };
     std::unordered_set<std::string> exact;
+    size_t planned_geom = 0;
     for (const auto& pipeline : planned) {
         exact.insert(whole(pipeline));
+        if (pipeline.key.stage_hashes[u32(Shader::SwStage::Geometry)] != 0) {
+            ++planned_geom;
+        }
     }
-    size_t gfx_seen = 0;
-    size_t found = 0;
+    size_t gfx_seen = 0, found = 0;
+    size_t seen_geom = 0, found_geom = 0;
     for (const auto& pipeline : seen) {
         if (IsCompute(pipeline)) {
             continue;
         }
         ++gfx_seen;
+        const bool is_geom = pipeline.key.stage_hashes[u32(Shader::SwStage::Geometry)] != 0;
+        seen_geom += is_geom ? 1 : 0;
         if (exact.contains(whole(pipeline))) {
             ++found;
+            found_geom += is_geom ? 1 : 0;
         }
     }
-    std::printf("Plan check: %zu planned; of %zu seen, %zu found\n", planned.size(), gfx_seen,
-                found);
-    // Each one not planned, with what the plan has for its shaders: the rule that misses it.
     std::unordered_map<u64, const ScannedShader*> by_hash;
     for (const auto& shader : scan.shaders) {
         by_hash.emplace(shader.hash, &shader);
     }
-    std::set<std::pair<u64, u64>> planned_pairs;
-    std::set<std::tuple<u64, u64, std::string>> planned_states;
+    const auto geom_sets = GeometrySets(scan);
+    size_t metal_geom_sets = 0;
+    for (const auto& set : geom_sets) {
+        if (const auto it = by_hash.find(set.geometry);
+            it != by_hash.end() && !it->second->IsLayeredGeometry()) {
+            ++metal_geom_sets;
+        }
+    }
+    std::printf("Plan check: %zu planned; of %zu seen, %zu found\n", planned.size(), gfx_seen,
+                found);
+    std::printf("Plan check: geometry: %zu stage sets (%zu Metal-buildable), %zu planned; of %zu "
+                "seen, %zu found\n",
+                geom_sets.size(), metal_geom_sets, planned_geom, seen_geom, found_geom);
+    // Each one not planned, with what the plan has for its shaders: the rule that misses it.
+    std::set<std::tuple<u64, u64, u64>> planned_pairs;
+    std::set<std::tuple<u64, u64, u64, std::string>> planned_states;
     for (const auto& raw : planned) {
         const auto pipeline = clean(raw);
-        planned_pairs.emplace(pipeline.vertex, pipeline.pixel);
-        planned_states.emplace(pipeline.vertex, pipeline.pixel, StateOf(pipeline.key));
+        const u64 geom = pipeline.key.stage_hashes[u32(Shader::SwStage::Geometry)];
+        planned_pairs.emplace(pipeline.vertex, geom, pipeline.pixel);
+        planned_states.emplace(pipeline.vertex, geom, pipeline.pixel, StateOf(pipeline.key));
     }
     for (const auto& raw : seen) {
         if (IsCompute(raw) || exact.contains(whole(raw))) {
@@ -1237,10 +1388,12 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
         u32 topology = 0, z = 0;
         std::memcpy(&z, reinterpret_cast<const char*>(&key) + sizeof(key) - 8, 4);
         std::memcpy(&topology, reinterpret_cast<const char*>(&key) + sizeof(key) - 4, 4);
+        const u64 geom = key.stage_hashes[u32(Shader::SwStage::Geometry)];
         enum class MissReason { Pair, Formats, State };
-        const MissReason reason = !planned_pairs.contains({pipeline.vertex, pipeline.pixel})
+        const MissReason reason = !planned_pairs.contains({pipeline.vertex, geom, pipeline.pixel})
                                       ? MissReason::Pair
-                                  : planned_states.contains({pipeline.vertex, pipeline.pixel, StateOf(key)})
+                                  : planned_states.contains(
+                                        {pipeline.vertex, geom, pipeline.pixel, StateOf(key)})
                                       ? MissReason::Formats
                                       : MissReason::State;
         const char* why = reason == MissReason::Pair      ? "pair not planned"
@@ -1253,8 +1406,10 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
             }
             formats += fmt::format(" {}", u32(format));
         }
+        const std::string vs_label =
+            geom ? name(pipeline.vertex) + " + " + name(geom) : name(pipeline.vertex);
         std::printf("Plan check: missed %s + %s: %s; z %x topology %x%s; vertex formats%s\n",
-                    name(pipeline.vertex).c_str(), name(pipeline.pixel).c_str(), why, z, topology,
+                    vs_label.c_str(), name(pipeline.pixel).c_str(), why, z, topology,
                     targets.c_str(), formats.c_str());
         if (reason == MissReason::Formats) {
             if (const auto vertex = by_hash.find(pipeline.vertex); vertex != by_hash.end()) {
@@ -1268,7 +1423,7 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
                 std::printf("Plan check:   vertex attributes%s\n", attrs.c_str());
             }
         }
-        if (!planned_pairs.contains({pipeline.vertex, pipeline.pixel})) {
+        if (!planned_pairs.contains({pipeline.vertex, geom, pipeline.pixel})) {
             const auto list = [](std::span<const u8> values) {
                 std::string text;
                 for (const u8 value : values) {
@@ -1276,19 +1431,20 @@ void CheckPlan(const ShaderScan& scan, std::span<const AheadPipeline> seen) {
                 }
                 return text;
             };
-            const auto vertex = by_hash.find(pipeline.vertex);
+            const auto exporter = by_hash.find(geom ? geom : pipeline.vertex);
             const auto pixel = by_hash.find(pipeline.pixel);
-            if (vertex != by_hash.end() && pixel != by_hash.end()) {
-                std::printf("Plan check:   vertex exports%s; pixel inputs%s\n",
-                            list(vertex->second->exports).c_str(), list(pixel->second->pixel_inputs).c_str());
+            if (exporter != by_hash.end() && pixel != by_hash.end()) {
+                std::printf("Plan check:   %s exports%s; pixel inputs%s\n",
+                            geom ? "geometry" : "vertex", list(exporter->second->exports).c_str(),
+                            list(pixel->second->pixel_inputs).c_str());
             }
         }
         // The planned state of the pair nearest to it, by the key bytes that differ.
         const auto state = StateOf(key);
         std::string nearest;
         size_t fewest = state.size() + 1;
-        for (const auto& [vertex, pixel, planned_state] : planned_states) {
-            if (vertex != pipeline.vertex || pixel != pipeline.pixel) {
+        for (const auto& [vertex, pgeom, pixel, planned_state] : planned_states) {
+            if (vertex != pipeline.vertex || pgeom != geom || pixel != pipeline.pixel) {
                 continue;
             }
             std::string differ;

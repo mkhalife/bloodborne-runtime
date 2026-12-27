@@ -49,17 +49,26 @@ int main() {
     // 2. MergeNotedPipelines unions without clobbering existing entries and skips duplicates.
     Vulkan::NotePipeline(src, b); // already in dst
     Vulkan::NotePipeline(src, c); // new tessellated entry
+    Vulkan::AheadPipeline g1 = MakeEntry(0x1111, 0x2222, 4);
+    g1.key.stage_hashes[u32(Shader::SwStage::Geometry)] = 0xDEAD;
+    Vulkan::AheadPipeline g2 = MakeEntry(0x1111, 0x2222, 4);
+    g2.key.stage_hashes[u32(Shader::SwStage::Geometry)] = 0xBEEF;
+    Vulkan::NotePipeline(src, g1);
+    Vulkan::NotePipeline(src, g1); // duplicate
+    Vulkan::NotePipeline(src, g2); // differs only in geometry hash
     const size_t merged = Vulkan::MergeNotedPipelines(dst, src);
-    assert(merged == 1);
+    assert(merged == 3);
     read_dst = Vulkan::ReadNotedPipelines(dst);
-    assert(read_dst.size() == 3);
+    assert(read_dst.size() == 5);
     assert(read_dst[2].vertex == c.vertex && read_dst[2].pixel == c.pixel);
     assert(read_dst[2].key.stage_hashes[u32(Shader::SwStage::TessellationControl)] == 0x7777);
     assert(read_dst[2].key.stage_hashes[u32(Shader::SwStage::TessellationEval)] == 0x8888);
+    assert(read_dst[3].key.stage_hashes[u32(Shader::SwStage::Geometry)] == 0xDEAD);
+    assert(read_dst[4].key.stage_hashes[u32(Shader::SwStage::Geometry)] == 0xBEEF);
 
     // Re-merging the same seed is a no-op.
     assert(Vulkan::MergeNotedPipelines(dst, src) == 0);
-    assert(Vulkan::ReadNotedPipelines(dst).size() == 3);
+    assert(Vulkan::ReadNotedPipelines(dst).size() == 5);
 
     // 3. Merging a missing or wrong-version file adds nothing and keeps dst intact.
     assert(Vulkan::MergeNotedPipelines(dst, root / "missing.bin") == 0);
@@ -74,7 +83,7 @@ int main() {
     }
     assert(Vulkan::ReadNotedPipelines(bad).empty());
     assert(Vulkan::MergeNotedPipelines(dst, bad) == 0);
-    assert(Vulkan::ReadNotedPipelines(dst).size() == 3);
+    assert(Vulkan::ReadNotedPipelines(dst).size() == 5);
 
     // 4. Compute sentinel entries (vertex == 0, pixel == program hash): round-trip exact
     // ComputeSeenSpec bindings, deduplicate identical specs, keep distinct binding specs for the
@@ -101,14 +110,14 @@ int main() {
     Vulkan::NotePipeline(src, cs3);
     assert(Vulkan::MergeNotedPipelines(dst, src) == 1);
     read_dst = Vulkan::ReadNotedPipelines(dst);
-    assert(read_dst.size() == 6);
-    assert(Vulkan::IsCompute(read_dst[3]) && read_dst[3].pixel == 0x9999);
-    const auto r1 = Vulkan::ReadComputeSpec(read_dst[3]);
+    assert(read_dst.size() == 8);
+    assert(Vulkan::IsCompute(read_dst[5]) && read_dst[5].pixel == 0x9999);
+    const auto r1 = Vulkan::ReadComputeSpec(read_dst[5]);
     assert(r1.magic == 1 && r1.buffers[0].stride == 16 && r1.buffers[0].data_format == 14 &&
            r1.images[0].data_format == 10 && r1.cubes_mask == 0);
-    const auto r2 = Vulkan::ReadComputeSpec(read_dst[4]);
+    const auto r2 = Vulkan::ReadComputeSpec(read_dst[6]);
     assert(r2.magic == 1 && r2.images[0].data_format == 14 && r2.cubes_mask == 1ull);
-    assert(Vulkan::IsCompute(read_dst[5]) && read_dst[5].pixel == 0xAAAA);
+    assert(Vulkan::IsCompute(read_dst[7]) && read_dst[7].pixel == 0xAAAA);
     assert(Vulkan::CountStates(read_dst) == states_before_cs);
 
     fs::remove_all(root, ec);

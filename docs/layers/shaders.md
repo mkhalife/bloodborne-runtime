@@ -41,6 +41,19 @@ them once, ahead of time, rather than replace them by hand.
   and the effects' tessellated pipelines take their vertex layouts from the effects renderer's own
   tables. A domain shader declares, and on Metal reads, every patch constant its hull program
   writes, so both sides of the patch buffer have one layout.
+- **Geometry-shader draws:** export vertex programs (`Shdr` kind 5, `.vpo`) and geometry programs
+  (`Shdr` kind 3, `.gpo`, with their embedded copy shader and second `OrbShdr` footer) are scanned
+  from the bundles and paired by file name (`gxflvershader` exact stems and `gxffxshader` particle
+  and grid pairs). Ring item sizes, output primitive, max vertices, copy-shader `PA_CL_VS_OUT_CNTL`
+  and export semantics come from the headers, and the input primitive (`PointList`, `LineList`,
+  `TriangleList`) is inferred from the GS wave's ES-ring `MUBUF` loads. Stream-out (`w[8] != 0`),
+  instance count > 1, point-list output, zero max vertices, and `LsHsEsGs` combinations are
+  excluded in planning; `onchip` GS is filtered on the live draw path (`vk_pipeline_cache.cpp`).
+  **Limitation:** Metal's capability profile currently has `geometryShader = 0`, so live geometry
+  draws are still skipped and `NoteForCompile` is not reached for geometry draws on Metal yet; the
+  6,872 planned geometry pipelines are built only in full-plan mode (not written to the archive,
+  which only `seen` mode populates). A separate synthetic seed containing 40 geometry entries was
+  used to verify Metal archive warm-up and reload (`0.9 s`).
 - **One text per shader on Metal:** translations that differ only in numbering are one source.
 - **No planned pipeline fails to build:** rect lists are planned only for vertex shaders that fetch
   no attributes, each pipeline gets the vertex translation made for its attributes' number types,
@@ -57,9 +70,11 @@ array, a 3D table) or attributes in other formats.
 
 On the 332 graphics pipelines recorded in the multi-zone `pipelines-seen.bin` seed (including
 skinned meshes, `gbuf2` snow, 5-target decals, water passes, `gxrenderershader` screen-quad pairs,
-and `gxffxshader` tessellation), `BB_PIPELINE_PLAN_CHECK` plans all 332 (100%). The full plan has
-not yet been built end-to-end; the last full-plan build result (2,407,516 pipelines, 0 failures)
-is from an earlier revision of the rules.
+and `gxffxshader` tessellation), `BB_PIPELINE_PLAN_CHECK` plans all 332 (100%) and additionally
+translates all 340 geometry stage sets (0 untranslated) and plans 6,872 Metal-buildable geometry
+pipelines across the 4 non-layered particle sets (all 6,872 build on Metal with 0 failures and
+reload from the binary archive in 0.9 s). The full plan has not yet been built end-to-end; the last
+full-plan build result (2,407,516 pipelines, 0 failures) is from an earlier revision of the rules.
 
 From empty caches, a first play's worst frame is 561 ms, with 10 frames over 100 ms. That is one run,
 standing still. With no step at all it was 1.9 s; with recorded states it is 258 ms. From empty
@@ -67,8 +82,10 @@ caches the step takes 103 s on an M3 Pro (one run): 15,242 shaders and 2.4 milli
 
 ## What is left
 
-- The geometry stages (the models' cube passes and the particles' `.gpo` programs, with the export
-  vertex programs before them), which the step does not translate yet.
+- Layered geometry outputs (`RenderTargetIndex` / `BuiltInLayer`, used by models' `dptvcube` /
+  `dptvacube` cube passes and `gs_vfx_gsarray*`) in Metal's geometry shader emulator
+  (`mtl_spirv_geometry.cpp`), and enabling `geometryShader` in Metal caps once live layered draws
+  are supported.
 - The port's own compute kernels, and the vertex and fragment forms still missed.
 - Movement, combat and other areas, none of which are measured.
 - Vulkan's build path: planning is shared, building is per backend.
