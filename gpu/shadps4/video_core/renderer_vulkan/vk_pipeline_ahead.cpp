@@ -728,6 +728,23 @@ const Formats* EngineLayout(const ScannedShader& vertex) {
                                                                                     : nullptr;
 }
 
+/// Number class of a Vulkan format ID (0 float, 1 signed int, 2 unsigned int), matching
+/// vk_pipeline_cache.cpp's FormatName check without linking FormatName into standalone tests.
+constexpr u8 FormatClass(u32 format) noexcept {
+    switch (format) {
+    case 14: case 21: case 28: case 35: case 42: case 49: case 56: case 63: case 69:
+    case 75: case 82: case 89: case 96: case 99: case 102: case 105: case 108:
+    case 111: case 114: case 117: case 120:
+        return 1; // Sint
+    case 13: case 20: case 27: case 34: case 41: case 48: case 55: case 62: case 68:
+    case 74: case 81: case 88: case 95: case 98: case 101: case 104: case 107:
+    case 110: case 113: case 116: case 119:
+        return 2; // Uint
+    default:
+        return 0; // Float (Unorm/Snorm/Sfloat/Ufloat/Uscaled/Sscaled/Srgb)
+    }
+}
+
 struct Header {
     u32 version;
     u32 key_size;
@@ -784,6 +801,31 @@ std::unordered_map<u64, std::set<u64>> ModelTessPixels(const ShaderScan& scan) {
 }
 
 } // namespace
+
+std::vector<std::vector<u8>> PlannedAttributeClasses(const ScannedShader& vertex) {
+    if (vertex.attribute_sizes.empty()) {
+        return {};
+    }
+    std::vector<Formats> format_sets;
+    if (const auto* layout = EngineLayout(vertex)) {
+        format_sets.push_back(*layout);
+    } else {
+        static const FormatTable default_table;
+        format_sets = default_table.For(vertex);
+    }
+    std::vector<std::vector<u8>> out;
+    for (const auto& set : format_sets) {
+        std::vector<u8> classes;
+        classes.reserve(set.size());
+        for (const u32 format : set) {
+            classes.push_back(FormatClass(format));
+        }
+        if (std::find(out.begin(), out.end(), classes) == out.end()) {
+            out.push_back(std::move(classes));
+        }
+    }
+    return out;
+}
 
 std::vector<TessStages> TessellationSets(const ShaderScan& scan) {
     using File = ShaderScan::File;

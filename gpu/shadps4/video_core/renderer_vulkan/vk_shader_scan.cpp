@@ -138,6 +138,68 @@ std::vector<std::string_view> InputSemantics(std::string_view data, size_t foote
     return out;
 }
 
+/// Declared SRV/UAV texture image types from the OrbShdr v7 resource table at footer+0x38
+/// (24-byte records: +0x00 slot, +0x08 res_kind, +0x09 res_class, +0x14 relative name offset).
+/// Returns {ro_mask, rw_mask} where bit `u32(AmdGpu::ImageType) - 8` is set for each declared
+/// image type. Fails closed to {0, 0} on any malformed header or record; unknown types are ignored.
+std::pair<u8, u8> ParseImageTypes(std::string_view data, size_t footer, size_t limit) {
+    const size_t size = std::min(data.size(), footer + limit);
+    if (footer + 0x38 > size || data.substr(footer, 7) != "OrbShdr" || u8(data[footer + 7]) != 7) {
+        return {0, 0};
+    }
+    const u32 n_res = Read<u32>(data, footer + 0x1c);
+    const u32 n_samp = Read<u32>(data, footer + 0x28);
+    if (n_res == 0 || n_res > 256 || n_samp > 256 || footer + 0x38 + size_t(n_res) * 24 > size) {
+        return {0, 0};
+    }
+    u8 ro_mask = 0;
+    u8 rw_mask = 0;
+    for (u32 r = 0; r < n_res; ++r) {
+        const size_t rpos = footer + 0x38 + size_t(r) * 24;
+        const u32 name_off = Read<u32>(data, rpos + 0x14);
+        if (name_off == 0 || name_off >= size || rpos + 0x14 + name_off >= size) {
+            return {0, 0};
+        }
+        const size_t name_pos = rpos + 0x14 + name_off;
+        const size_t name_end = data.find('\0', name_pos);
+        if (name_end == data.npos || name_end >= size || name_end == name_pos) {
+            return {0, 0};
+        }
+        for (size_t k = name_pos; k < name_end; ++k) {
+            const u8 c = u8(data[k]);
+            if (c < 0x20 || c >= 0x7f) {
+                return {0, 0};
+            }
+        }
+        const u8 res_kind = u8(data[rpos + 8]);
+        const u8 res_class = u8(data[rpos + 9]);
+        // Verified across all Bloodborne shaderbnd.dcx bundles (72,724 records) and eboot.bin:
+        // res_class 5 = SRV read-only resource; res_class 0 = UAV read-write resource.
+        if (res_class == 5) {
+            switch (res_kind) {
+            case 1: ro_mask |= u8(1u << 0); break; // Color1D (8)
+            case 2: ro_mask |= u8(1u << 1); break; // Color2D (9)
+            case 3: ro_mask |= u8(1u << 2); break; // Color3D (10)
+            case 4: ro_mask |= u8(1u << 3); break; // Cube (11)
+            case 5: ro_mask |= u8(1u << 4); break; // Color1DArray (12)
+            case 6: ro_mask |= u8(1u << 5); break; // Color2DArray (13)
+            case 8: ro_mask |= u8(1u << 6); break; // Color2DMsaa (14)
+            default: break;
+            }
+        } else if (res_class == 0) {
+            switch (res_kind) {
+            case 13: rw_mask |= u8(1u << 0); break; // Color1D (8)
+            case 14: rw_mask |= u8(1u << 1); break; // Color2D (9)
+            case 15: rw_mask |= u8(1u << 2); break; // Color3D (10)
+            case 16: rw_mask |= u8(1u << 4); break; // Color1DArray (12)
+            case 17: rw_mask |= u8(1u << 5); break; // Color2DArray (13)
+            default: break;
+            }
+        }
+    }
+    return {ro_mask, rw_mask};
+}
+
 u8 SemanticClass(std::string_view semantic) {
     if (semantic == "BLENDINDICES" || semantic == "NORMAL" || semantic == "TANGENT" ||
         semantic == "BINORMAL") {
@@ -196,6 +258,13 @@ public:
         shader.word13 = w[13];
         shader.depth_control = w[14];
         shader.word15 = w[15];
+        {
+            const size_t next = shader.executable ? data.find("OrbShdr", footer + 8) : data.npos;
+            const auto [ro_types, rw_types] =
+                ParseImageTypes(data, footer, next == data.npos ? data.size() : next - footer);
+            shader.ro_image_types = ro_types;
+            shader.rw_image_types = rw_types;
+        }
         out.code.resize(out.code.size() + (length + 3) / 4);
         std::memcpy(reinterpret_cast<char*>(out.code.data()) + shader.offset, data.data() + code,
                     length);

@@ -46,6 +46,11 @@ struct ScannedShader {
     /// factor's index.
     u32 tess_param{}, input_points{}, output_points{}, patch_constants{}, output_stride{},
         threads{}, first_edge{};
+    /// Bitmasks of declared image types from the OrbShdr resource table (bit `u32(ImageType) - 8`:
+    /// 0=1D, 1=2D, 2=3D, 3=Cube, 4=1DArray, 5=2DArray, 6=2DMsaa, 7=2DMsaaArray).
+    /// Zero means no declaration was found or parsing failed closed.
+    u8 ro_image_types{}; ///< read-only SRV textures
+    u8 rw_image_types{}; ///< read-write UAV textures
 };
 
 struct ShaderScan {
@@ -60,6 +65,11 @@ struct ShaderScan {
     };
     std::vector<File> tess_files;
 };
+
+/// Derives the distinct vertex attribute number-class sets (0 float, 1 signed, 2 unsigned) from
+/// EngineLayout (when applicable) or default FormatTable::For (including mixed-TEXCOORD Sint8x4
+/// and non-semantic integer attributes). Implemented in vk_pipeline_ahead.cpp.
+std::vector<std::vector<u8>> PlannedAttributeClasses(const ScannedShader& vertex);
 
 /// game_dir holds eboot.bin and dvdroot_ps4. Bundled shaders come first, as the engine prefers them.
 ShaderScan ScanGameShaders(const std::filesystem::path& game_dir);

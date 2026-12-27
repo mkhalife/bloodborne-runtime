@@ -1511,6 +1511,7 @@ static std::map<TessStages, std::pair<u64, u64>> tess_spirv;
 static struct {
     std::vector<u32> buffers; // resource indices of the formatted buffers
     std::vector<bool> images; // written?
+    std::vector<bool> image_depths; // depth?
 } list_shape;
 static const Shader::Info::ListBinding* list_buffers{};
 static const Shader::Info::ListBinding* list_images{};
@@ -1742,10 +1743,22 @@ static bool BuildPlanned(std::span<const AheadPipeline> planned, u32 states,
     return built_count > 0 && bad <= std::max<u32>(2, (built_count + bad) / 20);
 }
 
+static std::vector<u32> ImageTypesFromMask(u8 mask) {
+    std::vector<u32> out;
+    for (u32 bit = 0; bit < 8; ++bit) {
+        if (mask & (u8(1) << bit)) {
+            out.push_back(8 + bit); // AmdGpu::ImageType: Color1D=8 .. Color2DMsaaArray=15
+        }
+    }
+    return out;
+}
+
 // Every mix of what a program's bindings can hold, while the mixes are few enough; past that, the
 // shortest lists of what programs of that size use. The sources that come out the same are one.
 template <typename Translate>
-static void TranslateBindingForms(const decltype(list_shape)& shape, Translate&& translate) {
+static void TranslateBindingForms(const decltype(list_shape)& shape,
+                                  const std::vector<u32>& ro_types,
+                                  const std::vector<u32>& rw_types, Translate&& translate) {
     using Binding = Shader::Info::ListBinding;
     static constexpr std::array<Binding, 8> buffer_forms{{{4, 4, 4, 0x4000, 0}, {4, 4, 7, 0x4001, 0},
         {16, 14, 7, 0x4567, 0}, {12, 13, 4, 0x4560, 0}, {4, 0, 1, 0x6547, 0}, {4, 10, 0, 0x6547, 0},
@@ -1754,10 +1767,19 @@ static void TranslateBindingForms(const decltype(list_shape)& shape, Translate&&
     static constexpr std::array<std::array<u32, 3>, 10> written_formats{{{10, 0, 0x4567}, {10, 0, 0x6547},
         {10, 9, 0x6547}, {10, 4, 0x4567}, {4, 7, 0x4001}, {5, 7, 0x4501}, {5, 0, 0x4501}, {6, 7, 0x4561},
         {11, 7, 0x4501}, {14, 7, 0x4567}}};
-    static constexpr std::array<u32, 3> types{9, 13, 10};
+    static constexpr std::array<u32, 3> default_types{9, 13, 10};
     constexpr u64 limit = 2000;
     const size_t bufs = std::min(shape.buffers.size(), Shader::Info::ListBindings);
     const size_t imgs = std::min(shape.images.size(), Shader::Info::ListBindings);
+    const auto preferred_type = [](std::span<const u32> types) -> u32 {
+        static constexpr std::array<u32, 7> preference{9, 13, 10, 11, 12, 8, 14};
+        for (const u32 p : preference) {
+            if (std::ranges::find(types, p) != types.end()) {
+                return p;
+            }
+        }
+        return types[0];
+    };
     const auto forms = [&](bool narrow) {
         std::vector<std::vector<Binding>> all;
         for (size_t i = 0; i < bufs; ++i) {
@@ -1766,8 +1788,13 @@ static void TranslateBindingForms(const decltype(list_shape)& shape, Translate&&
         for (size_t i = 0; i < imgs; ++i) {
             auto& list = all.emplace_back();
             const bool written = shape.images[i];
+            const auto& declared = written ? rw_types : ro_types;
+            const std::span<const u32> types =
+                declared.empty() ? std::span<const u32>{default_types}
+                                 : std::span<const u32>{declared};
+            const u32 narrow_type = preferred_type(types);
             for (const u32 type : types) {
-                if (narrow && type != types[0]) {
+                if (narrow && types.size() > 1 && type != narrow_type) {
                     continue;
                 }
                 if (written) {
@@ -1825,6 +1852,65 @@ static void TranslateBindingForms(const decltype(list_shape)& shape, Translate&&
     list_images = nullptr;
 }
 
+// Varies only image types (not buffer formats) for graphics shaders whose OrbShdr footer declares
+// multiple read-only types, UAV types, or depth images alongside non-default types.
+template <typename Translate>
+static void TranslateImageTypes(u64 shader_hash, const decltype(list_shape)& shape,
+                                const std::vector<u32>& ro_types,
+                                const std::vector<u32>& rw_types, Translate&& translate) {
+    using Binding = Shader::Info::ListBinding;
+    constexpr u64 limit = 256;
+    const size_t imgs = std::min(shape.images.size(), Shader::Info::ListBindings);
+    if (imgs == 0) {
+        return;
+    }
+    std::vector<std::vector<Binding>> all;
+    all.reserve(imgs);
+    u64 total = 1;
+    for (size_t i = 0; i < imgs; ++i) {
+        const bool written = shape.images[i];
+        const bool is_depth = i < shape.image_depths.size() && shape.image_depths[i];
+        const u32 data_fmt = is_depth ? 4 : 10;
+        const u32 num_fmt = is_depth ? 7 : 0;
+        const auto& declared = written ? rw_types : ro_types;
+        auto& list = all.emplace_back();
+        if (declared.empty()) {
+            list.push_back({1, data_fmt, num_fmt, 0x4567, 9});
+        } else {
+            for (const u32 type : declared) {
+                list.push_back({1, data_fmt, num_fmt, 0x4567, type});
+            }
+        }
+        total = std::min<u64>(total * list.size(), limit * limit);
+    }
+    if (total > limit) {
+        std::printf("Shader compile: image type sweep skipped for %llx (%zu images exceed %llu forms)\n",
+                    static_cast<unsigned long long>(shader_hash), imgs,
+                    static_cast<unsigned long long>(limit));
+        return;
+    }
+    std::array<Binding, Shader::Info::ListBindings> by_image{};
+    list_images = by_image.data();
+    std::vector<size_t> at(imgs);
+    for (;;) {
+        for (size_t i = 0; i < imgs; ++i) {
+            by_image[i] = all[i][at[i]];
+        }
+        translate();
+        size_t i = 0;
+        for (; i < imgs; ++i) {
+            if (++at[i] < all[i].size()) {
+                break;
+            }
+            at[i] = 0;
+        }
+        if (i == imgs) {
+            break;
+        }
+    }
+    list_images = nullptr;
+}
+
 __attribute__((noinline)) int PipelineCache::TranslateForCompile(HwStage hw, SwStage sw,
                                                            const Shader::ShaderParams& params,
                                                            Shader::RuntimeInfo& rt,
@@ -1867,8 +1953,10 @@ __attribute__((noinline)) int PipelineCache::TranslateForCompile(HwStage hw, SwS
             }
         }
         list_shape.images.clear();
+        list_shape.image_depths.clear();
         for (const auto& image : guess.images) {
             list_shape.images.push_back(image.is_written);
+            list_shape.image_depths.push_back(image.is_depth);
         }
         const auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt, ir, next);
         const u64 spirv_hash = XXH3_64bits(spv.data(), spv.size() * 4);
@@ -2160,6 +2248,8 @@ void PipelineCache::CompileAheadWork() {
                 }
             }
             if (shape && shape->buffers.size() + shape->images.size() >= 2) {
+                const auto cs_ro = ImageTypesFromMask(shader.ro_image_types);
+                const auto cs_rw = ImageTypesFromMask(shader.rw_image_types);
                 const auto translate = [&] {
                     Shader::RuntimeInfo rt{};
                     rt.Initialize(HwStage::Compute, SwStage::Compute);
@@ -2185,7 +2275,7 @@ void PipelineCache::CompileAheadWork() {
                         ++(why == 2 ? asserts : why == 3 ? exceptions : faults);
                     }
                 };
-                TranslateBindingForms(*shape, translate);
+                TranslateBindingForms(*shape, cs_ro, cs_rw, translate);
                 list_format = {};
                 list_image = 0;
             }
@@ -2203,7 +2293,25 @@ void PipelineCache::CompileAheadWork() {
         const auto sw = fragment ? SwStage::Fragment : SwStage::Vertex;
         const std::span<const u32> code{blob.data() + offset / 4, length / 4};
         const auto& input_order = shader.input_order;
-        const u32 candidates = fragment ? 1 : std::max<u32>(u32(shader.attribute_classes.size()), 1);
+        std::vector<std::vector<u8>> classes_list;
+        if (!fragment) {
+            classes_list = shader.attribute_classes;
+            for (auto& c : PlannedAttributeClasses(shader)) {
+                if (std::find(classes_list.begin(), classes_list.end(), c) == classes_list.end()) {
+                    classes_list.push_back(std::move(c));
+                }
+            }
+        }
+        std::vector<u32> gfx_ro = ImageTypesFromMask(shader.ro_image_types);
+        if (gfx_ro.size() > 1) {
+            // Cube bindings are detected per-instruction by list_found_cubes; stripping Cube
+            // when mixed with 2D avoids 2^N blowup across model/decal shaders.
+            std::erase(gfx_ro, u32(AmdGpu::ImageType::Cube));
+        }
+        const auto gfx_rw = ImageTypesFromMask(shader.rw_image_types);
+        const bool single_non_2d_ro =
+            gfx_ro.size() == 1 && gfx_ro[0] != u32(AmdGpu::ImageType::Color2D) && gfx_rw.empty();
+        const u32 candidates = fragment ? 1 : std::max<u32>(u32(classes_list.size()), 1);
         ++programs;
         for (u32 candidate = 0; candidate < candidates; ++candidate) {
             const bool front_face = fragment && (z_format >> 8 & 1) != 0;
@@ -2259,9 +2367,7 @@ void PipelineCache::CompileAheadWork() {
                 fetch.emplace();
                 u32 index = 0;
                 const auto no_attributes = std::vector<u8>{};
-                for (const u8 number : shader.attribute_classes.empty()
-                                           ? no_attributes
-                                           : shader.attribute_classes[candidate]) {
+                for (const u8 number : classes_list.empty() ? no_attributes : classes_list[candidate]) {
                     Shader::Gcn::VertexAttribute attrib{};
                     attrib.semantic = u8(index);
                     attrib.dest_vgpr = u8(4 + 4 * index);
@@ -2291,10 +2397,16 @@ void PipelineCache::CompileAheadWork() {
                 .hash = hash,
             };
             watch_ticket.fetch_add(1);
-            translating_classes = fragment || shader.attribute_classes.empty()
+            translating_classes = fragment || classes_list.empty()
                                       ? std::vector<u8>{}
-                                      : shader.attribute_classes[candidate];
+                                      : classes_list[candidate];
+            if (single_non_2d_ro) {
+                list_format = {0, 10, 0, 0x4567};
+                list_image = gfx_ro[0];
+            }
             const int why = TranslateForCompile(hw, sw, params, rt, code, fetch ? &*fetch : nullptr, attribs.data());
+            list_format = {};
+            list_image = 0;
             if (why != 0) {
                 ++(why == 2 ? asserts : why == 3 ? exceptions : faults);
                 if (candidate == 0) {
@@ -2304,6 +2416,24 @@ void PipelineCache::CompileAheadWork() {
                                 shader.executable ? fmt::format("@{:x}", shader.position).c_str()
                                                   : shader.name.c_str(),
                                 kind, shader.attribute_sizes.size());
+                }
+            } else {
+                const bool has_depth_img =
+                    std::ranges::any_of(list_shape.image_depths, [](bool d) { return d; });
+                const bool need_image_sweep =
+                    !list_shape.images.empty() &&
+                    (gfx_ro.size() > 1 || !gfx_rw.empty() || (single_non_2d_ro && has_depth_img));
+                if (need_image_sweep) {
+                    const auto gfx_shape = list_shape;
+                    TranslateImageTypes(hash, gfx_shape, gfx_ro, gfx_rw, [&] {
+                        Shader::RuntimeInfo variant_rt = rt;
+                        watch_ticket.fetch_add(1);
+                        const int vwhy = TranslateForCompile(
+                            hw, sw, params, variant_rt, code, fetch ? &*fetch : nullptr, attribs.data());
+                        if (vwhy != 0) {
+                            ++(vwhy == 2 ? asserts : vwhy == 3 ? exceptions : faults);
+                        }
+                    });
                 }
             }
         }
