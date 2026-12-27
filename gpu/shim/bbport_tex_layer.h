@@ -4,6 +4,8 @@
 //   1 / on    (default on macOS/desktop): hooks SRV creation and DeviceTexture destruction, skips
 //             page write watchers for verified EngineImmutable textures, and drains engine-released
 //             textures promptly on the GPU thread.
+//   native:   opt-in; also uploads verified immutable 2D textures directly to MTLStorageModePrivate
+//             via a pure-virtual sentinel VA arena so they no longer occupy guest RAM.
 //   0 / off   (default on iOS pending device A/B): disabled.
 //   observe:  keeps write watchers active and logs live match % and post-upload CPU/GPU writes.
 #pragma once
@@ -20,13 +22,74 @@ enum class Mode : std::uint8_t {
     Off = 0,
     Observe = 1,
     Active = 2,
+    Native = 3,
 };
 
-/// Installs the guest hooks when BB_TEX_LAYER is observe or 1 (from bbgpu_patch_image).
+struct NativeSubresource {
+    const void* data = nullptr;
+    std::uint32_t row_pitch = 0;
+    std::uint32_t slice_pitch = 0;
+};
+
+struct NativeMipLayout {
+    std::uint32_t size = 0;
+    std::uint32_t pitch = 0;
+    std::uint32_t height = 0;
+    std::uint64_t offset = 0;
+};
+
+struct NativeUploadSpec {
+    std::uint32_t vk_format = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t mip_count = 0;
+    std::uint32_t layer_count = 0;
+    std::uint32_t bpe = 0;
+    bool is_block = false;
+    bool pre_tiled = false;
+    bool is_thin1d = false;
+    const NativeSubresource* subresources = nullptr;
+    const std::uint8_t* pre_tiled_base = nullptr;
+    std::size_t pre_tiled_size = 0;
+    NativeMipLayout mips[16]{};
+};
+
+struct NativeUploadResult {
+    void* mtl_texture = nullptr;
+    std::uint64_t size_bytes = 0;
+    std::uint64_t guest_saved_bytes = 0;
+    std::uint32_t vk_format = 0;
+    std::uint32_t levels = 0;
+    std::uint32_t layers = 0;
+    std::uint8_t prompt_icon = 0;
+    std::uint8_t prompt_atlas = 0;
+};
+
+/// Uploads a verified immutable 2D texture directly to MTLStorageModePrivate (ObjC++ helper).
+NativeUploadResult UploadNativeMetalTexture(const NativeUploadSpec& spec);
+
+/// Installs the guest hooks when BB_TEX_LAYER is observe, 1, or native (from bbgpu_patch_image).
 void PatchImage(unsigned char* image, std::uint64_t size);
 
 bool Enabled() noexcept;
 bool Active() noexcept;
+bool NativeEnabled() noexcept;
+
+/// True when `addr` falls inside the synthetic VA arena for engine-owned native Metal textures.
+bool IsSentinelAddr(std::uint64_t addr) noexcept;
+
+/// Transfers ownership of an unadopted pre-populated MTLTexture (retained) for a sentinel VA.
+/// Accepts subset mip/layer requests and compatible same-element-size cross-format views.
+NativeUploadResult TakeNativeTexture(std::uint64_t sentinel_va, std::uint32_t width,
+                                     std::uint32_t height, std::uint32_t levels,
+                                     std::uint32_t layers, std::uint32_t vk_format,
+                                     std::uint32_t bpe, bool is_block);
+
+/// Releases any still-unadopted MTLTexture and returns the sentinel VA range to the arena.
+void ReleaseNativeTexture(std::uint64_t sentinel_va);
+
+/// Records an unexpected GPU write targeting a native sentinel texture.
+void NoteNativeGpuWrite(const char* kind, std::uint64_t addr, std::uint64_t size);
 
 /// Looks up active engine texture(s) covering [addr, addr + size).
 BbTexLayerCore::LookupResult LookupCovering(std::uint64_t addr, std::uint64_t size);

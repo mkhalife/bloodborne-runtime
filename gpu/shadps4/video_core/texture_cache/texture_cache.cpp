@@ -10,6 +10,7 @@
 
 #include "bbport_toggles.h"
 #include "bbport_tex_layer.h"
+#include "video_core/renderer_vulkan/vk_resource_backend.h"
 #include "bbport_button_prompts.h"
 #include "bbport_free_check.h"
 #include "common/assert.h"
@@ -206,7 +207,7 @@ void TextureCache::ProcessDownloadImages() {
 
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::GpuModified)) {
+    if (image.engine_native || False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
@@ -472,6 +473,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                                                            ImageId cache_image_id,
                                                            ImageId merged_image_id) {
     auto& cache_image = slot_images[cache_image_id];
+    if (cache_image.engine_native || BbTexLayer::IsSentinelAddr(image_info.guest_address)) {
+        return {{}, -1, -1};
+    }
     const bool safe_to_delete =
         device.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval;
 
@@ -798,7 +802,25 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
-    if (!image_id) {
+    const bool is_sentinel =
+        BbTexLayer::NativeEnabled() && BbTexLayer::IsSentinelAddr(info.guest_address);
+    if (!image_id && is_sentinel) {
+        // Resolve subset mip/layer views directly onto the single adopted native image.
+        for (const auto& cache_id : image_ids) {
+            const auto& cache_image = slot_images[cache_id];
+            if (!cache_image.engine_native || cache_image.info.guest_address != info.guest_address) {
+                continue;
+            }
+            if (cache_image.info.size != info.size ||
+                cache_image.info.resources.levels < info.resources.levels ||
+                cache_image.info.resources.layers < info.resources.layers ||
+                !CanView(cache_image.info, info)) {
+                continue;
+            }
+            image_id = cache_id;
+            break;
+        }
+    } else if (!image_id) {
         for (const auto& cache_id : image_ids) {
             view_mip = -1;
             view_slice = -1;
@@ -828,11 +850,56 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     // Create and register a new image
     if (!image_id) {
-        image_id = slot_images.insert(device, runtime, slot_image_views, info);
-        // bbport: a texture first bound as storage or in another pixel format gets those usages
-        // now rather than an upgrade copy at its first view (lazy texture usages).
-        if (auto& created = slot_images[image_id]; created.NeededUsage(desc.view_info)) {
-            created.ApplyNewUsage();
+        if (is_sentinel) {
+            const auto native = BbTexLayer::TakeNativeTexture(
+                info.guest_address, info.size.width, info.size.height,
+                static_cast<u32>(info.resources.levels), static_cast<u32>(info.resources.layers),
+                static_cast<u32>(info.pixel_format), info.num_bits / 8u, info.props.is_block);
+            if (native.mtl_texture) {
+                ImageInfo create_info = info;
+                create_info.pixel_format = static_cast<Backend::Format>(native.vk_format);
+                create_info.resources.levels = static_cast<s32>(native.levels);
+                create_info.resources.layers = static_cast<s32>(native.layers);
+                create_info.guest_size =
+                    static_cast<u32>(std::max<u64>(info.guest_size, native.guest_saved_bytes));
+                Vulkan::UniqueImage::ScopedNativeTextureAdoption adopt(native.mtl_texture,
+                                                                       native.size_bytes);
+                image_id = slot_images.insert(device, runtime, slot_image_views, create_info);
+                auto& created = slot_images[image_id];
+                created.engine_native = true;
+                created.flags &= ~ImageFlagBits::Dirty;
+                created.flags |= ImageFlagBits::EngineImmutable;
+                created.engine_unwatched = true;
+                created.allowed_storage = false;
+                created.allowed_format_views = true;
+                created.prompt_icon = native.prompt_icon;
+                created.prompt_atlas = native.prompt_atlas;
+                if (created.prompt_atlas) {
+                    ++created.prompt_upload;
+                }
+            } else {
+                static std::atomic<u32> miss_logs{0};
+                if (miss_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Tex layer: missing native texture for sentinel {:#x} {}x{} L:{} M:{}",
+                                info.guest_address, info.size.width, info.size.height,
+                                info.resources.layers, info.resources.levels);
+                }
+                image_id = slot_images.insert(device, runtime, slot_image_views, info);
+                auto& created = slot_images[image_id];
+                created.engine_native = true;
+                created.flags &= ~ImageFlagBits::Dirty;
+                created.engine_unwatched = true;
+                created.allowed_storage = false;
+                created.allowed_format_views = true;
+            }
+        } else {
+            image_id = slot_images.insert(device, runtime, slot_image_views, info);
+            // bbport: a texture first bound as storage or in another pixel format gets those usages
+            // now rather than an upgrade copy at its first view (lazy texture usages).
+            if (auto& created = slot_images[image_id]; created.NeededUsage(desc.view_info)) {
+                created.ApplyNewUsage();
+            }
         }
         RegisterImage(image_id);
     }
@@ -1006,6 +1073,10 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 }
 
 void TextureCache::RefreshImage(Image& image) {
+    if (image.engine_native) {
+        image.flags &= ~ImageFlagBits::Dirty;
+        return;
+    }
     WatchImage(image, "refresh entered");
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
@@ -1331,8 +1402,10 @@ void TextureCache::TrackImage(ImageId image_id) {
         // Re-track the whole image
         image.track_addr = image_begin;
         image.track_addr_end = image_end;
-        if (BbTexLayer::Active() && True(image.flags & ImageFlagBits::EngineImmutable) &&
-            False(image.flags & ImageFlagBits::GpuModified)) {
+        if (image.engine_native) {
+            image.engine_unwatched = true;
+        } else if (BbTexLayer::Active() && True(image.flags & ImageFlagBits::EngineImmutable) &&
+                   False(image.flags & ImageFlagBits::GpuModified)) {
             image.engine_unwatched = true;
             BbTexLayer::NoteWatcherSkipped();
         } else {
@@ -1549,6 +1622,10 @@ void TextureCache::GarbageCollectImages() {
             return true;
         }
         auto& image = slot_images[image_id];
+        if (image.engine_native) {
+            lru_cache.Touch(image.lru_id, gc_tick);
+            return false;
+        }
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         // bbport: images that cannot go now (GPU-written: their contents exist only here, and
@@ -1684,6 +1761,9 @@ void TextureCache::NoteVramShort() {
 }
 
 void TextureCache::CheckEngineImmutableStale(ImageId image_id, Image& image) {
+    if (image.engine_native) {
+        return;
+    }
     if (!BbTexLayer::Active() || False(image.flags & ImageFlagBits::EngineImmutable) ||
         image.engine_tex_gen == 0) {
         return;
@@ -1705,6 +1785,10 @@ void TextureCache::CheckEngineImmutableStale(ImageId image_id, Image& image) {
 void TextureCache::ClearEngineImmutableOnGpuWrite(ImageId image_id, Image& image, const char* kind,
                                                   bool locked) {
     if (!BbTexLayer::Enabled() || False(image.flags & ImageFlagBits::EngineImmutable)) {
+        return;
+    }
+    if (image.engine_native) {
+        BbTexLayer::NoteNativeGpuWrite(kind, image.info.guest_address, image.info.guest_size);
         return;
     }
     BbTexLayer::NoteGpuWriteOnImmutable(kind, image.info.guest_address, image.info.guest_size,
@@ -1737,8 +1821,13 @@ void TextureCache::DrainEngineReleasedImages() {
         if (!rel.immutable || rel.gpu_addr == 0 || rel.size == 0) {
             continue;
         }
-        if (deferred_engine_releases.size() >= 512) {
-            deferred_engine_releases.pop_front();
+        if (deferred_engine_releases.size() >= 512 &&
+            !BbTexLayer::IsSentinelAddr(rel.gpu_addr)) {
+            if (!BbTexLayer::IsSentinelAddr(deferred_engine_releases.front().gpu_addr)) {
+                deferred_engine_releases.pop_front();
+            } else {
+                continue;
+            }
         }
         deferred_engine_releases.push_back({rel.gpu_addr, rel.size, rel.gen});
     }
@@ -1748,6 +1837,7 @@ void TextureCache::DrainEngineReleasedImages() {
     for (std::size_t i = 0; i < count; ++i) {
         const auto rel = deferred_engine_releases.front();
         deferred_engine_releases.pop_front();
+        const bool is_sentinel = BbTexLayer::IsSentinelAddr(rel.gpu_addr);
         if (freed >= 32) {
             deferred_engine_releases.push_back(rel);
             continue;
@@ -1755,6 +1845,19 @@ void TextureCache::DrainEngineReleasedImages() {
         bool still_in_flight = false;
         ImageIds to_free;
         ForEachImageInRegion(rel.gpu_addr, rel.size, [&](ImageId id, Image& image) {
+            if (is_sentinel) {
+                // Sentinel VAs are unique until freed below: remove every cached image in the
+                // range regardless of EngineImmutable/gen/GpuModified once GPU work finishes.
+                if (!image.engine_native) {
+                    return;
+                }
+                if (image.tick_accessed_last > completed) {
+                    still_in_flight = true;
+                    return;
+                }
+                to_free.push_back(id);
+                return;
+            }
             if (False(image.flags & ImageFlagBits::EngineImmutable) ||
                 True(image.flags & ImageFlagBits::GpuModified)) {
                 return;
@@ -1783,8 +1886,10 @@ void TextureCache::DrainEngineReleasedImages() {
             FreeImage(id);
             ++freed;
         }
-        if (still_in_flight && deferred_engine_releases.size() < 512) {
+        if (still_in_flight && (is_sentinel || deferred_engine_releases.size() < 512)) {
             deferred_engine_releases.push_back(rel);
+        } else if (!still_in_flight && BbTexLayer::NativeEnabled() && is_sentinel) {
+            BbTexLayer::ReleaseNativeTexture(rel.gpu_addr);
         }
     }
 }

@@ -304,16 +304,49 @@ void UniqueImage::Destroy() {
     }
 }
 
+namespace {
+struct AdoptedNativeTex {
+    void* object = nullptr;
+    u64 size_bytes = 0;
+};
+thread_local AdoptedNativeTex g_adopted_tex{};
+} // namespace
+
+UniqueImage::ScopedNativeTextureAdoption::ScopedNativeTextureAdoption(void* mtl_texture,
+                                                                      u64 size_bytes) noexcept {
+    ASSERT(!g_adopted_tex.object);
+    g_adopted_tex = {mtl_texture, size_bytes};
+}
+
+UniqueImage::ScopedNativeTextureAdoption::~ScopedNativeTextureAdoption() {
+    if (g_adopted_tex.object) {
+        MetalResources::Release(g_adopted_tex.object);
+        g_adopted_tex = {};
+    }
+}
+
 bool UniqueImage::CreateInMetal(const vk::ImageCreateInfo& image_ci) {
 #ifdef __APPLE__
     if (!MetalResources::Enabled()) {
         return false;
     }
 #if BB_METAL_BACKEND
+    const bool frame = MetalLayer::FrameEnabled();
+    if (frame && g_adopted_tex.object) {
+        const AdoptedNativeTex adopted = g_adopted_tex;
+        g_adopted_tex = {};
+        this->image_ci = image_ci;
+        image = vk::Image{static_cast<VkImage>(MetalLayer::MetalOnlyImage(adopted.object))};
+        metal_texture = adopted.object;
+        metal_only = true;
+        size_bytes = adopted.size_bytes;
+        BbMetalResidency::AddImageTexture(image, adopted.object);
+        BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+        return true;
+    }
     // With the Metal frame the image is the texture alone (M4): views are made in Metal, so
     // block-compressed images that might be viewed uncompressed qualify (the game was measured
     // making no such view; the device logs one if it does).
-    const bool frame = MetalLayer::FrameEnabled();
 #else
     const bool frame = false;
 #endif

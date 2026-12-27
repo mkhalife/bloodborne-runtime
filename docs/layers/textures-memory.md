@@ -117,18 +117,61 @@ Alternating A/B in Central Yharnam (2 pairs, 40 FPS) held `40.00 FPS` on all run
 `79.3%` GPU idle off vs `162.3%` CPU / `78.8%` GPU idle on, within run-to-run noise; `ab_tex_on_2`
 posted `LoadMax=167.8 ms` and `MaxP99=29.40 ms`).
 
+## Direct native Metal uploads (`BB_TEX_LAYER=native`)
+
+Layer 1 Phase 2 (`BB_TEX_LAYER=native`, opt-in; implemented in `gpu/shim/bbport_tex_layer.{h,cpp}`,
+`bbport_tex_layer_core.h`, and `bbport_tex_layer_upload.mm`) hooks
+`CG::Device::allocateTexture2DStorage` (`0x2171d60`, Bloodborne 1.09) for immutable 2D SRV-only
+textures with initial pixel data (`usage <= 1`, `cpu_access == 0`, `misc_flags == 0`,
+`sample_count <= 1`, `bind_flags & 0x08`, `!(bind_flags & 0xe0)`, linear or `Thin1DThin`). It
+computes the `Gnm::Texture` T# and surface size via `CG::computeTexture2DStorage` (`0x2ba6af0`),
+detiles `Thin1DThin` pre-tiled slices on the CPU into a single shared staging buffer, blits all
+mips/layers into a `MTLStorageModePrivate` (`MTLTextureUsageShaderRead` only) texture on
+`MetalLayer::MtlQueue()`, assigns a synthetic unmapped VA from `SentinelArena`
+(`[0xfc_0000_0000, 0xff_0000_0000)` on macOS, `[0x7e_0000_0000, 0x7f_ffff_f000)` on iOS), writes
+`storage_out` with a unique `CG::nextResourceId()` (`0x26baef0`), and skips guest RAM allocation.
+`TextureCache::FindImage` adopts the pre-populated `MTLTexture` through
+`UniqueImage::ScopedNativeTextureAdoption`; both `~DeviceTexture` destructors zero `dev_tex+0x20`
+for sentinel VAs before returning so the guest allocator is not called, and
+`DrainEngineReleasedImages` returns the sentinel range once in-flight GPU work completes.
+
+Measured across 6 gameplay/validation stages of `mac_pre_ota_gate.sh` on Apple M6 (`1024×720`,
+40 FPS, Metal backend, `BB_TEX_LAYER=native BB_TEX_LAYER_STATS=1`):
+
+| Stage | Live `native_img` | Native Metal bytes | Guest RAM saved | Uploads (`pre`/`lin`) | `fb` | `gpu_w` | `sent_live` | `diff`/`stale`/`unmatch_rel` |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `title_idle` | 1,408 | 162.0 MiB | 156.0 MiB | 1,408 (1,361/47) | 0 | 0 | 1,408 | 0/0/0 |
+| `cy_steady` | 4,708 | 771.0 MiB | 756.4 MiB | 4,734 (4,685/49) | 0 | 0 | 4,708 | 0/0/0 |
+| `replay_cleric` | 4,342 | 731.6 MiB | 717.7 MiB | 4,352 (4,303/49) | 0 | 0 | 4,342 | 0/0/0 |
+| `replay_failures` | 4,138 | 815.1 MiB | 801.7 MiB | 4,182 (4,133/49) | 0 | 0 | 4,138 | 0/0/0 |
+| `replay_woods` | 2,751 | 384.9 MiB | 375.5 MiB | 2,761 (2,712/49) | 0 | 0 | 2,751 | 0/0/0 |
+| `metal_validate` | 4,712 | 772.6 MiB | 758.0 MiB | 4,738 (4,689/49) | 0 | 0 | 4,712 | 0/0/0 |
+
+Every stage (plus `cy_contention`) held `40.00 / 40.00 FPS` with `0` evictions, `0` write faults/s,
+`0` long frames, `0` missing native textures, and `metal_val unexpected=0` in both `metal_validate`
+and `replay_woods`. In Central Yharnam, native mode removes
+756.4 MiB of guest RAM while holding 771.0 MiB of `MTLStorageModePrivate` textures (compared with
+~298.3 MiB cached before, an estimated ~283.7 MiB net reduction in duplicate storage; total process
+footprint and direct `native` vs `1` A/B remain to be measured on iPhone). `gpu_w_imm` dropped from
+56–58 to 7–9 while `gpu_w=0` on native sentinel textures, meaning those ~49 textures were not
+GPU-written via the `ClearEngineImmutableOnGpuWrite` path during the native runs.
+
 ## Where it stands
 
-0% native (per the layer rule: pixel storage is still copied from guest memory, so the second copy
-is not removed yet). Engine-driven lifetime and immutability tracking (`BB_TEX_LAYER=1`, default on
-macOS/desktop, opt-in on iOS) now covers `297.8` of `548.2 MiB` (`54.3%` of bytes; `81.6%` of
-images) in Central Yharnam, and `68.2–81.6%` of images (`27.4–54.3%` of bytes) across the 4 zones
-tested, with page watchers skipped and prompt unload on `CG::DeviceTexture` destruction.
+With `BB_TEX_LAYER=native` (opt-in on macOS/iOS), **99.1–99.5% of live immutable `CG::DeviceTexture`s**
+(`4,708 / 4,735` in Central Yharnam, `4,138 / 4,175` in Living Failures, `4,342 / 4,365` in Cleric
+Beast, `2,751 / 2,771` in Forbidden Woods) live only in `MTLStorageModePrivate`, saving
+**375.5–801.7 MiB of guest RAM** (net ~283.7 MiB estimated in Central Yharnam after accounting for
+unreferenced textures now eagerly uploaded) with zero upload/math fallbacks among eligible textures
+and zero GPU writes to native textures. Default `BB_TEX_LAYER=1` (macOS/desktop) keeps lifetime
+tracking and watcher skipping without native upload (`297.8` of `548.2 MiB`, `54.3%` of texture-cache
+bytes in Central Yharnam).
 
 ## What is left
 
-Backing Metal textures directly from engine-owned pixel storage to remove the second copy, and
-extending lifetime tracking to render/depth targets and the remaining unmatched images.
+On-device iPhone A/B (footprint, thermals, and frame pacing) and background-upload retry on
+`MTLCommandBufferStatusError` before making `BB_TEX_LAYER=native` the default, plus extending
+lifetime tracking to render/depth targets and the remaining unmatched images.
 
 This layer exists on every platform, and it costs more on PCs with a separate GPU memory, where shared
 data has to be copied and kept in sync. Reading GPU results back there is slow, and the game assumes

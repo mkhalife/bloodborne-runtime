@@ -5,12 +5,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace BbTexLayerCore {
 
@@ -67,6 +72,21 @@ struct SnapshotStats {
     std::uint64_t release_epoch = 0;
     std::uint64_t pending_count = 0;
 };
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+inline constexpr std::uint64_t DefaultSentinelBase = 0x7e'0000'0000ull;
+inline constexpr std::uint64_t DefaultSentinelEnd = 0x7f'ffff'f000ull;
+#else
+inline constexpr std::uint64_t DefaultSentinelBase = 0xfc'0000'0000ull;
+inline constexpr std::uint64_t DefaultSentinelEnd = 0xff'0000'0000ull;
+#endif
+inline constexpr std::uint64_t SentinelAlign = 4096ull;
+
+inline constexpr bool IsSentinelAddr(std::uint64_t addr,
+                                     std::uint64_t base = DefaultSentinelBase,
+                                     std::uint64_t end = DefaultSentinelEnd) noexcept {
+    return addr >= base && addr < end;
+}
 
 class Registry {
 public:
@@ -158,17 +178,24 @@ public:
             live_immutable_bytes_ -= entry.size;
         }
         release_epoch_.fetch_add(1, std::memory_order_release);
-        if (record_release && max_pending_ != 0) {
-            if (pending_.size() >= max_pending_) {
-                pending_.pop_front();
-                ++pending_dropped_;
-            }
-            pending_.push_back(PendingRelease{
+        if (record_release && (max_pending_ != 0 || IsSentinelAddr(entry.gpu_addr))) {
+            const PendingRelease rel{
                 .gpu_addr = entry.gpu_addr,
                 .size = entry.size,
                 .gen = entry.gen,
                 .immutable = entry.immutable,
-            });
+            };
+            if (IsSentinelAddr(entry.gpu_addr)) {
+                // Never drop sentinel releases: the sentinel VA can only be recycled once the
+                // GPU thread finishes draining and freeing every cached image in the range.
+                pending_sentinel_.push_back(rel);
+            } else {
+                if (pending_.size() >= max_pending_) {
+                    pending_.pop_front();
+                    ++pending_dropped_;
+                }
+                pending_.push_back(rel);
+            }
             has_pending_.store(true, std::memory_order_release);
         }
         return true;
@@ -248,12 +275,17 @@ public:
         }
         std::scoped_lock lock{mutex_};
         std::size_t drained = 0;
+        while (drained < max_count && !pending_sentinel_.empty()) {
+            out.push_back(pending_sentinel_.front());
+            pending_sentinel_.pop_front();
+            ++drained;
+        }
         while (drained < max_count && !pending_.empty()) {
             out.push_back(pending_.front());
             pending_.pop_front();
             ++drained;
         }
-        if (pending_.empty()) {
+        if (pending_.empty() && pending_sentinel_.empty()) {
             has_pending_.store(false, std::memory_order_release);
         }
         return drained;
@@ -273,7 +305,7 @@ public:
             .addr_mismatch_ignored = addr_mismatch_ignored_,
             .pending_dropped = pending_dropped_,
             .release_epoch = release_epoch_.load(std::memory_order_relaxed),
-            .pending_count = pending_.size(),
+            .pending_count = pending_.size() + pending_sentinel_.size(),
         };
     }
 
@@ -283,6 +315,7 @@ private:
     std::unordered_map<std::uint64_t, Entry> by_dev_tex_;
     std::map<std::uint64_t, std::vector<std::uint64_t>> by_addr_;
     std::deque<PendingRelease> pending_;
+    std::deque<PendingRelease> pending_sentinel_;
     std::uint64_t max_size_ = 0;
     std::uint64_t srv_calls_ = 0;
     std::uint64_t registered_total_ = 0;
@@ -297,5 +330,169 @@ private:
     std::atomic<std::uint64_t> release_epoch_{0};
     std::atomic<bool> has_pending_{false};
 };
+
+// Pure-virtual, unmapped synthetic VA arena for engine-owned native Metal textures (Layer 1
+// Phase 2). Addresses stay strictly below the 40-bit 1 TiB T# base-address limit and outside
+// BB_USER_*, BB_LOW_*, and the iOS clean RW alias range.
+class SentinelArena {
+public:
+    explicit SentinelArena(std::uint64_t base = DefaultSentinelBase,
+                           std::uint64_t end = DefaultSentinelEnd) noexcept
+        : base_(base), end_(end), cursor_(base) {}
+
+    std::uint64_t Allocate(std::uint64_t raw_size, std::uint64_t* out_slot_size = nullptr) {
+        const std::uint64_t clamped = raw_size ? raw_size : SentinelAlign;
+        if (clamped > UINT64_MAX - (SentinelAlign - 1)) {
+            std::scoped_lock lock{mutex_};
+            ++alloc_failures_;
+            return 0;
+        }
+        const std::uint64_t slot = (clamped + (SentinelAlign - 1)) & ~(SentinelAlign - 1);
+        std::scoped_lock lock{mutex_};
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            if (it->second >= slot) {
+                const std::uint64_t addr = it->first;
+                const std::uint64_t rem = it->second - slot;
+                free_.erase(it);
+                if (rem != 0) {
+                    free_.emplace(addr + slot, rem);
+                }
+                ++live_count_;
+                live_bytes_ += slot;
+                if (live_bytes_ > peak_bytes_) {
+                    peak_bytes_ = live_bytes_;
+                }
+                if (out_slot_size) {
+                    *out_slot_size = slot;
+                }
+                return addr;
+            }
+        }
+        if (slot > end_ - cursor_) {
+            ++alloc_failures_;
+            return 0;
+        }
+        const std::uint64_t addr = cursor_;
+        cursor_ += slot;
+        ++live_count_;
+        live_bytes_ += slot;
+        if (live_bytes_ > peak_bytes_) {
+            peak_bytes_ = live_bytes_;
+        }
+        if (out_slot_size) {
+            *out_slot_size = slot;
+        }
+        return addr;
+    }
+
+    bool Free(std::uint64_t addr, std::uint64_t slot_size) {
+        if (slot_size == 0 || addr < base_ || addr >= end_ || slot_size > end_ - addr) {
+            return false;
+        }
+        std::scoped_lock lock{mutex_};
+        auto [it, inserted] = free_.emplace(addr, slot_size);
+        if (!inserted) {
+            return false;
+        }
+        if (it != free_.begin()) {
+            auto prev = std::prev(it);
+            if (prev->first + prev->second == it->first) {
+                prev->second += it->second;
+                free_.erase(it);
+                it = prev;
+            }
+        }
+        auto next = std::next(it);
+        if (next != free_.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            free_.erase(next);
+        }
+        if (it->first + it->second == cursor_) {
+            cursor_ = it->first;
+            free_.erase(it);
+        }
+        if (live_count_ > 0) {
+            --live_count_;
+        }
+        live_bytes_ = live_bytes_ >= slot_size ? (live_bytes_ - slot_size) : 0;
+        return true;
+    }
+
+    std::uint64_t LiveCount() const {
+        std::scoped_lock lock{mutex_};
+        return live_count_;
+    }
+
+    std::uint64_t LiveBytes() const {
+        std::scoped_lock lock{mutex_};
+        return live_bytes_;
+    }
+
+    std::uint64_t PeakBytes() const {
+        std::scoped_lock lock{mutex_};
+        return peak_bytes_;
+    }
+
+    std::uint64_t AllocFailures() const {
+        std::scoped_lock lock{mutex_};
+        return alloc_failures_;
+    }
+
+private:
+    const std::uint64_t base_;
+    const std::uint64_t end_;
+    mutable std::mutex mutex_;
+    std::uint64_t cursor_;
+    std::map<std::uint64_t, std::uint64_t> free_;
+    std::uint64_t live_count_ = 0;
+    std::uint64_t live_bytes_ = 0;
+    std::uint64_t peak_bytes_ = 0;
+    std::uint64_t alloc_failures_ = 0;
+};
+
+// CPU detiler for AMD/GCN Thin1DThin micro-tiled 2D mip slices (thickness=1, num_samples=1).
+// Matches video_core/host_shaders/tiling.comp (ComputeSurfaceAddrFromCoordMicroTiled).
+// Dimensions and pitch are in elements (pixels for uncompressed, 4x4 blocks for BCn).
+inline bool DetileThin1DMip(const std::uint8_t* src, std::size_t src_size, std::uint8_t* dst,
+                            std::size_t dst_row_bytes, std::uint32_t w_elems,
+                            std::uint32_t h_elems, std::uint32_t pitch_elems, std::uint32_t bpe) {
+    if (!src || !dst || w_elems == 0 || h_elems == 0 || bpe == 0) {
+        return false;
+    }
+    if (pitch_elems == 0 || (pitch_elems & 7u) != 0 || pitch_elems < w_elems) {
+        return false;
+    }
+    if (dst_row_bytes < std::size_t(w_elems) * bpe) {
+        return false;
+    }
+    const std::size_t tiles_x = pitch_elems >> 3;
+    const std::size_t tiles_y = (std::size_t(h_elems) + 7u) >> 3;
+    if (tiles_x == 0 || tiles_y == 0) {
+        return false;
+    }
+    const std::size_t micro_tile_bytes = std::size_t(64u) * bpe;
+    if (tiles_x > SIZE_MAX / tiles_y || (tiles_x * tiles_y) > SIZE_MAX / micro_tile_bytes) {
+        return false;
+    }
+    const std::size_t required = tiles_x * tiles_y * micro_tile_bytes;
+    if (src_size < required) {
+        return false;
+    }
+
+    for (std::uint32_t y = 0; y < h_elems; ++y) {
+        const std::size_t tile_row_off = (std::size_t(y >> 3) * tiles_x) * micro_tile_bytes;
+        const std::uint32_t y_bits = ((y & 1u) << 1) | ((y & 2u) << 2) | ((y & 4u) << 3);
+        std::uint8_t* dst_row = dst + std::size_t(y) * dst_row_bytes;
+        for (std::uint32_t x = 0; x < w_elems; ++x) {
+            const std::size_t tile_off = tile_row_off + std::size_t(x >> 3) * micro_tile_bytes;
+            const std::uint32_t elem_idx =
+                (x & 1u) | ((x & 2u) << 1) | ((x & 4u) << 2) | y_bits;
+            const std::uint8_t* s = src + tile_off + std::size_t(elem_idx) * bpe;
+            std::uint8_t* d = dst_row + std::size_t(x) * bpe;
+            std::memcpy(d, s, bpe);
+        }
+    }
+    return true;
+}
 
 } // namespace BbTexLayerCore

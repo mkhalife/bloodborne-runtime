@@ -142,6 +142,7 @@ public:
     u8 engine_f3a = 0;
     bool engine_matched = false;
     bool engine_unwatched = false; ///< track_addr set without page_manager watcher refcount
+    bool engine_native = false;    ///< backed by pre-uploaded native Metal texture at sentinel VA
 
     ImageInfo info;
     Backend::Device* device{};

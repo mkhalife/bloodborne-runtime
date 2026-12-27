@@ -56,6 +56,16 @@ struct UniqueImage {
     /// exactly.
     bool CreateInMetal(const vk::ImageCreateInfo& image_ci);
 
+    /// Temporarily supplies a pre-populated retained id<MTLTexture> to the next CreateInMetal
+    /// call on this thread (Layer 1 Phase 2). Releases it on scope exit if unconsumed.
+    class ScopedNativeTextureAdoption {
+    public:
+        ScopedNativeTextureAdoption(void* mtl_texture, u64 size_bytes) noexcept;
+        ~ScopedNativeTextureAdoption();
+        ScopedNativeTextureAdoption(const ScopedNativeTextureAdoption&) = delete;
+        ScopedNativeTextureAdoption& operator=(const ScopedNativeTextureAdoption&) = delete;
+    };
+
     void Destroy();
 
     operator vk::Image() const {

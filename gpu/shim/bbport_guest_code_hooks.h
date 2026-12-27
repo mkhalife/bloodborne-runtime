@@ -41,6 +41,8 @@ struct alignas(16) GuestRegisterSnapshot {
 /// Called on the game's thread, on its stack (keep it small), with the System V ABI.
 using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
                                                          const GuestRegisterSnapshot* registers);
+/// Thread-safe skip predicate for function-entry hooks.
+using GuestSkipCheck = bool (*)();
 
 /// Installs a hook at `address` over `expected_instructions` (checked byte for byte). False: the
 /// bytes differ (another build of the game, or a port patch there), the span is not whole
@@ -48,6 +50,13 @@ using GuestCodeHook = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
 bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected_instructions,
                           std::uint64_t tag, GuestCodeHook hook,
                           const std::uint8_t* skip_flag = nullptr);
+
+/// Same as InstallGuestCodeHook for function entries, using a thread-safe callback instead of a
+/// shared skip-flag byte.
+bool InstallGuestCodeHookWithSkip(void* address,
+                                  std::span<const std::uint8_t> expected_instructions,
+                                  std::uint64_t tag, GuestCodeHook hook,
+                                  GuestSkipCheck skip_check);
 
 /// Same as InstallGuestCodeHook, for read-only observers that only inspect general-purpose
 /// registers (skips rflags, MXCSR, YMM copies, and register writeback on bbcpu).

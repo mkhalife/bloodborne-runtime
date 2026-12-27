@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_tex_layer.h"
+#include "bbport_button_prompts.h"
+#include "bbport_guest_call.h"
 #include "bbport_guest_code_hooks.h"
 
+#include "platform.h"
+#include "shader_recompiler/resource.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/renderer_metal/mtl_resources.h"
+#include "video_core/renderer_metal/mtl_vk_layer.h"
+#include "video_core/texture_cache/host_compatibility.h"
+#include "video_core/texture_cache/image_info.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -11,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -38,6 +48,16 @@ constexpr u64 DevTexDtorOffset = 0x216d1e0;
 constexpr u64 DevTexDelDtorOffset = 0x216d1a0;
 constexpr u8 DevTexDtorBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb};
 
+// - 0x2171d60: CG::Device::allocateTexture2DStorage (1325 B)
+//   Prologue: push %rbp; mov %rsp, %rbp; push %r15..%r12; push %rbx
+constexpr u64 Alloc2DStorageOffset = 0x2171d60;
+constexpr u8 Alloc2DStorageBytes[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
+                                      0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+// - 0x2ba6af0: CG::computeTexture2DStorage({size,align}*, T#*, desc*, opt_c*) -> 0 on ok
+constexpr u64 ComputeTex2DStorageOffset = 0x2ba6af0;
+// - 0x26baef0: CG::nextResourceId() -> u32
+constexpr u64 NextResourceIdOffset = 0x26baef0;
+
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 constexpr Mode DefaultMode = Mode::Off;
 #else
@@ -46,7 +66,36 @@ constexpr Mode DefaultMode = Mode::Active;
 Mode g_mode = DefaultMode;
 bool g_report_stats = false;
 std::atomic<bool> g_hooks_installed{false};
+std::atomic<bool> g_native_hook_installed{false};
+u64 g_image_base = 0;
 BbTexLayerCore::Registry g_registry;
+BbTexLayerCore::SentinelArena g_arena;
+
+struct NativeEntry {
+    void* mtl_texture = nullptr;
+    u64 mtl_size_bytes = 0;
+    u64 slot_size = 0;
+    u64 guest_saved_bytes = 0;
+    u32 vk_format = 0;
+    u32 bpe = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 levels = 0;
+    u32 layers = 0;
+    u8 prompt_icon = 0;
+    u8 prompt_atlas = 0;
+    bool is_block = false;
+    bool adopted = false;
+};
+std::mutex g_native_mutex;
+std::unordered_map<u64, NativeEntry> g_native_map;
+thread_local bool g_skip_alloc2d = false;
+
+bool TakeSkipAlloc2D() {
+    const bool v = g_skip_alloc2d;
+    g_skip_alloc2d = false;
+    return v;
+}
 
 struct Telemetry {
     std::atomic<u64> matched_images{0};
@@ -64,6 +113,14 @@ struct Telemetry {
     std::atomic<u64> stale_gen_detected{0};
     std::atomic<u64> srv_null_or_non_tex{0};
     std::atomic<u64> srv_addr_diff{0};
+    std::atomic<u64> native_live_images{0};
+    std::atomic<u64> native_live_bytes{0};
+    std::atomic<u64> native_saved_guest_bytes{0};
+    std::atomic<u64> native_uploads{0};
+    std::atomic<u64> native_pretiled{0};
+    std::atomic<u64> native_linear_sub{0};
+    std::atomic<u64> native_fallbacks{0};
+    std::atomic<u64> native_gpu_writes{0};
     // Guarded by g_report_stats: EngineImmutable registrations bucketed by
     // tile_mode (0=Linear, 1=Thin1D, 2=Thin2D, 3=other) * 2 + (NumLevels() > 1).
     std::array<std::atomic<u64>, 8> imm_tile_mip_count{};
@@ -81,6 +138,9 @@ Mode ParseModeEnv() {
     if (!env || !*env) {
         return DefaultMode;
     }
+    if (std::strcmp(env, "native") == 0) {
+        return Mode::Native;
+    }
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0) {
         return Mode::Active;
     }
@@ -90,9 +150,242 @@ Mode ParseModeEnv() {
     if (std::strcmp(env, "observe") == 0) {
         return Mode::Observe;
     }
-    std::printf("Tex layer: unknown BB_TEX_LAYER='%s' (expected 0, observe, or 1); using default\n",
-                env);
+    std::printf(
+        "Tex layer: unknown BB_TEX_LAYER='%s' (expected 0, observe, 1, or native); using default\n",
+        env);
     return DefaultMode;
+}
+
+void __attribute__((sysv_abi)) OnAlloc2DStorage(u64 /*tag*/,
+                                                 const Core::GuestRegisterSnapshot* r) {
+    g_skip_alloc2d = false;
+#if defined(__APPLE__)
+    if (!r || r->rdi == 0 || r->rdx == 0 || r->rcx == 0 || g_image_base == 0) {
+        return;
+    }
+    if (!MetalResources::Enabled() || !MetalLayer::FrameEnabled() || !MetalLayer::MtlQueue()) {
+        return;
+    }
+    const auto* desc = reinterpret_cast<const u8*>(r->rdx);
+    u32 width = 0, height = 0, desc_array = 0, fmt = 0;
+    u32 sample_count = 0, sample_quality = 0, usage = 0, bind_flags = 0, cpu_access = 0,
+        misc_flags = 0;
+    std::memcpy(&width, desc + 0x00, 4);
+    std::memcpy(&height, desc + 0x04, 4);
+    std::memcpy(&desc_array, desc + 0x0c, 4);
+    std::memcpy(&fmt, desc + 0x10, 4);
+    std::memcpy(&sample_count, desc + 0x14, 4);
+    std::memcpy(&sample_quality, desc + 0x18, 4);
+    std::memcpy(&usage, desc + 0x1c, 4);
+    std::memcpy(&bind_flags, desc + 0x20, 4);
+    std::memcpy(&cpu_access, desc + 0x24, 4);
+    std::memcpy(&misc_flags, desc + 0x28, 4);
+
+    const u32 array_size = desc_array ? desc_array : 1u;
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || array_size > 256 ||
+        sample_count > 1 || usage > 1 || cpu_access != 0 || misc_flags != 0 ||
+        (bind_flags & 0x08u) == 0 || (bind_flags & 0xe0u) != 0) {
+        return;
+    }
+
+    const u8* opts = nullptr;
+    std::memcpy(&opts, reinterpret_cast<const u8*>(r->rsp + 8), sizeof(opts));
+    if (opts && (opts[0] != 0 || opts[3] != 0)) {
+        return;
+    }
+    const bool pre_tiled = (opts && opts[1] != 0);
+    const u64 opt_c = (opts && opts[2] != 0) ? reinterpret_cast<u64>(opts + 0x0c) : 0;
+    const u64 alloc_b = r->r9;
+    if (alloc_b == 0) {
+        return;
+    }
+
+    alignas(8) u32 size_align[2] = {0, 0};
+    alignas(16) AmdGpu::Image tsharp{};
+    const uint64_t comp_args[4] = {
+        reinterpret_cast<uint64_t>(size_align),
+        reinterpret_cast<uint64_t>(&tsharp),
+        r->rdx,
+        opt_c,
+    };
+    const uint64_t comp_rc = runtime_guest_call(
+        reinterpret_cast<const void*>(g_image_base + ComputeTex2DStorageOffset), 4, comp_args);
+    if (static_cast<u32>(comp_rc) != 0 || !tsharp.Valid()) {
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const u32 surface_size = size_align[0];
+    const u32 alignment = size_align[1];
+    const auto tile_mode = tsharp.GetTileMode();
+    const bool is_linear = (tile_mode == AmdGpu::TileMode::DisplayLinearAligned);
+    const bool is_thin1d = (tile_mode == AmdGpu::TileMode::Thin1DThin);
+    if ((!is_linear && !is_thin1d) || surface_size == 0 || surface_size > (64u << 20)) {
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const u32 mip_count = tsharp.NumLevels();
+    if (mip_count == 0 || mip_count > 16 || tsharp.NumSamples() > 1) {
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    Shader::ImageResource img_res{};
+    VideoCore::ImageInfo info(tsharp, img_res);
+    if (info.props.is_volume || info.props.is_depth || info.guest_size == 0 ||
+        info.guest_size > surface_size || info.resources.levels != s32(mip_count) ||
+        info.resources.layers != s32(array_size) || info.num_bits < 8 ||
+        (info.num_bits % 8u) != 0) {
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    NativeUploadSpec spec{};
+    spec.vk_format = static_cast<u32>(info.pixel_format);
+    spec.width = width;
+    spec.height = height;
+    spec.mip_count = mip_count;
+    spec.layer_count = array_size;
+    spec.bpe = info.num_bits / 8u;
+    spec.is_block = info.props.is_block;
+    spec.pre_tiled = pre_tiled;
+    spec.is_thin1d = is_thin1d;
+    for (u32 m = 0; m < mip_count; ++m) {
+        spec.mips[m] = NativeMipLayout{
+            .size = static_cast<u32>(info.mips_layout[m].size),
+            .pitch = info.mips_layout[m].pitch,
+            .height = info.mips_layout[m].height,
+            .offset = info.mips_layout[m].offset,
+        };
+    }
+
+    std::array<NativeSubresource, 16> stack_subs{};
+    std::vector<NativeSubresource> heap_subs;
+    if (!pre_tiled) {
+        const std::size_t sub_count = std::size_t(mip_count) * array_size;
+        NativeSubresource* subs = stack_subs.data();
+        if (sub_count > stack_subs.size()) {
+            heap_subs.resize(sub_count);
+            subs = heap_subs.data();
+        }
+        const auto* guest_subs = reinterpret_cast<const u8*>(r->rcx);
+        for (std::size_t i = 0; i < sub_count; ++i) {
+            u64 ptr = 0;
+            u32 rp = 0, sp = 0;
+            std::memcpy(&ptr, guest_subs + i * 16 + 0, 8);
+            std::memcpy(&rp, guest_subs + i * 16 + 8, 4);
+            std::memcpy(&sp, guest_subs + i * 16 + 12, 4);
+            subs[i] = NativeSubresource{reinterpret_cast<const void*>(ptr), rp, sp};
+        }
+        spec.subresources = subs;
+    } else {
+        u64 raw_ptr = 0;
+        std::memcpy(&raw_ptr, reinterpret_cast<const u8*>(r->rcx), 8);
+        if (raw_ptr == 0) {
+            g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        spec.pre_tiled_base = reinterpret_cast<const u8*>(raw_ptr);
+        spec.pre_tiled_size = surface_size;
+    }
+
+    const NativeUploadResult up = UploadNativeMetalTexture(spec);
+    if (!up.mtl_texture) {
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    u64 slot_size = 0;
+    const u64 sentinel_va = g_arena.Allocate(std::max<u64>(surface_size, info.guest_size), &slot_size);
+    if (sentinel_va == 0) {
+        MetalResources::Release(up.mtl_texture);
+        g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    u8 prompt_icon = 0;
+    u8 prompt_atlas = 0;
+    if (spec.pre_tiled && spec.layer_count == 1 && spec.mip_count == 1 && spec.is_block) {
+        prompt_icon = width == 32 && height == 32 &&
+                              info.guest_size >= BbPrompts::GameIconSize * BbPrompts::GameIconSize
+                          ? u8(BbPrompts::IconOf(spec.pre_tiled_base, 1024))
+                          : 0;
+        prompt_atlas = u8(BbPrompts::AtlasOf(spec.pre_tiled_base, info.guest_size, width, height));
+    }
+
+    const u32 res_id = static_cast<u32>(
+        runtime_guest_call(reinterpret_cast<const void*>(g_image_base + NextResourceIdOffset), 0,
+                           nullptr));
+
+    {
+        std::scoped_lock lock{g_native_mutex};
+        g_native_map.emplace(sentinel_va, NativeEntry{
+                                              .mtl_texture = up.mtl_texture,
+                                              .mtl_size_bytes = up.size_bytes,
+                                              .slot_size = slot_size,
+                                              .guest_saved_bytes = surface_size,
+                                              .vk_format = spec.vk_format,
+                                              .bpe = spec.bpe,
+                                              .width = width,
+                                              .height = height,
+                                              .levels = mip_count,
+                                              .layers = array_size,
+                                              .prompt_icon = prompt_icon,
+                                              .prompt_atlas = prompt_atlas,
+                                              .is_block = spec.is_block,
+                                              .adopted = false,
+                                          });
+    }
+
+    auto* out = reinterpret_cast<u8*>(r->rdi);
+    const u8 dim = 3u;
+    const u8 usage_u8 = static_cast<u8>(usage);
+    const u8 cpu_u8 = static_cast<u8>(cpu_access);
+    const u8 bind_u8 = static_cast<u8>(bind_flags);
+    const u32 tile_u32 = static_cast<u32>(tile_mode);
+    const u16 w16 = static_cast<u16>(width);
+    const u16 h16 = static_cast<u16>(height);
+    const u16 a16 = static_cast<u16>(array_size);
+    const u8 m8 = static_cast<u8>(mip_count);
+    const u8 f8 = static_cast<u8>(fmt);
+    const u16 s16 = static_cast<u16>(sample_count);
+    const u16 sq16 = static_cast<u16>(sample_quality);
+    std::memcpy(out + 0x00, &alloc_b, 8);
+    std::memcpy(out + 0x08, &sentinel_va, 8);
+    std::memcpy(out + 0x10, &res_id, 4);
+    std::memcpy(out + 0x14, &surface_size, 4);
+    std::memcpy(out + 0x18, &surface_size, 4);
+    std::memcpy(out + 0x1c, &alignment, 4);
+    out[0x20] = dim;
+    out[0x21] = usage_u8;
+    out[0x22] = cpu_u8;
+    out[0x23] = bind_u8;
+    std::memcpy(out + 0x24, &misc_flags, 4);
+    std::memcpy(out + 0x28, &tile_u32, 4);
+    std::memcpy(out + 0x2c, &w16, 2);
+    std::memcpy(out + 0x2e, &h16, 2);
+    std::memcpy(out + 0x30, &a16, 2);
+    out[0x32] = m8;
+    out[0x33] = f8;
+    std::memcpy(out + 0x34, &s16, 2);
+    std::memcpy(out + 0x36, &sq16, 2);
+
+    g_tel.native_live_images.fetch_add(1, std::memory_order_relaxed);
+    g_tel.native_live_bytes.fetch_add(up.size_bytes, std::memory_order_relaxed);
+    g_tel.native_saved_guest_bytes.fetch_add(surface_size, std::memory_order_relaxed);
+    g_tel.native_uploads.fetch_add(1, std::memory_order_relaxed);
+    if (pre_tiled) {
+        g_tel.native_pretiled.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_tel.native_linear_sub.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const_cast<Core::GuestRegisterSnapshot*>(r)->rax = 0;
+    g_skip_alloc2d = true;
+#else
+    (void)r;
+#endif
 }
 
 void __attribute__((sysv_abi)) OnSrvWrite(u64 /*tag*/, const Core::GuestRegisterSnapshot* r) {
@@ -159,8 +452,21 @@ void __attribute__((sysv_abi)) OnDevTexDestroy(u64 /*tag*/, const Core::GuestReg
     if (!r || r->rdi == 0) {
         return;
     }
-    const bool record_release = (g_mode == Mode::Active);
-    g_registry.Unregister(r->rdi, record_release);
+    auto* dev_tex = reinterpret_cast<u8*>(r->rdi);
+    u64 gpu_addr = 0;
+    std::memcpy(&gpu_addr, dev_tex + 0x20, sizeof(gpu_addr));
+    const bool is_sentinel = (g_mode == Mode::Native && BbTexLayerCore::IsSentinelAddr(gpu_addr));
+    if (is_sentinel) {
+        // Zero dev_tex+0x20 so both ~DeviceTexture destructors skip alloc_b->vtable[0x70].
+        const u64 zero = 0;
+        std::memcpy(dev_tex + 0x20, &zero, sizeof(zero));
+    }
+    const bool record_release = (g_mode == Mode::Active || g_mode == Mode::Native);
+    const bool removed = g_registry.Unregister(r->rdi, record_release);
+    if (is_sentinel && !removed) {
+        // No SRV was ever created for this sentinel texture, so no GPU draw could sample it.
+        ReleaseNativeTexture(gpu_addr);
+    }
 }
 
 } // namespace
@@ -170,6 +476,7 @@ void PatchImage(unsigned char* image, u64 size) {
     if (g_mode == Mode::Off || !image) {
         return;
     }
+    g_image_base = reinterpret_cast<u64>(image);
     const u64 needed = DevTexDtorOffset + sizeof(DevTexDtorBytes);
     if (size < needed) {
         std::printf("Tex layer: image too small (%#llx), leaving off\n", (unsigned long long)size);
@@ -188,15 +495,32 @@ void PatchImage(unsigned char* image, u64 size) {
         g_mode = Mode::Off;
         return;
     }
+    if (g_mode == Mode::Native) {
+        if (size >= Alloc2DStorageOffset + sizeof(Alloc2DStorageBytes) &&
+            size >= ComputeTex2DStorageOffset + 1 && size >= NextResourceIdOffset + 1 &&
+            Core::InstallGuestCodeHookWithSkip(image + Alloc2DStorageOffset, Alloc2DStorageBytes, 3,
+                                               OnAlloc2DStorage, TakeSkipAlloc2D)) {
+            g_native_hook_installed.store(true, std::memory_order_release);
+        } else {
+            std::printf("Tex layer: allocateTexture2DStorage hook failed; falling back to active\n");
+            g_mode = Mode::Active;
+        }
+    }
     g_hooks_installed.store(true, std::memory_order_release);
     const char* ts = std::getenv("BB_TEX_LAYER_STATS");
     const char* fs = std::getenv("BB_FRAME_STATS");
     g_report_stats = (g_mode == Mode::Observe) || (ts && ts[0] && ts[0] != '0') ||
                      (fs && fs[0] && fs[0] != '0');
-    std::printf("Tex layer: %s (hooks installed at %#llx, %#llx, %#llx)\n",
-                g_mode == Mode::Observe ? "observe" : "active",
+    const char* mode_name = g_mode == Mode::Observe ? "observe"
+                            : g_mode == Mode::Native ? "native"
+                                                     : "active";
+    std::printf("Tex layer: %s (hooks installed at %#llx, %#llx, %#llx", mode_name,
                 (unsigned long long)SrvWriteOffset, (unsigned long long)DevTexDtorOffset,
                 (unsigned long long)DevTexDelDtorOffset);
+    if (g_native_hook_installed.load(std::memory_order_relaxed)) {
+        std::printf(", %#llx", (unsigned long long)Alloc2DStorageOffset);
+    }
+    std::printf(")\n");
 }
 
 bool Enabled() noexcept {
@@ -204,7 +528,89 @@ bool Enabled() noexcept {
 }
 
 bool Active() noexcept {
-    return g_mode == Mode::Active && g_hooks_installed.load(std::memory_order_acquire);
+    return (g_mode == Mode::Active || g_mode == Mode::Native) &&
+           g_hooks_installed.load(std::memory_order_acquire);
+}
+
+bool NativeEnabled() noexcept {
+    return g_mode == Mode::Native && g_native_hook_installed.load(std::memory_order_acquire);
+}
+
+bool IsSentinelAddr(u64 addr) noexcept {
+    return BbTexLayerCore::IsSentinelAddr(addr);
+}
+
+NativeUploadResult TakeNativeTexture(u64 sentinel_va, u32 width, u32 height, u32 levels,
+                                     u32 layers, u32 vk_format, u32 bpe, bool is_block) {
+    std::scoped_lock lock{g_native_mutex};
+    auto it = g_native_map.find(sentinel_va);
+    if (it == g_native_map.end()) {
+        return {};
+    }
+    NativeEntry& e = it->second;
+    // Match TextureCache::CanView: allow subset mip/layer views and compatible formats only.
+    const bool fmt_ok =
+        (e.vk_format == vk_format) ||
+        (e.bpe == bpe && e.is_block == is_block &&
+         VideoCore::IsVulkanFormatCompatible(static_cast<VideoCore::Backend::Format>(e.vk_format),
+                                             static_cast<VideoCore::Backend::Format>(vk_format)));
+    if (e.adopted || !e.mtl_texture || e.width != width || e.height != height ||
+        levels > e.levels || layers > e.layers || !fmt_ok) {
+        return {};
+    }
+    void* tex = e.mtl_texture;
+    const NativeUploadResult out{
+        .mtl_texture = tex,
+        .size_bytes = e.mtl_size_bytes,
+        .guest_saved_bytes = e.guest_saved_bytes,
+        .vk_format = e.vk_format,
+        .levels = e.levels,
+        .layers = e.layers,
+        .prompt_icon = e.prompt_icon,
+        .prompt_atlas = e.prompt_atlas,
+    };
+    e.mtl_texture = nullptr;
+    e.adopted = true;
+    return out;
+}
+
+void ReleaseNativeTexture(u64 sentinel_va) {
+    if (!IsSentinelAddr(sentinel_va)) {
+        return;
+    }
+    void* unadopted_tex = nullptr;
+    u64 slot_size = 0;
+    u64 mtl_bytes = 0;
+    u64 saved_bytes = 0;
+    {
+        std::scoped_lock lock{g_native_mutex};
+        auto it = g_native_map.find(sentinel_va);
+        if (it == g_native_map.end()) {
+            return;
+        }
+        unadopted_tex = it->second.mtl_texture;
+        slot_size = it->second.slot_size;
+        mtl_bytes = it->second.mtl_size_bytes;
+        saved_bytes = it->second.guest_saved_bytes;
+        g_native_map.erase(it);
+    }
+    if (unadopted_tex) {
+        MetalResources::Release(unadopted_tex);
+    }
+    if (slot_size) {
+        g_arena.Free(sentinel_va, slot_size);
+    }
+    g_tel.native_live_images.fetch_sub(1, std::memory_order_relaxed);
+    g_tel.native_live_bytes.fetch_sub(mtl_bytes, std::memory_order_relaxed);
+    g_tel.native_saved_guest_bytes.fetch_sub(saved_bytes, std::memory_order_relaxed);
+}
+
+void NoteNativeGpuWrite(const char* kind, u64 addr, u64 size) {
+    const u64 n = g_tel.native_gpu_writes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16) {
+        std::printf("Tex layer: WARNING GPU %s on native sentinel texture %#llx+%#llx\n", kind,
+                    (unsigned long long)addr, (unsigned long long)size);
+    }
 }
 
 BbTexLayerCore::LookupResult LookupCovering(u64 addr, u64 size) {
@@ -352,7 +758,7 @@ void MaybeReport() {
         "cpu_w_live=%llu cpu_w_after=%llu gpu_w_imm=%llu | "
         "skip_watch=%llu prompt_rel=%llu (%.1f MiB) stale=%llu pend_drop=%llu | "
         "imm_tile[1m/>1m] lin=%llu(%.1fM)/%llu(%.1fM) t1d=%llu(%.1fM)/%llu(%.1fM) "
-        "t2d=%llu(%.1fM)/%llu(%.1fM) oth=%llu(%.1fM)/%llu(%.1fM)\n",
+        "t2d=%llu(%.1fM)/%llu(%.1fM) oth=%llu(%.1fM)/%llu(%.1fM)%s\n",
         (unsigned long long)st.live_dev_tex, (unsigned long long)st.live_immutable,
         double(st.live_immutable_bytes) / (1024.0 * 1024.0),
         double(st.live_bytes) / (1024.0 * 1024.0),
@@ -374,7 +780,28 @@ void MaybeReport() {
         (unsigned long long)tm_c[0], tm_mb[0], (unsigned long long)tm_c[1], tm_mb[1],
         (unsigned long long)tm_c[2], tm_mb[2], (unsigned long long)tm_c[3], tm_mb[3],
         (unsigned long long)tm_c[4], tm_mb[4], (unsigned long long)tm_c[5], tm_mb[5],
-        (unsigned long long)tm_c[6], tm_mb[6], (unsigned long long)tm_c[7], tm_mb[7]);
+        (unsigned long long)tm_c[6], tm_mb[6], (unsigned long long)tm_c[7], tm_mb[7],
+        [&]() -> const char* {
+            if (!NativeEnabled()) {
+                return "";
+            }
+            static char nbuf[256];
+            std::snprintf(
+                nbuf, sizeof(nbuf),
+                " | native_img=%llu native_bytes=%.1fM saved_guest=%.1fM up=%llu(pre=%llu,lin=%llu) "
+                "fb=%llu gpu_w=%llu sent_live=%llu",
+                (unsigned long long)g_tel.native_live_images.load(std::memory_order_relaxed),
+                double(g_tel.native_live_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                double(g_tel.native_saved_guest_bytes.load(std::memory_order_relaxed)) /
+                    (1024.0 * 1024.0),
+                (unsigned long long)g_tel.native_uploads.load(std::memory_order_relaxed),
+                (unsigned long long)g_tel.native_pretiled.load(std::memory_order_relaxed),
+                (unsigned long long)g_tel.native_linear_sub.load(std::memory_order_relaxed),
+                (unsigned long long)g_tel.native_fallbacks.load(std::memory_order_relaxed),
+                (unsigned long long)g_tel.native_gpu_writes.load(std::memory_order_relaxed),
+                (unsigned long long)g_arena.LiveCount());
+            return nbuf;
+        }());
 }
 
 } // namespace BbTexLayer

@@ -354,6 +354,10 @@ if (APPLE)
     set_source_files_properties(shim/bbport_mac_menu.mm PROPERTIES LANGUAGE OBJCXX
         COMPILE_OPTIONS "-fobjc-arc")
     target_sources(bbgpu PRIVATE shim/bbport_mac_menu.mm)
+    # Direct Metal texture upload for Layer 1 Phase 2 (shim/bbport_tex_layer_upload.mm).
+    set_source_files_properties(shim/bbport_tex_layer_upload.mm PROPERTIES LANGUAGE OBJCXX
+        COMPILE_OPTIONS "-fobjc-arc;-UVK_USE_PLATFORM_METAL_EXT")
+    target_sources(bbgpu PRIVATE shim/bbport_tex_layer_upload.mm)
     target_link_libraries(bbgpu PUBLIC "-framework QuartzCore" "-framework Metal" "-framework Cocoa")
     # Zydis's package names Zycore by -lZycore only: the deps prefix's lib directory.
     target_link_directories(bbgpu PRIVATE ${CMAKE_PREFIX_PATH}/lib)
