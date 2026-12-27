@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # iOS proof of concept (branch ios-poc): the recompiled library for iPhones, from the C that
 # recomp/tools/recomp/recomp.sh generated from the player's own eboot.bin (recomp/out/recomp/gen).
-# Same flags as the macOS library; the result, out/ios/librecomp.dylib, stays on this Mac and in
-# the player's own app build. It is never committed.
+# Same flags as the macOS library; -Wl,-x strips local symbols on iOS release builds (keep an
+# unstripped macOS copy for symbolication). The result, out/ios/librecomp.dylib, stays on this Mac
+# and in the player's own app build. It is never committed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
@@ -23,6 +24,6 @@ echo "${#changed[@]} files to compile"
 printf '%s\n' "${changed[@]}" | grep . | xargs -P "$(sysctl -n hw.ncpu)" -I{} "${clang[@]}" -march=armv8.4-a -O2 -std=gnu11 \
     -w -ffp-contract=off -fno-strict-aliasing -fno-stack-protector -fvisibility=hidden -Ideps/ios-arm64/include -Ibbcpu/src \
     -c {} -o "$out/{}.o" || true
-for f in "${changed[@]}"; do [[ -e $out/$f.o ]] || { echo "failed: $f"; exit 1; }; done
-"${clang[@]}" -dynamiclib -install_name @rpath/librecomp.dylib "$out"/"$gen"/recomp*.o -o out/ios/librecomp.dylib
+for f in "${changed[@]}"; do [[ -e $out/$f.o && $out/$f.o -nt $f ]] || { echo "failed: $f"; exit 1; }; done
+"${clang[@]}" -dynamiclib -Wl,-x -install_name @rpath/librecomp.dylib "$out"/"$gen"/recomp*.o -o out/ios/librecomp.dylib
 echo out/ios/librecomp.dylib
