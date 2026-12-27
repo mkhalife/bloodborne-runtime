@@ -125,8 +125,14 @@ void runtime_crc64_load(uint64_t image_base);
 void runtime_job_wait_load(uint64_t image_base);
 /* Native block memcpy helpers with write-trap lifting and notices (runtime_memcpy.c). */
 void runtime_memcpy_blocks_load(uint64_t image_base);
-/* Native no-op bypass for Gnm::DrawCommandBuffer::prefetchIntoL2 (runtime_gnm_native.c). */
+/* Native GNM helpers (runtime_gnm_native.c): prefetchIntoL2 no-op and opt-in drawIndex* emitters. */
+typedef void (*RuntimeGnmDrawHook)(void *cmdbuf, uint64_t ret_addr);
 void runtime_gnm_native_load(uint64_t image_base);
+#ifdef __APPLE__
+void runtime_flush_pgo_profiles(void);
+#endif
+void runtime_gnm_native_set_draw_hook(RuntimeGnmDrawHook hook);
+int runtime_gnm_native_has_draw(uint64_t offset);
 /* The game's command buffers: one writer at a time, BB_CB_PROBE=1 reports (runtime_cmdbuf.c). */
 void runtime_cmdbuf_load(uint64_t image_base);
 void runtime_cmdbuf_fault_report(void);

@@ -11,6 +11,9 @@
 #include <sched.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #ifndef _WIN32
 #include <sys/mman.h>
 #else
@@ -296,14 +299,41 @@ static ABI uint16_t *guest_wmemset(uint16_t *dst, unsigned value, size_t count) 
     if (memory_watch) bbcpu_watch_write((uintptr_t)dst, count * 2);
     runtime_memory_note_cpu_write((uintptr_t)dst, count * 2); return dst;
 }
+#ifdef __APPLE__
+void runtime_flush_pgo_profiles(void) {
+    /* Flush Clang PGO instrumentation before _exit() bypasses atexit handlers.
+     * Checks both the host image (RTLD_DEFAULT) and a dlopen(..., RTLD_LOCAL)
+     * instrumented librecomp.dylib (via RTLD_NOLOAD). Zero link dependency in normal builds. */
+    int (*write_file)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "__llvm_profile_write_file");
+    if (write_file) {
+        const int rc = write_file();
+        if (rc != 0) fprintf(stderr, "Runtime: PGO host profile write failed (%d)\n", rc);
+    }
+    const char *recomp_path = getenv("BB_RECOMP_LIB");
+    if (recomp_path && *recomp_path) {
+        void *lib = dlopen(recomp_path, RTLD_NOLOAD | RTLD_LAZY);
+        if (lib) {
+            int (*recomp_write)(void) = (int (*)(void))dlsym(lib, "bb_recomp_pgo_write_file");
+            if (!recomp_write)
+                recomp_write = (int (*)(void))dlsym(lib, "__llvm_profile_write_file");
+            if (recomp_write && recomp_write != write_file) {
+                const int rc = recomp_write();
+                if (rc != 0) fprintf(stderr, "Runtime: PGO recomp profile write failed (%d)\n", rc);
+            }
+            dlclose(lib);
+        }
+    }
+}
+#endif
 static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
     printf("Runtime: guest requested exit(%d)\n", status);
     runtime_finalize(NULL);
     runtime_report();
 #ifdef __APPLE__
     /* The GPU threads are still running: host static destructors would pull their mutexes away
-     * (libc++ then aborts on a destroyed std::mutex), as glibc tolerates. Linux keeps exit for the
-     * PGO profile written at exit. */
+     * (libc++ then aborts on a destroyed std::mutex), as glibc tolerates. Flush any Clang PGO
+     * profile counters explicitly before _exit on this path. */
+    runtime_flush_pgo_profiles();
     fflush(NULL);
     _exit(status);
 #else

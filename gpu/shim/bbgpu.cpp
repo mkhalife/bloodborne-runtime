@@ -22,6 +22,9 @@
 #include "common/polyfill_thread.h"
 #include "video_core/renderdoc.h"
 #include <cstring>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <mutex>
 #include <string>
 #include <chrono>
@@ -330,6 +333,11 @@ extern "C" void bbgpu_window_loop(void) {
     }
     LOG_INFO(Frontend, "Window closed by user");
     bbgpu_flush_caches();
+#ifdef __APPLE__
+    if (auto* flush_pgo = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "runtime_flush_pgo_profiles"))) {
+        flush_pgo();
+    }
+#endif
     std::fflush(stdout);
     std::_Exit(0);
 }

@@ -232,6 +232,9 @@ static ABI int32_t yield(void) { sched_yield(); return 0; }
 static ABI __attribute__((noreturn)) void hard_exit(int status) {
     printf("Runtime: guest requested _exit(%d)\n",status);
     runtime_report();
+#ifdef __APPLE__
+    runtime_flush_pgo_profiles();
+#endif
     fflush(stdout);
     _exit(status);
 }
