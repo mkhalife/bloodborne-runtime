@@ -524,7 +524,8 @@ BB_EXTENSION("VK_KHR_maintenance4")
 BB_EXTENSION("VK_KHR_maintenance5")
 BB_EXTENSION("VK_KHR_maintenance6")
 BB_EXTENSION("VK_KHR_maintenance7")
-BB_EXTENSION("VK_KHR_maintenance8")
+// Omit VK_KHR_maintenance8: MTLBlitCommandEncoder copyFromTexture:toTexture: requires matching
+// pixel formats, so Runtime::CopyColorAndDepth must fall back to CopyImageWithBuffer.
 BB_EXTENSION("VK_KHR_maintenance9")
 BB_EXTENSION("VK_KHR_map_memory2")
 BB_EXTENSION("VK_KHR_multiview")
