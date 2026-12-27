@@ -64,6 +64,27 @@ static ABI int32_t game_unlock(uint64_t mutex) {
     return 0;
 }
 
+static inline uint64_t pop_ret(BbGuestRegs *regs) {
+    uint64_t ret = 0;
+    memcpy(&ret, (const void *)(uintptr_t)regs->r[4], sizeof(ret));
+    regs->r[4] += 8;
+    return ret;
+}
+
+static void game_lock_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)game_lock(regs->r[7]);
+    regs->rip = pop_ret(regs);
+}
+
+static void game_unlock_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)game_unlock(regs->r[7]);
+    regs->rip = pop_ret(regs);
+}
+
 void runtime_game_lock_load(uint64_t image_base) {
     const char *env = getenv("BB_GAME_LOCK");
     if (env && *env == '0') return;
@@ -77,7 +98,9 @@ void runtime_game_lock_load(uint64_t image_base) {
     }
     image = image_base;
     bbcpu_set_native(image_base + LOCK, (const void *)game_lock);
+    bbcpu_set_native_rc(image_base + LOCK, game_lock_rc);
     bbcpu_set_native(image_base + UNLOCK, (const void *)game_unlock);
+    bbcpu_set_native_rc(image_base + UNLOCK, game_unlock_rc);
     bbcpu_recomp_exclude(image_base + LOCK, LOCK_SIZE);
     bbcpu_recomp_exclude(image_base + UNLOCK, UNLOCK_SIZE);
     printf("Game lock: host version (spin %d, then the game's semaphore)\n", SPINS);

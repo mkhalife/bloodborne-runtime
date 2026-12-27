@@ -44,6 +44,17 @@ static ABI void native_memcpy_blocks(void *dst, const void *src, uint64_t size) 
     runtime_memory_note_cpu_write(addr, safe_size);
 }
 
+static void native_memcpy_blocks_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    native_memcpy_blocks((void *)(uintptr_t)regs->r[7], (const void *)(uintptr_t)regs->r[6],
+                         regs->r[2]);
+    uint64_t ret = 0;
+    memcpy(&ret, (const void *)(uintptr_t)regs->r[4], sizeof(ret));
+    regs->r[4] += 8;
+    regs->rip = ret;
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t expected_hash) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -51,6 +62,7 @@ static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
         return 0;
     }
     bbcpu_set_native(image_base + offset, (const void *)native_memcpy_blocks);
+    bbcpu_set_native_rc(image_base + offset, native_memcpy_blocks_rc);
     bbcpu_recomp_exclude(image_base + offset, size);
     return 1;
 }

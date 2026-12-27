@@ -99,15 +99,27 @@ static inline uint32_t cmdbuf_predicate(const void *cmdbuf) {
     return flags & 1u;
 }
 
+static inline uint64_t pop_ret_rc(BbGuestRegs *regs) {
+    uint64_t ret = 0;
+    memcpy(&ret, (const void *)(uintptr_t)regs->r[4], sizeof(ret));
+    regs->r[4] += 8;
+    return ret;
+}
+
 static ABI void native_prefetch_into_l2_nop(void *cmdbuf, uint64_t gpu_addr, uint32_t size_bytes) {
     (void)cmdbuf;
     (void)gpu_addr;
     (void)size_bytes;
 }
 
-static ABI void native_draw_index_auto(void *cmdbuf, uint32_t index_count) {
-    RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
-    const uint64_t ret_addr = hook ? native_caller_return() : 0;
+static void native_prefetch_into_l2_nop_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->rip = pop_ret_rc(regs);
+}
+
+static inline void draw_index_auto_impl(void *cmdbuf, uint32_t index_count,
+                                        RuntimeGnmDrawHook hook, uint64_t ret_addr) {
     /* Reserve space for optional 3-dword boundary tag + 3-dword DRAW_INDEX_AUTO contiguously so
      * a buffer refill never splits the tag NOP from its draw packet. If there is no room for the
      * tag, fall back to emitting the draw packet alone rather than dropping it. */
@@ -128,9 +140,23 @@ static ABI void native_draw_index_auto(void *cmdbuf, uint32_t index_count) {
     cmdbuf_advance(cmdbuf, at, 3u);
 }
 
-static ABI void native_draw_index(void *cmdbuf, uint32_t index_count, uint64_t index_addr) {
+static ABI void native_draw_index_auto(void *cmdbuf, uint32_t index_count) {
     RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
-    const uint64_t ret_addr = hook ? native_caller_return() : 0;
+    draw_index_auto_impl(cmdbuf, index_count, hook, hook ? native_caller_return() : 0);
+}
+
+static void native_draw_index_auto_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t ret = pop_ret_rc(regs);
+    RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
+    draw_index_auto_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6], hook,
+                         hook ? bbcpu_guest_return(ret) : 0);
+    regs->rip = ret;
+}
+
+static inline void draw_index_impl(void *cmdbuf, uint32_t index_count, uint64_t index_addr,
+                                   RuntimeGnmDrawHook hook, uint64_t ret_addr) {
     if (hook) {
         if (cmdbuf_reserve(cmdbuf, 9u)) {
             hook(cmdbuf, ret_addr);
@@ -151,9 +177,23 @@ static ABI void native_draw_index(void *cmdbuf, uint32_t index_count, uint64_t i
     cmdbuf_advance(cmdbuf, at, 6u);
 }
 
-static ABI void native_draw_index_offset(void *cmdbuf, uint32_t index_offset, uint32_t index_count) {
+static ABI void native_draw_index(void *cmdbuf, uint32_t index_count, uint64_t index_addr) {
     RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
-    const uint64_t ret_addr = hook ? native_caller_return() : 0;
+    draw_index_impl(cmdbuf, index_count, index_addr, hook, hook ? native_caller_return() : 0);
+}
+
+static void native_draw_index_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t ret = pop_ret_rc(regs);
+    RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
+    draw_index_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6], regs->r[2], hook,
+                    hook ? bbcpu_guest_return(ret) : 0);
+    regs->rip = ret;
+}
+
+static inline void draw_index_offset_impl(void *cmdbuf, uint32_t index_offset, uint32_t index_count,
+                                          RuntimeGnmDrawHook hook, uint64_t ret_addr) {
     if (hook) {
         if (cmdbuf_reserve(cmdbuf, 8u)) {
             hook(cmdbuf, ret_addr);
@@ -171,6 +211,22 @@ static ABI void native_draw_index_offset(void *cmdbuf, uint32_t index_offset, ui
     at[3] = index_count;
     at[4] = 0u;
     cmdbuf_advance(cmdbuf, at, 5u);
+}
+
+static ABI void native_draw_index_offset(void *cmdbuf, uint32_t index_offset, uint32_t index_count) {
+    RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
+    draw_index_offset_impl(cmdbuf, index_offset, index_count, hook,
+                           hook ? native_caller_return() : 0);
+}
+
+static void native_draw_index_offset_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t ret = pop_ret_rc(regs);
+    RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
+    draw_index_offset_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6],
+                           (uint32_t)regs->r[2], hook, hook ? bbcpu_guest_return(ret) : 0);
+    regs->rip = ret;
 }
 
 void runtime_gnm_native_set_draw_hook(RuntimeGnmDrawHook hook) {
@@ -201,6 +257,7 @@ void runtime_gnm_native_load(uint64_t image_base) {
             printf("GNM native: unexpected prefetchIntoL2 code, left to the game\n");
         } else {
             bbcpu_set_native(image_base + PREFETCH_OFFSET, (const void *)native_prefetch_into_l2_nop);
+            bbcpu_set_native_rc(image_base + PREFETCH_OFFSET, native_prefetch_into_l2_nop_rc);
             bbcpu_recomp_exclude(image_base + PREFETCH_OFFSET, PREFETCH_SIZE);
             printf("GNM native: prefetchIntoL2 no-op enabled\n");
         }
@@ -212,6 +269,7 @@ void runtime_gnm_native_load(uint64_t image_base) {
     if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + DRAW_INDEX_AUTO_OFFSET),
                     DRAW_INDEX_AUTO_SIZE) == DRAW_INDEX_AUTO_FNV1A) {
         bbcpu_set_native(image_base + DRAW_INDEX_AUTO_OFFSET, (const void *)native_draw_index_auto);
+        bbcpu_set_native_rc(image_base + DRAW_INDEX_AUTO_OFFSET, native_draw_index_auto_rc);
         bbcpu_recomp_exclude(image_base + DRAW_INDEX_AUTO_OFFSET, DRAW_INDEX_AUTO_SIZE);
         g_has_draw_index_auto = 1;
         ++installed;
@@ -222,6 +280,7 @@ void runtime_gnm_native_load(uint64_t image_base) {
     if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + DRAW_INDEX_OFFSET),
                     DRAW_INDEX_SIZE) == DRAW_INDEX_FNV1A) {
         bbcpu_set_native(image_base + DRAW_INDEX_OFFSET, (const void *)native_draw_index);
+        bbcpu_set_native_rc(image_base + DRAW_INDEX_OFFSET, native_draw_index_rc);
         bbcpu_recomp_exclude(image_base + DRAW_INDEX_OFFSET, DRAW_INDEX_SIZE);
         g_has_draw_index = 1;
         ++installed;
@@ -232,6 +291,7 @@ void runtime_gnm_native_load(uint64_t image_base) {
     if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + DRAW_INDEX_OFFSET_OFFSET),
                     DRAW_INDEX_OFFSET_SIZE) == DRAW_INDEX_OFFSET_FNV1A) {
         bbcpu_set_native(image_base + DRAW_INDEX_OFFSET_OFFSET, (const void *)native_draw_index_offset);
+        bbcpu_set_native_rc(image_base + DRAW_INDEX_OFFSET_OFFSET, native_draw_index_offset_rc);
         bbcpu_recomp_exclude(image_base + DRAW_INDEX_OFFSET_OFFSET, DRAW_INDEX_OFFSET_SIZE);
         g_has_draw_index_offset = 1;
         ++installed;

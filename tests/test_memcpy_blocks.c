@@ -19,20 +19,48 @@ static uint64_t last_prepare_size, last_note_size;
 struct RegEntry {
     uint64_t guest;
     const void *host;
+    BbNativeRc rc;
     size_t excluded;
 };
 static struct RegEntry registered[4];
 static int reg_count;
 static int excl_count;
+static int note_native_calls;
 
 int bbcpu_enabled(void) { return stub_bbcpu_on; }
 
 void bbcpu_set_native(uint64_t guest, const void *host) {
+    for (int i = 0; i < reg_count; ++i) {
+        if (registered[i].guest == guest) {
+            registered[i].host = host;
+            return;
+        }
+    }
     assert(reg_count < 4);
     registered[reg_count].guest = guest;
     registered[reg_count].host = host;
+    registered[reg_count].rc = NULL;
     registered[reg_count].excluded = 0;
     ++reg_count;
+}
+
+void bbcpu_set_native_rc(uint64_t guest, BbNativeRc fn) {
+    for (int i = 0; i < reg_count; ++i) {
+        if (registered[i].guest == guest) {
+            registered[i].rc = fn;
+            return;
+        }
+    }
+    assert(reg_count < 4);
+    registered[reg_count].guest = guest;
+    registered[reg_count].host = NULL;
+    registered[reg_count].rc = fn;
+    registered[reg_count].excluded = 0;
+    ++reg_count;
+}
+
+void bbcpu_note_native_call(void) {
+    ++note_native_calls;
 }
 
 void bbcpu_recomp_exclude(uint64_t guest, size_t size) {
@@ -116,7 +144,28 @@ int main(void) {
     assert(reg_count == 1 && excl_count == 1);
     assert(registered[0].guest == (uintptr_t)fake_buf);
     assert(registered[0].host == (const void *)native_memcpy_blocks);
+    assert(registered[0].rc == native_memcpy_blocks_rc);
     assert(registered[0].excluded == MEMCPY_NT_SIZE);
+
+    /* 4b. Direct RcFn wrapper dispatches rdi/rsi/rdx, notes call, and pops return address. */
+    uint8_t rc_src[32], rc_dst[32];
+    for (size_t i = 0; i < sizeof(rc_src); ++i) rc_src[i] = (uint8_t)(0xa0u + i);
+    memset(rc_dst, 0x11, sizeof(rc_dst));
+    uint64_t fake_stack[2] = {0xdeadbeef12345678ull, 0};
+    BbGuestRegs regs;
+    memset(&regs, 0, sizeof(regs));
+    regs.r[7] = (uint64_t)(uintptr_t)rc_dst;
+    regs.r[6] = (uint64_t)(uintptr_t)rc_src;
+    regs.r[2] = sizeof(rc_src);
+    regs.r[4] = (uint64_t)(uintptr_t)&fake_stack[0];
+    reset_stubs();
+    note_native_calls = 0;
+    native_memcpy_blocks_rc((BbCpu *)&regs);
+    assert(memcmp(rc_dst, rc_src, sizeof(rc_src)) == 0);
+    assert(regs.rip == 0xdeadbeef12345678ull);
+    assert(regs.r[4] == (uint64_t)(uintptr_t)&fake_stack[1]);
+    assert(note_native_calls == 1);
+    assert(event_count == 2 && events[0] == 1 && events[1] == 2);
 
     reset_stubs();
     fake_buf[0] ^= 1u;

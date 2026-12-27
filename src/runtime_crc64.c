@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef BB_HAVE_BBCPU
 enum {
@@ -30,6 +31,17 @@ static ABI uint64_t native_crc64_update(uint64_t *crc_ptr, const uint8_t *data, 
     return crc;
 }
 
+static void native_crc64_update_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = native_crc64_update((uint64_t *)(uintptr_t)regs->r[7],
+                                     (const uint8_t *)(uintptr_t)regs->r[6], (size_t)regs->r[2]);
+    uint64_t ret = 0;
+    memcpy(&ret, (const void *)(uintptr_t)regs->r[4], sizeof(ret));
+    regs->r[4] += 8;
+    regs->rip = ret;
+}
+
 void runtime_crc64_load(uint64_t image_base) {
     const char *env = getenv("BB_NATIVE_CRC64");
     if (env && *env == '0') return;
@@ -43,6 +55,7 @@ void runtime_crc64_load(uint64_t image_base) {
     }
     crc_table = (const uint64_t *)(uintptr_t)(image_base + CRC64_TABLE);
     bbcpu_set_native(image_base + CRC64_OFFSET, (const void *)native_crc64_update);
+    bbcpu_set_native_rc(image_base + CRC64_OFFSET, native_crc64_update_rc);
     bbcpu_recomp_exclude(image_base + CRC64_OFFSET, CRC64_SIZE);
     printf("CRC64: native DL::Crc64::update enabled\n");
 }
