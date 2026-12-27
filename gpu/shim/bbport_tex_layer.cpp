@@ -4,6 +4,7 @@
 
 #include "video_core/amdgpu/resource.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -63,6 +64,10 @@ struct Telemetry {
     std::atomic<u64> stale_gen_detected{0};
     std::atomic<u64> srv_null_or_non_tex{0};
     std::atomic<u64> srv_addr_diff{0};
+    // Guarded by g_report_stats: EngineImmutable registrations bucketed by
+    // tile_mode (0=Linear, 1=Thin1D, 2=Thin2D, 3=other) * 2 + (NumLevels() > 1).
+    std::array<std::atomic<u64>, 8> imm_tile_mip_count{};
+    std::array<std::atomic<u64>, 8> imm_tile_mip_bytes{};
 };
 Telemetry g_tel;
 std::atomic<u32> g_write_samples{0};
@@ -128,7 +133,26 @@ void __attribute__((sysv_abi)) OnSrvWrite(u64 /*tag*/, const Core::GuestRegister
         }
     }
 
-    g_registry.Register(r->r12, gpu_addr, byte_size, dim, flags39, flags3a, bind_flags);
+    if (g_registry.Register(r->r12, gpu_addr, byte_size, dim, flags39, flags3a, bind_flags) &&
+        g_report_stats && BbTexLayerCore::Registry::ClassifyImmutable(bind_flags)) {
+        size_t tile_bucket = 3; // other
+        size_t mip_bucket = 0;  // 1 mip
+        if (tsharp.Valid()) {
+            const auto tile = tsharp.GetTileMode();
+            if (tile == AmdGpu::TileMode::DisplayLinearAligned ||
+                tile == AmdGpu::TileMode::DisplayLinearGeneral) {
+                tile_bucket = 0; // Linear
+            } else if (tile == AmdGpu::TileMode::Thin1DThin) {
+                tile_bucket = 1; // Thin1D
+            } else if (tile == AmdGpu::TileMode::Thin2DThin) {
+                tile_bucket = 2; // Thin2D
+            }
+            mip_bucket = tsharp.NumLevels() > 1 ? 1 : 0;
+        }
+        const size_t idx = tile_bucket * 2 + mip_bucket;
+        g_tel.imm_tile_mip_count[idx].fetch_add(1, std::memory_order_relaxed);
+        g_tel.imm_tile_mip_bytes[idx].fetch_add(byte_size, std::memory_order_relaxed);
+    }
 }
 
 void __attribute__((sysv_abi)) OnDevTexDestroy(u64 /*tag*/, const Core::GuestRegisterSnapshot* r) {
@@ -312,13 +336,23 @@ void MaybeReport() {
     const double imm_b_pct = total_b ? (100.0 * double(imm_b) / double(total_b)) : 0.0;
     const double match_b_pct = total_b ? (100.0 * double(matched_b) / double(total_b)) : 0.0;
 
+    std::array<u64, 8> tm_c{};
+    std::array<double, 8> tm_mb{};
+    for (size_t i = 0; i < 8; ++i) {
+        tm_c[i] = g_tel.imm_tile_mip_count[i].load(std::memory_order_relaxed);
+        tm_mb[i] = double(g_tel.imm_tile_mip_bytes[i].load(std::memory_order_relaxed)) /
+                   (1024.0 * 1024.0);
+    }
+
     std::printf(
         "Tex layer: dev_tex live=%llu (imm=%llu, %.1f MiB / %.1f MiB), "
         "reg=%llu unreg=%llu srv=%llu unmatch_rel=%llu mismatch=%llu diff=%llu | "
         "images=%llu matched=%llu (%.1f%%) imm=%llu (%.1f%%) | "
         "bytes=%.1f MiB matched=%.1f MiB (%.1f%%) imm=%.1f MiB (%.1f%%) | "
         "cpu_w_live=%llu cpu_w_after=%llu gpu_w_imm=%llu | "
-        "skip_watch=%llu prompt_rel=%llu (%.1f MiB) stale=%llu pend_drop=%llu\n",
+        "skip_watch=%llu prompt_rel=%llu (%.1f MiB) stale=%llu pend_drop=%llu | "
+        "imm_tile[1m/>1m] lin=%llu(%.1fM)/%llu(%.1fM) t1d=%llu(%.1fM)/%llu(%.1fM) "
+        "t2d=%llu(%.1fM)/%llu(%.1fM) oth=%llu(%.1fM)/%llu(%.1fM)\n",
         (unsigned long long)st.live_dev_tex, (unsigned long long)st.live_immutable,
         double(st.live_immutable_bytes) / (1024.0 * 1024.0),
         double(st.live_bytes) / (1024.0 * 1024.0),
@@ -336,7 +370,11 @@ void MaybeReport() {
         (unsigned long long)g_tel.prompt_releases.load(std::memory_order_relaxed),
         double(g_tel.prompt_release_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
         (unsigned long long)g_tel.stale_gen_detected.load(std::memory_order_relaxed),
-        (unsigned long long)st.pending_dropped);
+        (unsigned long long)st.pending_dropped,
+        (unsigned long long)tm_c[0], tm_mb[0], (unsigned long long)tm_c[1], tm_mb[1],
+        (unsigned long long)tm_c[2], tm_mb[2], (unsigned long long)tm_c[3], tm_mb[3],
+        (unsigned long long)tm_c[4], tm_mb[4], (unsigned long long)tm_c[5], tm_mb[5],
+        (unsigned long long)tm_c[6], tm_mb[6], (unsigned long long)tm_c[7], tm_mb[7]);
 }
 
 } // namespace BbTexLayer
