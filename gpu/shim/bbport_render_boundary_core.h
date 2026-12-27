@@ -100,6 +100,10 @@ constexpr std::uint32_t MaxCompactValues = 48u;
 constexpr std::uint32_t MaxCompactCbSizes = 16u;
 constexpr std::uint32_t CompactFlagCompute = 1u << 0;
 constexpr std::uint32_t CompactFlagOverflow = 1u << 1;
+constexpr std::uint32_t CompactFlagBypassedVs = 1u << 2;
+constexpr std::uint32_t CompactFlagBypassedPs = 1u << 3;
+constexpr std::uint64_t DefaultBypassRingMinFree = 512u;
+constexpr std::uint64_t DefaultBypassCmdRoomBytes = 2048u;
 
 struct CompactFlatSnapshot {
     std::uint32_t flags = 0;
@@ -116,6 +120,7 @@ struct CompactFlatSnapshot {
     std::uint8_t cb_size_base[2] = {};
     std::uint32_t cb_sizes[MaxCompactCbSizes] = {};
     std::uint64_t values[MaxCompactValues] = {};
+    std::uint64_t spec_sig[2] = {};
 };
 
 struct alignas(64) CompactFlatSlot {
@@ -134,6 +139,7 @@ struct alignas(64) CompactFlatSlot {
     std::uint8_t cb_size_base[2] = {};
     std::uint32_t cb_sizes[MaxCompactCbSizes] = {};
     std::uint64_t values[MaxCompactValues] = {};
+    std::uint64_t spec_sig[2] = {}; // occupies the 16 tail bytes to keep sizeof == 512
 };
 static_assert(sizeof(CompactFlatSlot) == 512, "CompactFlatSlot must remain 512 bytes (4 MiB ring)");
 
@@ -150,10 +156,10 @@ inline bool WriteCompactSlot(CompactFlatSlot* ring, const CompactFlatSnapshot& s
     CompactFlatSlot& slot = ring[std::size_t(snap.key) & (CompactSlots - 1u)];
     std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
     if ((s & 1u) ||
-        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acquire)) {
+        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
         return false; // concurrent writer: drop cleanly
     }
-    std::atomic_thread_fence(std::memory_order_release);
     slot.flags = snap.flags;
     slot.key = snap.key;
     slot.plan_id[0] = snap.plan_id[0];
@@ -174,6 +180,8 @@ inline bool WriteCompactSlot(CompactFlatSlot* ring, const CompactFlatSnapshot& s
     slot.cb_base[1] = snap.cb_base[1];
     slot.cb_size_base[0] = snap.cb_size_base[0];
     slot.cb_size_base[1] = snap.cb_size_base[1];
+    slot.spec_sig[0] = snap.spec_sig[0];
+    slot.spec_sig[1] = snap.spec_sig[1];
     if (snap.cb_size_total) {
         std::memcpy(slot.cb_sizes, snap.cb_sizes,
                     std::size_t(snap.cb_size_total) * sizeof(std::uint32_t));
@@ -193,10 +201,10 @@ inline void WriteCompactOverflow(CompactFlatSlot* ring, std::uint64_t key, std::
     CompactFlatSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
     std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
     if ((s & 1u) ||
-        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acquire)) {
+        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
         return;
     }
-    std::atomic_thread_fence(std::memory_order_release);
     slot.flags = flags | CompactFlagOverflow;
     slot.key = key;
     slot.cb_size_total = 0;
@@ -235,6 +243,8 @@ inline CompactReadResult ReadCompactSlot(const CompactFlatSlot* ring, std::uint6
         out.cb_base[1] = slot.cb_base[1];
         out.cb_size_base[0] = slot.cb_size_base[0];
         out.cb_size_base[1] = slot.cb_size_base[1];
+        out.spec_sig[0] = slot.spec_sig[0];
+        out.spec_sig[1] = slot.spec_sig[1];
         const bool is_overflow = (out.flags & CompactFlagOverflow) != 0;
         const std::uint32_t cb_n =
             out.cb_size_total <= MaxCompactCbSizes ? out.cb_size_total : MaxCompactCbSizes;
@@ -288,22 +298,290 @@ struct PlanOp {
 };
 
 struct CompiledPlan {
+    static constexpr std::size_t MaxKnownSigs = 16;
+
     std::uint64_t capture_id = 0;
     std::uint32_t flat_bufsize_dw = 0;
     std::uint32_t expected_images = 0;
     std::uint32_t expected_samplers = 0;
     std::uint32_t expected_buffers = 0;
     bool fits_compact = false;
+    bool safe_to_bypass = false;
+    bool all_single_cand = false;
     std::uint8_t cap_tex_count = 0;
     std::uint8_t cap_samp_count = 0;
     std::uint8_t cap_cb_count = 0;
+    mutable std::atomic<std::uint64_t> known_sigs[MaxKnownSigs] = {};
     std::vector<PlanOp> ops;
     std::vector<std::uint8_t> candidates;    // guest slot index per candidate
     std::vector<std::uint8_t> compact_cands; // index into cap_*_slots per candidate (parallel)
     std::vector<std::uint8_t> cap_tex_slots;
     std::vector<std::uint8_t> cap_samp_slots;
     std::vector<std::uint8_t> cap_cb_slots;
+
+    CompiledPlan() = default;
+    CompiledPlan(const CompiledPlan& o)
+        : capture_id(o.capture_id),
+          flat_bufsize_dw(o.flat_bufsize_dw),
+          expected_images(o.expected_images),
+          expected_samplers(o.expected_samplers),
+          expected_buffers(o.expected_buffers),
+          fits_compact(o.fits_compact),
+          safe_to_bypass(o.safe_to_bypass),
+          all_single_cand(o.all_single_cand),
+          cap_tex_count(o.cap_tex_count),
+          cap_samp_count(o.cap_samp_count),
+          cap_cb_count(o.cap_cb_count),
+          ops(o.ops),
+          candidates(o.candidates),
+          compact_cands(o.compact_cands),
+          cap_tex_slots(o.cap_tex_slots),
+          cap_samp_slots(o.cap_samp_slots),
+          cap_cb_slots(o.cap_cb_slots) {
+        ClearKnownSigs();
+    }
+    CompiledPlan& operator=(const CompiledPlan& o) {
+        if (this == &o) return *this;
+        capture_id = o.capture_id;
+        flat_bufsize_dw = o.flat_bufsize_dw;
+        expected_images = o.expected_images;
+        expected_samplers = o.expected_samplers;
+        expected_buffers = o.expected_buffers;
+        fits_compact = o.fits_compact;
+        safe_to_bypass = o.safe_to_bypass;
+        all_single_cand = o.all_single_cand;
+        cap_tex_count = o.cap_tex_count;
+        cap_samp_count = o.cap_samp_count;
+        cap_cb_count = o.cap_cb_count;
+        ops = o.ops;
+        candidates = o.candidates;
+        compact_cands = o.compact_cands;
+        cap_tex_slots = o.cap_tex_slots;
+        cap_samp_slots = o.cap_samp_slots;
+        cap_cb_slots = o.cap_cb_slots;
+        ClearKnownSigs();
+        return *this;
+    }
+
+    bool HasKnownSig(std::uint64_t sig) const {
+        if (!sig) {
+            return false;
+        }
+        for (std::size_t i = 0; i < MaxKnownSigs; ++i) {
+            const std::uint64_t v = known_sigs[i].load(std::memory_order_acquire);
+            if (v == sig) {
+                return true;
+            }
+            if (v == 0) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool AddKnownSig(std::uint64_t sig) const {
+        if (!sig) {
+            return false;
+        }
+        for (std::size_t i = 0; i < MaxKnownSigs; ++i) {
+            std::uint64_t v = known_sigs[i].load(std::memory_order_acquire);
+            if (v == sig) {
+                return true;
+            }
+            if (v == 0) {
+                if (known_sigs[i].compare_exchange_strong(v, sig, std::memory_order_release,
+                                                          std::memory_order_acquire)) {
+                    return true;
+                }
+                if (v == sig) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void ClearKnownSigs() const {
+        for (std::size_t i = 0; i < MaxKnownSigs; ++i) {
+            known_sigs[i].store(0, std::memory_order_release);
+        }
+    }
 };
+
+inline bool HasRingHeadroom(std::uint64_t next_key, std::uint64_t consumed_key,
+                            std::uint64_t min_free = DefaultBypassRingMinFree) {
+    if (min_free >= CompactSlots) {
+        return false;
+    }
+    if (next_key < consumed_key) {
+        return false;
+    }
+    return (next_key - consumed_key) < (CompactSlots - min_free);
+}
+
+/// Verifies on the game thread (before bypassing PM4 emission) that FillFromCompact is guaranteed
+/// to succeed for `stage_idx` on the GPU thread: every required slot is non-null / non-zero and
+/// every multi-candidate op's candidates agree on their sharp values.
+inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapshot& snap,
+                              int stage_idx) {
+    if (stage_idx < 0 || stage_idx > 1 || !plan.fits_compact ||
+        snap.plan_id[stage_idx] != plan.capture_id ||
+        snap.tex_count[stage_idx] != plan.cap_tex_count ||
+        snap.samp_count[stage_idx] != plan.cap_samp_count ||
+        snap.cb_count[stage_idx] != plan.cap_cb_count) {
+        return false;
+    }
+    const std::uint32_t tex_base = snap.tex_base[stage_idx];
+    const std::uint32_t samp_base = snap.samp_base[stage_idx];
+    const std::uint32_t cb_base = snap.cb_base[stage_idx];
+    const std::uint32_t cb_size_base = snap.cb_size_base[stage_idx];
+    if (tex_base + plan.cap_tex_count > snap.values_total ||
+        samp_base + plan.cap_samp_count > snap.values_total ||
+        cb_base + plan.cap_cb_count > snap.values_total ||
+        cb_size_base + plan.cap_cb_count > snap.cb_size_total) {
+        return false;
+    }
+    if (plan.all_single_cand) {
+        for (std::uint32_t i = 0; i < plan.cap_tex_count; ++i) {
+            if (!snap.values[tex_base + i]) {
+                return false;
+            }
+        }
+        for (std::uint32_t i = 0; i < plan.cap_samp_count; ++i) {
+            if (!snap.values[samp_base + i]) {
+                return false;
+            }
+        }
+        for (std::uint32_t i = 0; i < plan.cap_cb_count; ++i) {
+            if (!snap.values[cb_base + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (const PlanOp& op : plan.ops) {
+        switch (op.kind) {
+        case PlanOpKind::Image: {
+            if (op.cand_count == 0) {
+                return false;
+            }
+            const std::uint64_t first_obj =
+                snap.values[tex_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return false;
+            }
+            if (op.cand_count > 1) {
+                std::uint32_t dwords[8];
+                std::memcpy(dwords, reinterpret_cast<const void*>(first_obj + 0x10u), sizeof(dwords));
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[tex_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return false;
+                    }
+                    if (obj != first_obj) {
+                        std::uint32_t other[8];
+                        std::memcpy(other, reinterpret_cast<const void*>(obj + 0x10u), sizeof(other));
+                        if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case PlanOpKind::Sampler: {
+            if (op.cand_count == 0) {
+                return false;
+            }
+            const std::uint64_t first_obj =
+                snap.values[samp_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return false;
+            }
+            if (op.cand_count > 1) {
+                std::uint32_t dwords[4];
+                std::memcpy(dwords, reinterpret_cast<const void*>(first_obj), sizeof(dwords));
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[samp_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return false;
+                    }
+                    if (obj != first_obj) {
+                        std::uint32_t other[4];
+                        std::memcpy(other, reinterpret_cast<const void*>(obj), sizeof(other));
+                        if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case PlanOpKind::ConstBuffer: {
+            if (op.cand_count == 0) {
+                return false;
+            }
+            const std::uint8_t first_idx = plan.compact_cands[op.cand_offset];
+            const std::uint64_t addr = snap.values[cb_base + first_idx];
+            const std::uint32_t size = snap.cb_sizes[cb_size_base + first_idx];
+            if (!addr) {
+                return false;
+            }
+            for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
+                if (snap.values[cb_base + idx] != addr ||
+                    snap.cb_sizes[cb_size_base + idx] != size) {
+                    return false;
+                }
+            }
+            break;
+        }
+        case PlanOpKind::WritableBuf:
+            return false;
+        }
+    }
+    return true;
+}
+
+enum class BypassRejectReason : std::uint8_t {
+    Eligible = 0,
+    NoPlan = 1,
+    UnsafePlan = 2,
+    UnseenSig = 3,
+    RingFull = 4,
+    NoCmdRoom = 5,
+    StageNotReady = 6,
+};
+
+inline BypassRejectReason CheckStageBypass(const CompiledPlan* plan,
+                                           const CompactFlatSnapshot& snap,
+                                           int stage_idx,
+                                           std::uint64_t spec_sig,
+                                           std::uint64_t next_key,
+                                           std::uint64_t consumed_key,
+                                           std::uint64_t cmdbuf_room_bytes) {
+    if (!plan) {
+        return BypassRejectReason::NoPlan;
+    }
+    if (!plan->safe_to_bypass) {
+        return BypassRejectReason::UnsafePlan;
+    }
+    if (!spec_sig || !plan->HasKnownSig(spec_sig)) {
+        return BypassRejectReason::UnseenSig;
+    }
+    if (!HasRingHeadroom(next_key, consumed_key)) {
+        return BypassRejectReason::RingFull;
+    }
+    if (cmdbuf_room_bytes < DefaultBypassCmdRoomBytes) {
+        return BypassRejectReason::NoCmdRoom;
+    }
+    if (!CompactStageReady(*plan, snap, stage_idx)) {
+        return BypassRejectReason::StageNotReady;
+    }
+    return BypassRejectReason::Eligible;
+}
 
 inline bool AddUniqueCapSlot(std::vector<std::uint8_t>& slots, std::uint8_t slot,
                              std::uint32_t max_slot, std::uint8_t& out_idx) {
@@ -341,10 +619,13 @@ inline bool PrepareFlatBuffer(std::vector<std::uint32_t>& flat,
     if (flat_bufsize_dw < user_data.size()) {
         return false;
     }
-    flat.assign(flat_bufsize_dw, 0u);
-    if (!user_data.empty()) {
-        std::memcpy(flat.data(), user_data.data(),
-                    user_data.size() * sizeof(std::uint32_t));
+    flat.resize(flat_bufsize_dw);
+    const std::size_t ud_n = user_data.size();
+    if (ud_n) {
+        std::memcpy(flat.data(), user_data.data(), ud_n * sizeof(std::uint32_t));
+    }
+    if (flat_bufsize_dw > ud_n) {
+        std::memset(flat.data() + ud_n, 0, (flat_bufsize_dw - ud_n) * sizeof(std::uint32_t));
     }
     return true;
 }
@@ -512,8 +793,10 @@ struct CaptureTable {
                 return;
             }
             if (e.code_address == code_address) {
-                // Ambiguous code_address: disable plan-guided capture for it.
-                e.plan = nullptr;
+                if (e.plan != plan) {
+                    // Truly ambiguous code_address (two different programs): disable compact capture.
+                    e.plan = nullptr;
+                }
                 return;
             }
             idx = (idx + 1u) & mask;

@@ -35,6 +35,12 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" {
+typedef void (*RuntimeGnmDrawHook)(void* cmdbuf, std::uint64_t ret_addr);
+void runtime_gnm_native_set_draw_hook(RuntimeGnmDrawHook hook);
+int runtime_gnm_native_has_draw(std::uint64_t offset);
+}
+
 namespace BbRenderBoundary {
 namespace {
 using u64 = std::uint64_t;
@@ -70,7 +76,23 @@ constexpr u64 gnm_dispatch_offsets[] = {
     0x1074c50, // Gnm::DrawCommandBuffer::dispatch
     0x1074de0, // dispatchIndirect
 };
-constexpr u64 ComputeTag = 0x101, GnmDispatchTag = 0x102;
+constexpr u64 ComputeTag = 0x101, GnmDispatchTag = 0x102, CommitVbTag = 0x103;
+// CG::ResourceBinder::commitVertexBuffers (0x26cfcf0) is called by
+// CG::ResourceBinder::commitGraphics (0x26bc320) immediately before its inlined VS+PS resource
+// binding loops (Branch 2: 0x26c03fd..0x26c2069). Both functions are FNV-1a hash-verified before
+// enabling bypass mode; hooking commitVertexBuffers at entry keeps commitGraphics 100% recompiled.
+constexpr u64 CommitVertexBuffers = 0x26cfcf0, CommitVertexBuffersSize = 0x5d1;
+constexpr u64 CommitVertexBuffersFnv1a = 0xf3c6cfd45adcfa85ull;
+constexpr u64 CommitGraphicsVsPsOffset = 0x26c03f8, CommitGraphicsVsPsSize = 0x1c76;
+constexpr u64 CommitGraphicsVsPsFnv1a = 0x8b5ed39a8c80e0e6ull;
+// ResourceBinder offsets verified against commitGraphics Branch 2 disassembly:
+//   VS dirty masks: +0x18 (tex lo), +0x20 (tex hi), +0x28 (samp/cb), +0x30 (ud), +0x38 (vs shader),
+//                   +0x70 (used samp/cb; bit 31 = embedded CB), +0x648 (EUD ud bit), +0x25a8 (layout)
+//   PS dirty masks: +0x1918 (tex lo), +0x1920 (tex hi), +0x1928 (samp/cb), +0x1930 (ud), +0x1970 (used samp/cb)
+constexpr u64 BinderVsDirtyBase = 0x18, BinderVsShader = 0x38, BinderVsUsedSampCb = 0x70,
+              BinderVsEudMask = 0x648, BinderInputLayout = 0x25a8;
+constexpr u64 BinderPsDirtyBase = 0x1918, BinderPsUsedSampCb = 0x1970;
+constexpr u64 ShaderHasEmbeddedCb = 0xd2;
 constexpr u64 MeshDraw = 0x21d0640, MeshDrawSize = 2621; // CG::MeshRenderer::drawMesh
 
 // CgDrawState (annotations/structs.h).
@@ -137,7 +159,10 @@ struct Record {
     u64 input_layout;       // the draw state's (+0x0): it decides which slot each attribute reads
 };
 
+using BbRenderBoundaryCore::BypassRejectReason;
 using BbRenderBoundaryCore::CaptureTable;
+using BbRenderBoundaryCore::CompactFlagBypassedPs;
+using BbRenderBoundaryCore::CompactFlagBypassedVs;
 using BbRenderBoundaryCore::CompactFlagCompute;
 using BbRenderBoundaryCore::CompactFlagOverflow;
 using BbRenderBoundaryCore::CompactFlatSlot;
@@ -152,6 +177,9 @@ using BbRenderBoundaryCore::PlanOpKind;
 struct Pending {
     bool valid;
     bool compact;
+    bool compact_cbs_resolved;
+    bool saved_vs_valid;
+    bool saved_ps_valid;
     Record record;
     u64 context;
     u64 constant_buffer[StageCount][14]; // the CgConstantBuffer objects, by slot
@@ -159,11 +187,21 @@ struct Pending {
     u64 managed_index_offset;
     u64 managed_vertex[32];              // the managed vertex buffers' CgBuffers, by slot
     CompactFlatSnapshot compact_snap;
+    const CompiledPlan* compact_plan[2];
+    u64 compact_state;
+    u64 compact_vs_shader;
+    u64 compact_ps_shader;
     u64 compact_cb_ptrs[MaxCompactCbSizes];
     u8 compact_cb_pos[MaxCompactCbSizes];
     u8 compact_cb_total;
+    u64 saved_binder;
+    u64 saved_vs_dirty[4];
+    u64 saved_ps_dirty[4];
 };
 thread_local Pending pending;
+thread_local u64 tl_last_binder = 0;
+thread_local u64 tl_last_binder_vs = 0;
+thread_local u64 tl_last_binder_layout = 0;
 
 // Records by number, in a ring; a sequence word per slot (odd while written).
 constexpr std::size_t Slots = 1 << 13;
@@ -172,22 +210,79 @@ struct Slot {
     Record record;
 };
 Slot* slots = nullptr;
-CompactFlatSlot* compact_slots = nullptr; // FlatFill L2-resident ring (4 MiB)
+CompactFlatSlot* compact_slots = nullptr; // FlatFill/FlatBypass L2-resident ring (4 MiB)
 bool observing = false;
 bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
-/// N2.3: BB_RENDER_BOUNDARY=flat-check (the worker also fills the flattened user data of mesh
-/// draws from the draw state and compares the sharps it gives) or flat (the fill replaces the
-/// walker).
-enum FlatMode { FlatOff, FlatCheck, FlatFill };
+/// BB_RENDER_BOUNDARY=flat-check (compare against walker), flat (replace walker),
+/// or bypass (replace walker + suppress commitGraphics VS/PS PM4 user-data emission for verified
+/// planned stages).
+enum FlatMode { FlatOff, FlatCheck, FlatFill, FlatBypass };
 FlatMode flat_mode = FlatOff;
+inline bool IsFlatFill() { return flat_mode == FlatFill || flat_mode == FlatBypass; }
+inline bool IsBypassMode() { return flat_mode == FlatBypass; }
 const CompiledPlan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
 void SyncCaptureTable();
 u64 image_base = 0;
 std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0}, next_number{1};
+std::atomic<u64> gpu_consumed_key{0};
 std::atomic<u64> cb_lookup_checked{0}, cb_lookup_differ{0};
 std::atomic<bool> plans_dirty{false};
+struct BypassTally {
+    std::atomic<u64> vs_total{0}, vs_bypassed{0}, ps_total{0}, ps_bypassed{0};
+    std::atomic<u64> vs_reject[7]{}, ps_reject[7]{};
+    std::atomic<u64> vs_embedded_cb{0}, ps_embedded_cb{0}, vs_eud_kept{0};
+    std::atomic<u64> unsafe_ud_mask{0}, unsafe_readconst{0}, unsafe_fmask{0}, unsafe_flatbuf{0};
+} bypass_tally;
+u64 gpu_last_published_consumed = 0;
+u32 gpu_report_tick = 0;
+u64 gpu_batch_stages = 0, gpu_batch_filled = 0;
+const CompiledPlan* prev_learn_plan[2] = {};
+u64 prev_learn_sig[2] = {};
 bool report_stats = false;
-bool track_stats = false; // report_stats || flat_mode != FlatFill (keeps flat-check/observe identical)
+bool track_stats = false; // report_stats || !IsFlatFill() (keeps flat-check/observe identical)
+
+// Thread-local batched stats on game threads (flushed every 512 draws to avoid shared cache-line bouncing).
+struct TlGameStats {
+    u32 tick = 0;
+    u32 method_calls[Methods] = {};
+    u32 filed = 0;
+    u32 vs_total = 0, vs_bypassed = 0, vs_eud_kept = 0;
+    u32 ps_total = 0, ps_bypassed = 0;
+};
+thread_local TlGameStats tl_stats;
+
+inline void FlushTlGameStats() {
+    for (u32 m = 0; m < Methods; ++m) {
+        if (tl_stats.method_calls[m]) {
+            method_calls[m].fetch_add(tl_stats.method_calls[m], std::memory_order_relaxed);
+            tl_stats.method_calls[m] = 0;
+        }
+    }
+    if (tl_stats.filed) {
+        filed.fetch_add(tl_stats.filed, std::memory_order_relaxed);
+        tl_stats.filed = 0;
+    }
+    if (tl_stats.vs_total) {
+        bypass_tally.vs_total.fetch_add(tl_stats.vs_total, std::memory_order_relaxed);
+        tl_stats.vs_total = 0;
+    }
+    if (tl_stats.vs_bypassed) {
+        bypass_tally.vs_bypassed.fetch_add(tl_stats.vs_bypassed, std::memory_order_relaxed);
+        tl_stats.vs_bypassed = 0;
+    }
+    if (tl_stats.vs_eud_kept) {
+        bypass_tally.vs_eud_kept.fetch_add(tl_stats.vs_eud_kept, std::memory_order_relaxed);
+        tl_stats.vs_eud_kept = 0;
+    }
+    if (tl_stats.ps_total) {
+        bypass_tally.ps_total.fetch_add(tl_stats.ps_total, std::memory_order_relaxed);
+        tl_stats.ps_total = 0;
+    }
+    if (tl_stats.ps_bypassed) {
+        bypass_tally.ps_bypassed.fetch_add(tl_stats.ps_bypassed, std::memory_order_relaxed);
+        tl_stats.ps_bypassed = 0;
+    }
+}
 // N2.4's compute passes: commitCompute's calls, dispatches filed, libGnm dispatches without a
 // compute state pending.
 std::atomic<u64> compute_calls{0}, dispatches_filed{0}, gnm_dispatch_without_state{0};
@@ -248,7 +343,7 @@ void CopyFlatStage(Record::Resources& to, const Record::Resources& from, bool wi
 }
 
 void CopyRecord(Record& to, const Record& from) {
-    if (flat_mode == FlatFill) {
+    if (IsFlatFill()) {
         to.key = from.key;
         to.compute = from.compute;
         if (from.compute) {
@@ -326,7 +421,7 @@ void ReadStage(u64 stage, int s, Record& d) {
     auto& r = d.stage[s];
     if (!Read<u64>(stage + StageShader)) {
         r.textures = 0;
-        if (flat_mode == FlatFill) {
+        if (IsFlatFill()) {
             std::memset(r.sampler, 0, sizeof(r.sampler));
             std::memset(r.constant_buffer_size, 0, sizeof(r.constant_buffer_size));
             std::memset(pending.constant_buffer[s], 0, sizeof(pending.constant_buffer[s]));
@@ -423,12 +518,264 @@ void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
     }
 }
 
+inline void RestoreBypassDirty() {
+    if (pending.saved_vs_valid) {
+        const u64 b = pending.saved_binder;
+        for (int i = 0; i < 4; ++i) {
+            const u64 off = BinderVsDirtyBase + 8u * u64(i);
+            const u64 v = Read<u64>(b + off) | pending.saved_vs_dirty[i];
+            std::memcpy(reinterpret_cast<void*>(b + off), &v, sizeof(v));
+        }
+        pending.saved_vs_valid = false;
+    }
+    if (pending.saved_ps_valid) {
+        const u64 b = pending.saved_binder;
+        for (int i = 0; i < 4; ++i) {
+            const u64 off = BinderPsDirtyBase + 8u * u64(i);
+            const u64 v = Read<u64>(b + off) | pending.saved_ps_dirty[i];
+            std::memcpy(reinterpret_cast<void*>(b + off), &v, sizeof(v));
+        }
+        pending.saved_ps_valid = false;
+    }
+}
+
+inline u64 MixSig(u64 h, u64 v) {
+    h ^= v;
+    h *= 0x100000001b3ull;
+    return h ^ (h >> 29);
+}
+
+// Read descriptor specialization bits directly from guest objects (no pointer-keyed cache, so
+// freed/reallocated CgTexture, CgSampler, or RenderTarget objects can never produce stale hits).
+inline u64 ReadTexSpecBits(u64 obj) {
+    const u32 dw1 = Read<u32>(obj + TextureSharp + 4u) & 0x3ff00000u; // data_format + num_format
+    const u32 dw3 = Read<u32>(obj + TextureSharp + 12u) & 0xf0000fffu; // type + dst_sel
+    return u64(dw1) | (u64(dw3) << 32);
+}
+
+inline u64 ReadSampSpecBits(u64 obj) {
+    return Read<u32>(obj) & 0x00108000u; // force_unnormalized (bit 15) + force_degamma (bit 20)
+}
+
+inline u64 ComputePsRtSig(u64 state, u64 paired_vs_code) {
+    u64 h = 0xcbf29ce484222325ull;
+    const u64 rast = Read<u64>(state + Rasterizer);
+    const u32 prim = rast ? Read<u32>(rast + 4u) : 0u;
+    const u64 depth = Read<u64>(state + DepthTarget);
+    h = MixSig(h, prim);
+    h = MixSig(h, depth != 0 ? 1u : 0u);
+    h = MixSig(h, paired_vs_code); // paired VS determines ps_inputs
+    if (const u64 blend = Read<u64>(state + Blend)) {
+        h = MixSig(h, Read<u32>(blend)); // colour target write mask
+        u32 bc[8];
+        std::memcpy(bc, reinterpret_cast<const void*>(blend + 4u), sizeof(bc));
+        for (const u32 w : bc) {
+            h = MixSig(h, w); // covers dual-source blend and blend_self_scale
+        }
+    } else {
+        h = MixSig(h, 0);
+    }
+    for (int i = 0; i < 8; ++i) {
+        const u64 rt = Read<u64>(state + RenderTargets + 8u * u64(i));
+        const u32 info = rt ? (Read<u32>(rt + GnmTarget + 0x10u) & 0x00001f7cu) : 0u;
+        h = MixSig(h, u64(rt != 0) | (u64(info) << 1));
+    }
+    return h;
+}
+
+inline u64 ComputeStageSpecSig(u64 state, const CompiledPlan& plan,
+                               const CompactFlatSnapshot& snap, int stage_idx,
+                               const CompiledPlan* peer_ps_plan, u64 paired_vs_code) {
+    u64 h;
+    if (stage_idx == 0) {
+        h = 0xcbf29ce484222325ull;
+        const u64 layout = Read<u64>(state);
+        const u32 topo = Read<u32>(state + Topology);
+        const u64 rast = Read<u64>(state + Rasterizer);
+        const u32 clip = rast ? Read<u32>(rast) : 0u;
+        h = MixSig(h, layout);
+        h = MixSig(h, u64(topo == 17u ? 1u : 0u) | (u64(clip) << 1));
+        if (peer_ps_plan) {
+            h = MixSig(h, u64(peer_ps_plan->expected_images) |
+                              (u64(peer_ps_plan->expected_samplers) << 8) |
+                              (u64(peer_ps_plan->expected_buffers) << 16));
+        }
+    } else {
+        h = ComputePsRtSig(state, paired_vs_code);
+    }
+    const u32 tex_base = snap.tex_base[stage_idx];
+    for (u32 i = 0; i < plan.cap_tex_count; ++i) {
+        const u64 obj = snap.values[tex_base + i];
+        if (!obj) {
+            return 0;
+        }
+        h = MixSig(h, ReadTexSpecBits(obj));
+    }
+    const u32 samp_base = snap.samp_base[stage_idx];
+    for (u32 i = 0; i < plan.cap_samp_count; ++i) {
+        const u64 obj = snap.values[samp_base + i];
+        if (!obj) {
+            return 0;
+        }
+        h = MixSig(h, ReadSampSpecBits(obj));
+    }
+    const u32 cb_size_base = snap.cb_size_base[stage_idx];
+    for (u32 i = 0; i < plan.cap_cb_count; ++i) {
+        if (snap.cb_sizes[cb_size_base + i] >= (64u << 20)) {
+            return 0; // paged buffer threshold
+        }
+    }
+    return h | 1ull;
+}
+
+void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegisterSnapshot* r) {
+    RestoreBypassDirty();
+    if (!IsBypassMode()) {
+        return;
+    }
+    const u64 binder = r->rdi;
+    const u64 context = r->rsi;
+    const u64 state = r->rdx;
+    const u64 stage_idx = r->rcx & 0xffffffffu;
+    const u64 hw_stage = r->r8 & 0xffffffffu;
+    if (stage_idx != 0 || hw_stage != 2) {
+        tl_last_binder = 0;
+        return;
+    }
+    const u64 binder_vs = Read<u64>(binder + BinderVsShader);
+    const u64 binder_layout = Read<u64>(binder + BinderInputLayout);
+    const bool vs_or_layout_changed =
+        (tl_last_binder != binder || tl_last_binder_vs != binder_vs || tl_last_binder_layout != binder_layout);
+    tl_last_binder = binder;
+    tl_last_binder_vs = binder_vs;
+    tl_last_binder_layout = binder_layout;
+
+    if (!pending.valid || !pending.compact || pending.context != context || pending.compact_state != state) {
+        return;
+    }
+    // Resolve CB addresses now so CompactStageReady can verify non-zero addresses and multi-cand agreement.
+    const u64 manager = context + ContextBufferManager;
+    for (u32 i = 0; i < pending.compact_cb_total; ++i) {
+        const u64 cb = pending.compact_cb_ptrs[i];
+        pending.compact_snap.values[pending.compact_cb_pos[i]] =
+            cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+    }
+    pending.compact_cbs_resolved = true;
+
+    const u64 cmdbuf = context + 0x10u;
+    const u64 cmd_end = Read<u64>(cmdbuf + CommandEnd);
+    const u64 cmd_ptr = Read<u64>(cmdbuf + CommandPointer);
+    const u64 cmd_room = cmd_end >= cmd_ptr ? (cmd_end - cmd_ptr) : 0u;
+    const u64 cur_next = next_number.load(std::memory_order_relaxed);
+    const u64 cur_consumed = gpu_consumed_key.load(std::memory_order_acquire);
+
+    const u64 vs_code_sig =
+        pending.compact_vs_shader ? Read<u64>(pending.compact_vs_shader + ShaderCode) : 0;
+    const CompiledPlan* vs_plan = pending.compact_plan[0];
+    const CompiledPlan* ps_plan = pending.compact_plan[1];
+
+    if (vs_plan && pending.compact_vs_shader) {
+        if (track_stats) {
+            ++tl_stats.vs_total;
+        }
+        const u64 sig = ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
+        pending.compact_snap.spec_sig[0] = sig;
+        const bool embedded_cb = Read<u8>(pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
+                                 (Read<u64>(binder + BinderVsUsedSampCb) & 0x80000000ull) != 0;
+        if (embedded_cb) {
+            if (track_stats) {
+                bypass_tally.vs_embedded_cb.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
+                vs_plan, pending.compact_snap, 0, sig, cur_next, cur_consumed, cmd_room);
+            if (why == BypassRejectReason::Eligible) {
+                u64 d0 = Read<u64>(binder + BinderVsDirtyBase);
+                u64 d1 = Read<u64>(binder + BinderVsDirtyBase + 8u);
+                u64 d2 = Read<u64>(binder + BinderVsDirtyBase + 16u);
+                u64 d3 = Read<u64>(binder + BinderVsDirtyBase + 24u);
+                if (d0 | d1 | d2 | d3) {
+                    pending.saved_vs_dirty[0] = d0;
+                    pending.saved_vs_dirty[1] = d1;
+                    pending.saved_vs_dirty[2] = d2;
+                    pending.saved_vs_dirty[3] = d3;
+                    const u64 zero = 0;
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase), &zero, sizeof(zero));
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 8u), &zero, sizeof(zero));
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 16u), &zero, sizeof(zero));
+                    const u64 kept_ud =
+                        vs_or_layout_changed ? (d3 & Read<u64>(binder + BinderVsEudMask)) : 0ull;
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 24u), &kept_ud, sizeof(kept_ud));
+                    pending.saved_binder = binder;
+                    pending.saved_vs_valid = true;
+                    if (track_stats && kept_ud) {
+                        ++tl_stats.vs_eud_kept;
+                    }
+                }
+                pending.compact_snap.flags |= CompactFlagBypassedVs;
+                if (track_stats) {
+                    ++tl_stats.vs_bypassed;
+                }
+            } else if (track_stats) {
+                bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    if (ps_plan && pending.compact_ps_shader) {
+        if (track_stats) {
+            ++tl_stats.ps_total;
+        }
+        const u64 sig = ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, vs_code_sig);
+        pending.compact_snap.spec_sig[1] = sig;
+        const bool embedded_cb = Read<u8>(pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
+                                 (Read<u64>(binder + BinderPsUsedSampCb) & 0x80000000ull) != 0;
+        if (embedded_cb) {
+            if (track_stats) {
+                bypass_tally.ps_embedded_cb.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
+                ps_plan, pending.compact_snap, 1, sig, cur_next, cur_consumed, cmd_room);
+            if (why == BypassRejectReason::Eligible) {
+                u64 d0 = Read<u64>(binder + BinderPsDirtyBase);
+                u64 d1 = Read<u64>(binder + BinderPsDirtyBase + 8u);
+                u64 d2 = Read<u64>(binder + BinderPsDirtyBase + 16u);
+                u64 d3 = Read<u64>(binder + BinderPsDirtyBase + 24u);
+                if (d0 | d1 | d2 | d3) {
+                    pending.saved_ps_dirty[0] = d0;
+                    pending.saved_ps_dirty[1] = d1;
+                    pending.saved_ps_dirty[2] = d2;
+                    pending.saved_ps_dirty[3] = d3;
+                    const u64 zero = 0;
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase), &zero, sizeof(zero));
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 8u), &zero, sizeof(zero));
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 16u), &zero, sizeof(zero));
+                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 24u), &zero, sizeof(zero));
+                    pending.saved_binder = binder;
+                    pending.saved_ps_valid = true;
+                }
+                pending.compact_snap.flags |= CompactFlagBypassedPs;
+                if (track_stats) {
+                    ++tl_stats.ps_bypassed;
+                }
+            } else if (track_stats) {
+                bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
 void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapshot* r) {
+    RestoreBypassDirty();
     if (track_stats) {
-        method_calls[tag].fetch_add(1, std::memory_order_relaxed);
+        ++tl_stats.method_calls[tag];
+        if ((++tl_stats.tick & 511u) == 0) {
+            FlushTlGameStats();
+        }
     }
     const u64 state = r->rsi;
-    if (flat_mode == FlatFill) {
+    if (IsFlatFill()) {
         if (Read<u64>(state + Stages + Hull * StageSize + StageShader) ||
             Read<u64>(state + Stages + Domain * StageSize + StageShader) ||
             Read<u64>(state + Stages + Geometry * StageSize + StageShader)) {
@@ -442,18 +789,38 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
         const u64 vs_code = vs_shader ? Read<u64>(vs_shader + ShaderCode) : 0;
         const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
         SyncCaptureTable();
-        if (tl_capture_table && vs_code && ps_code) {
+        if (tl_capture_table && vs_code) {
             const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
-            const CompiledPlan* ps_cp = tl_capture_table->Find(ps_code);
-            if (vs_cp && ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)) {
+            const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
+            if (vs_cp && ((ps_code == 0 && vs_cp->fits_compact) ||
+                          (ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)))) {
                 u8 val_cursor = 0;
                 u8 cb_cursor = 0;
                 pending.compact_snap.flags = 0;
+                pending.compact_snap.spec_sig[0] = 0;
+                pending.compact_snap.spec_sig[1] = 0;
                 CaptureCompactStage(vs_stage, 0, *vs_cp, pending.compact_snap, val_cursor, cb_cursor);
-                CaptureCompactStage(ps_stage, 1, *ps_cp, pending.compact_snap, val_cursor, cb_cursor);
+                if (ps_cp) {
+                    CaptureCompactStage(ps_stage, 1, *ps_cp, pending.compact_snap, val_cursor, cb_cursor);
+                } else {
+                    pending.compact_snap.plan_id[1] = 0;
+                    pending.compact_snap.tex_count[1] = 0;
+                    pending.compact_snap.samp_count[1] = 0;
+                    pending.compact_snap.cb_count[1] = 0;
+                    pending.compact_snap.tex_base[1] = val_cursor;
+                    pending.compact_snap.samp_base[1] = val_cursor;
+                    pending.compact_snap.cb_base[1] = val_cursor;
+                    pending.compact_snap.cb_size_base[1] = cb_cursor;
+                }
                 pending.compact_snap.values_total = val_cursor;
                 pending.compact_snap.cb_size_total = cb_cursor;
                 pending.compact_cb_total = cb_cursor;
+                pending.compact_plan[0] = vs_cp;
+                pending.compact_plan[1] = ps_cp;
+                pending.compact_state = state;
+                pending.compact_vs_shader = vs_shader;
+                pending.compact_ps_shader = ps_shader;
+                pending.compact_cbs_resolved = false;
                 pending.context = r->rdi;
                 pending.compact = true;
                 pending.valid = true;
@@ -539,19 +906,20 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     pending.valid = true;
 }
 
-bool FileAndTag(const Core::GuestRegisterSnapshot* r);
+bool FileAndTagCmdbuf(u64 buffer);
 
-void __attribute__((sysv_abi)) OnGnmDraw(u64, const Core::GuestRegisterSnapshot* r) {
+void HandleGnmDraw(u64 buffer, u64 ret_addr) {
     if (!pending.valid || (!pending.compact && pending.record.compute)) {
         if (track_stats) {
             gnm_without_method.fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }
+    const u64 back = ret_addr - image_base;
     if (!pending.compact) {
         // Only the method's own draw takes the record: a draw the method makes through something else
         // first (a fast-clear resolve when a render target changes) returns elsewhere.
-        const u64 back = Read<u64>(r->rsp) - image_base, method = pending.record.method;
+        const u64 method = pending.record.method;
         if (back - method_offsets[method] >= method_sizes[method]) {
             if (track_stats) {
                 gnm_nested.fetch_add(1, std::memory_order_relaxed);
@@ -559,7 +927,6 @@ void __attribute__((sysv_abi)) OnGnmDraw(u64, const Core::GuestRegisterSnapshot*
             return;
         }
     } else {
-        const u64 back = Read<u64>(r->rsp) - image_base;
         // Fast range check across all 6 CG::GraphicsContext draw methods (0x21696c0..0x2169b92).
         if (back - method_offsets[0] >= (method_offsets[Methods - 1] + method_sizes[Methods - 1] - method_offsets[0])) {
             if (track_stats) {
@@ -568,16 +935,26 @@ void __attribute__((sysv_abi)) OnGnmDraw(u64, const Core::GuestRegisterSnapshot*
             return;
         }
     }
-    if (FileAndTag(r) && track_stats) {
-        filed.fetch_add(1, std::memory_order_relaxed);
+    // Always restore bypassed dirty bits into ResourceBinder before returning so any subsequent
+    // non-bypassed draw flushes all accumulated changes cleanly.
+    RestoreBypassDirty();
+    if (FileAndTagCmdbuf(buffer) && track_stats) {
+        ++tl_stats.filed;
     }
+}
+
+void __attribute__((sysv_abi)) OnGnmDraw(u64, const Core::GuestRegisterSnapshot* r) {
+    HandleGnmDraw(r->rdi, Read<u64>(r->rsp));
+}
+
+void OnNativeGnmDraw(void* cmdbuf, u64 ret_addr) {
+    HandleGnmDraw(reinterpret_cast<u64>(cmdbuf), ret_addr);
 }
 
 // The pending record filed under a new number, and a NOP naming it written into the command
 // buffer (rdi: libGnm's DrawCommandBuffer) just before the packet libGnm is about to write.
-bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
+bool FileAndTagCmdbuf(u64 buffer) {
     pending.valid = false;
-    const u64 buffer = r->rdi;
     u32* at = reinterpret_cast<u32*>(Read<u64>(buffer + CommandPointer));
     const u64 end = Read<u64>(buffer + CommandEnd);
     if (end < reinterpret_cast<u64>(at + 3)) {
@@ -589,14 +966,21 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
     // The binder has run: the buffer manager knows this draw's constant buffers.
     const u64 manager = pending.context + ContextBufferManager;
     if (pending.compact) {
-        for (u32 i = 0; i < pending.compact_cb_total; ++i) {
-            const u64 cb = pending.compact_cb_ptrs[i];
-            pending.compact_snap.values[pending.compact_cb_pos[i]] =
-                cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+        if (!pending.compact_cbs_resolved) {
+            for (u32 i = 0; i < pending.compact_cb_total; ++i) {
+                const u64 cb = pending.compact_cb_ptrs[i];
+                pending.compact_snap.values[pending.compact_cb_pos[i]] =
+                    cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+            }
         }
         const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
         pending.compact_snap.key = number;
-        BbRenderBoundaryCore::WriteCompactSlot(compact_slots, pending.compact_snap);
+        if (!BbRenderBoundaryCore::WriteCompactSlot(compact_slots, pending.compact_snap)) {
+            if (track_stats) {
+                no_room.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false;
+        }
         at[0] = NopTwoDwords;
         at[1] = TagPayload;
         at[2] = u32(number);
@@ -608,7 +992,7 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
         for (u32 i = 0; i < 14; ++i) {
             if (const u64 cb = pending.constant_buffer[s][i]) {
                 const u64 key = cb + ConstantBufferHandle;
-                if (flat_mode == FlatFill) {
+                if (IsFlatFill()) {
                     pending.record.stage[s].constant_buffer_address[i] =
                         BbRenderBoundaryCore::LookupConstantBufferAddress(manager, key);
                 } else {
@@ -629,12 +1013,12 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
                     }
                     pending.record.stage[s].constant_buffer_address[i] = guest_addr;
                 }
-            } else if (flat_mode == FlatFill) {
+            } else if (IsFlatFill()) {
                 pending.record.stage[s].constant_buffer_address[i] = 0;
             }
         }
     };
-    if (flat_mode == FlatFill) {
+    if (IsFlatFill()) {
         if (pending.record.compute) {
             resolve_stage(0);
         } else {
@@ -675,10 +1059,12 @@ bool FileAndTag(const Core::GuestRegisterSnapshot* r) {
 
 // N2.4: commitCompute (rsi: the context, rdx: the ComputeState): the dispatch's record.
 void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot* r) {
+    RestoreBypassDirty();
+    tl_last_binder = 0;
     if (track_stats) {
         compute_calls.fetch_add(1, std::memory_order_relaxed);
     }
-    if (flat_mode != FlatFill) {
+    if (!IsFlatFill()) {
         StartRecord();
     }
     pending.compact = false;
@@ -705,7 +1091,7 @@ void __attribute__((sysv_abi)) OnGnmDispatch(u64, const Core::GuestRegisterSnaps
         }
         return;
     }
-    if (FileAndTag(r) && track_stats) {
+    if (FileAndTagCmdbuf(r->rdi) && track_stats) {
         dispatches_filed.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -849,23 +1235,22 @@ struct SlotMap {
     std::vector<std::array<u32, 4>> buffer_raw;
     std::vector<bool> buffer_raw_known;
     u64 draws = 0;
-    u64 code_address = 0;
-    bool code_ambiguous = false;
+    std::vector<u64> code_addresses; // many CgShader copies may share one binary hash / Program
     bool has_plan = false;
     bool plan_dirty = true;
 };
 
-void NoteCodeAddress(SlotMap& map, u64 code_address) {
-    if (!code_address || map.code_ambiguous) {
-        return;
+bool NoteCodeAddress(SlotMap& map, u64 code_address) {
+    if (!code_address || map.code_addresses.size() >= 256u) {
+        return false;
     }
-    if (!map.code_address) {
-        map.code_address = code_address;
-        map.plan_dirty = true;
-    } else if (map.code_address != code_address) {
-        map.code_ambiguous = true;
-        map.plan_dirty = true;
+    if (std::find(map.code_addresses.begin(), map.code_addresses.end(), code_address) !=
+        map.code_addresses.end()) {
+        return false;
     }
+    map.code_addresses.push_back(code_address);
+    map.plan_dirty = true;
+    return true;
 }
 struct PairHash {
     std::size_t operator()(const std::pair<const void*, u64>& key) const {
@@ -1375,7 +1760,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
     plan->expected_images = u32(info.images.size());
     plan->expected_samplers = u32(info.samplers.size());
     plan->expected_buffers = u32(info.buffers.size());
-    bool fits_compact = !map.code_ambiguous && map.code_address != 0;
+    bool fits_compact = !map.code_addresses.empty();
 
     for (u32 k = 0; k < info.images.size(); ++k) {
         const auto& bits = map.images[k];
@@ -1509,6 +1894,33 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         plan->cap_samp_count = u8(plan->cap_samp_slots.size());
         plan->cap_cb_count = u8(plan->cap_cb_slots.size());
     }
+    bool all_single = true;
+    for (const PlanOp& op : plan->ops) {
+        if (op.cand_count != 1) {
+            all_single = false;
+            break;
+        }
+    }
+    plan->all_single_cand = all_single;
+    bool has_flatbuf_special = false;
+    for (const auto& b : info.buffers) {
+        if (b.IsSpecial() && b.buffer_type == Shader::BufferType::Flatbuf) {
+            has_flatbuf_special = true;
+            break;
+        }
+    }
+    const bool has_walker = static_cast<bool>(info.srt_info.walker_func);
+    const bool ud_clean = info.ud_mask.mask == 0;
+    const bool readconst_clean = info.readconst_types == Shader::Info::ReadConstType::None;
+    const bool fmask_clean = info.fmasks.empty();
+    plan->safe_to_bypass =
+        plan->fits_compact && has_walker && ud_clean && readconst_clean && fmask_clean && !has_flatbuf_special;
+    if (plan->fits_compact && has_walker && !plan->safe_to_bypass) {
+        if (!ud_clean) bypass_tally.unsafe_ud_mask.fetch_add(1, std::memory_order_relaxed);
+        if (!readconst_clean) bypass_tally.unsafe_readconst.fetch_add(1, std::memory_order_relaxed);
+        if (!fmask_clean) bypass_tally.unsafe_fmask.fetch_add(1, std::memory_order_relaxed);
+        if (has_flatbuf_special) bypass_tally.unsafe_flatbuf.fetch_add(1, std::memory_order_relaxed);
+    }
     return plan;
 }
 
@@ -1524,7 +1936,13 @@ void PublishPlans() {
     Incomplete why;
     std::scoped_lock lock{plans_mutex};
     const std::shared_ptr<const Plans> prev = published_plans;
-    capture->Init(slot_maps.size());
+    std::size_t total_addrs = 0;
+    for (const auto& [key, map] : slot_maps) {
+        if (key.second == 0) {
+            total_addrs += map.code_addresses.size();
+        }
+    }
+    capture->Init(std::max<std::size_t>(slot_maps.size(), total_addrs));
     for (auto& [key, map] : slot_maps) {
         if (key.second != 0 || map.draws < PlanDraws) {
             continue; // vertex attribute maps, or not learnt long enough
@@ -1551,7 +1969,7 @@ void PublishPlans() {
             continue;
         }
         const CompiledPlan* compiled = nullptr;
-        if (prev && (flat_mode == FlatFill || !map.plan_dirty)) {
+        if (prev && (IsFlatFill() || !map.plan_dirty)) {
             const auto existing = prev->find(key.first);
             if (existing != prev->end()) {
                 compiled = existing->second;
@@ -1571,9 +1989,10 @@ void PublishPlans() {
         }
         map.plan_dirty = false;
         plans->emplace(key.first, compiled);
-        if (compiled->fits_compact && !map.code_ambiguous && map.code_address &&
-            !IsCaptureInvalidatedLocked(compiled->capture_id)) {
-            capture->Insert(map.code_address, compiled);
+        if (compiled->fits_compact && !IsCaptureInvalidatedLocked(compiled->capture_id)) {
+            for (const u64 addr : map.code_addresses) {
+                capture->Insert(addr, compiled);
+            }
         }
     }
     incomplete = why;
@@ -1621,7 +2040,7 @@ const CompiledPlan* WorkerPlan(const void* program) {
         return nullptr;
     }
     const auto* prog = static_cast<const Vulkan::Program*>(program);
-    if (flat_mode == FlatFill) {
+    if (IsFlatFill()) {
         if (const void* cached = prog->flat_plan_ptr.load(std::memory_order_acquire)) {
             return static_cast<const CompiledPlan*>(cached);
         }
@@ -1780,14 +2199,22 @@ static_assert(offsetof(AmdGpu::Buffer, num_records) == 8, "PackConstBufferDwords
 // neither tessellated nor geometry-shaded (there the hardware's vertex stage runs the domain shader
 // or the copy shader); -1 for any other, which the walker fills.
 int FillStage(const Record& r, Shader::HwStage stage) {
-    // In FlatFill mode, OnMethod already skips draws with hull, domain, or geometry shaders.
-    if (flat_mode != FlatFill && (r.shader[Hull] || r.shader[Domain] || r.shader[Geometry])) {
+    // In FlatFill/FlatBypass mode, OnMethod already skips draws with hull, domain, or geometry shaders.
+    if (!IsFlatFill() && (r.shader[Hull] || r.shader[Domain] || r.shader[Geometry])) {
         return -1;
     }
     return stage == Shader::HwStage::Vertex ? int(Vertex) : stage == Shader::HwStage::Fragment ? int(Pixel) : -1;
 }
 
 void Report(u64 now) {
+    if (gpu_batch_stages) {
+        flat_tally.stages.fetch_add(gpu_batch_stages, std::memory_order_relaxed);
+        gpu_batch_stages = 0;
+    }
+    if (gpu_batch_filled) {
+        flat_tally.filled.fetch_add(gpu_batch_filled, std::memory_order_relaxed);
+        gpu_batch_filled = 0;
+    }
     if (flat_mode != FlatOff) {
         if (flat_mode == FlatCheck || plans_dirty.load(std::memory_order_relaxed)) {
             PublishPlans();
@@ -1797,7 +2224,7 @@ void Report(u64 now) {
                     "plans %zu (learnt programs without one: an image without a slot %llu, a sampler %llu, a "
                     "buffer %llu, a buffer's V# unknown %llu); on the GPU thread from the draw state %llu, not %llu; "
                     "CB inline checked %llu, differing %llu\n",
-                    flat_mode == FlatFill ? "fill" : "check",
+                    flat_mode == FlatBypass ? "bypass" : flat_mode == FlatFill ? "fill" : "check",
                     static_cast<unsigned long long>(flat_tally.stages.load()),
                     static_cast<unsigned long long>(flat_tally.filled.load()),
                     static_cast<unsigned long long>(flat_tally.no_record.load()),
@@ -1815,6 +2242,41 @@ void Report(u64 now) {
                     static_cast<unsigned long long>(flat_tally.gpu_failed.load()),
                     static_cast<unsigned long long>(cb_lookup_checked.load()),
                     static_cast<unsigned long long>(cb_lookup_differ.load()));
+        if (IsBypassMode()) {
+            const u64 vt = bypass_tally.vs_total.load();
+            const u64 vb = bypass_tally.vs_bypassed.load();
+            const u64 pt = bypass_tally.ps_total.load();
+            const u64 pb = bypass_tally.ps_bypassed.load();
+            const u64 tt = vt + pt;
+            const u64 tb = vb + pb;
+            std::printf("Render boundary: bypass: VS %llu/%llu (%.1f%%, eud_kept %llu), PS %llu/%llu (%.1f%%), "
+                        "total %llu/%llu (%.1f%%); reject VS[unsafe=%llu sig=%llu ring=%llu cmd=%llu ready=%llu emb=%llu] "
+                        "PS[unsafe=%llu sig=%llu ring=%llu cmd=%llu ready=%llu emb=%llu]; "
+                        "unsafe_plans[ud=%llu rc=%llu fmask=%llu flatbuf=%llu]\n",
+                        static_cast<unsigned long long>(vb), static_cast<unsigned long long>(vt),
+                        vt ? (100.0 * double(vb) / double(vt)) : 0.0,
+                        static_cast<unsigned long long>(bypass_tally.vs_eud_kept.load()),
+                        static_cast<unsigned long long>(pb), static_cast<unsigned long long>(pt),
+                        pt ? (100.0 * double(pb) / double(pt)) : 0.0,
+                        static_cast<unsigned long long>(tb), static_cast<unsigned long long>(tt),
+                        tt ? (100.0 * double(tb) / double(tt)) : 0.0,
+                        static_cast<unsigned long long>(bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::UnseenSig)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::RingFull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::NoCmdRoom)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::StageNotReady)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_embedded_cb.load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::UnseenSig)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::RingFull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::NoCmdRoom)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::StageNotReady)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_embedded_cb.load()),
+                        static_cast<unsigned long long>(bypass_tally.unsafe_ud_mask.load()),
+                        static_cast<unsigned long long>(bypass_tally.unsafe_readconst.load()),
+                        static_cast<unsigned long long>(bypass_tally.unsafe_fmask.load()),
+                        static_cast<unsigned long long>(bypass_tally.unsafe_flatbuf.load()));
+        }
     }
     std::printf("Render boundary: compute: commitCompute %llu, dispatches tagged %llu, libGnm dispatches without "
                 "a compute state %llu; dispatch packets %llu, with a record %llu; stages %llu, from the compute "
@@ -1909,8 +2371,18 @@ void WorkerDraw(const void* packet) {
     }
 }
 
+inline void CommitPrevLearnSigs() {
+    for (int s = 0; s < 2; ++s) {
+        if (prev_learn_plan[s] && prev_learn_sig[s]) {
+            prev_learn_plan[s]->AddKnownSig(prev_learn_sig[s]);
+            prev_learn_plan[s] = nullptr;
+            prev_learn_sig[s] = 0;
+        }
+    }
+}
+
 bool WorkerFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
-    if (flat_mode != FlatFill) {
+    if (!IsFlatFill()) {
         return false;
     }
     if (track_stats) {
@@ -1994,6 +2466,19 @@ bool GpuFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
     if (track_stats) {
         flat_tally.gpu_filled.fetch_add(1, std::memory_order_relaxed);
     }
+    if (!gpu_has_compact && plan->fits_compact && s >= 0 && s < StageCount && gpu_record.shader[s]) {
+        // Newly encountered material copy of an already-planned shader binary: add its code_address
+        // to CaptureTable so subsequent draws enter the compact + bypass fast path.
+        auto it = slot_maps.find({program, 0});
+        if (it != slot_maps.end() && NoteCodeAddress(it->second, gpu_record.shader[s])) {
+            plans_dirty.store(true, std::memory_order_release);
+        }
+    }
+    if (IsBypassMode() && gpu_has_compact && (s == 0 || s == 1) && gpu_compact.spec_sig[s] &&
+        !(gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs))) {
+        prev_learn_plan[s] = plan;
+        prev_learn_sig[s] = gpu_compact.spec_sig[s];
+    }
     return true;
 }
 
@@ -2030,6 +2515,7 @@ void WorkerCheckFlat(const void* program, Shader::Info& info, Shader::HwStage st
 // ---- N2.4: compute passes, on the GPU thread (dispatches are prepared there) ----
 
 void ObserveDispatch(const void* packet) {
+    CommitPrevLearnSigs();
     if (track_stats) {
         ++compute_tally.packets;
     }
@@ -2060,7 +2546,20 @@ std::pair<u64, u64> CompareSharps(Shader::Info& info, std::vector<u32>& filled) 
 }
 
 bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
-    if (flat_mode != FlatFill || !info.srt_info.walker_func) {
+    if (!IsFlatFill()) {
+        return false;
+    }
+    if (!info.srt_info.walker_func) {
+        // If a shader address was reused for a program that has no SRT walker, drop the stale
+        // CaptureTable mapping so future draws do not stay bypassed under the old plan.
+        if (gpu_has_compact && stage != Shader::HwStage::Compute) {
+            const int s = stage == Shader::HwStage::Vertex     ? 0
+                          : stage == Shader::HwStage::Fragment ? 1
+                                                               : -1;
+            if (s >= 0 && gpu_compact.plan_id[s]) {
+                InvalidateCaptureIds(0, gpu_compact.plan_id[s]);
+            }
+        }
         return false;
     }
     if (stage == Shader::HwStage::Compute) {
@@ -2095,7 +2594,7 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         return false;
     }
     if (track_stats) {
-        flat_tally.stages.fetch_add(1, std::memory_order_relaxed);
+        ++gpu_batch_stages;
     }
     if (!gpu_has_record) {
         if (track_stats) {
@@ -2129,7 +2628,20 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         return false;
     }
     if (track_stats) {
-        flat_tally.filled.fetch_add(1, std::memory_order_relaxed);
+        ++gpu_batch_filled;
+    }
+    if (!gpu_has_compact && plan->fits_compact && s >= 0 && s < StageCount && gpu_record.shader[s]) {
+        // Newly encountered material copy of an already-planned shader binary: add its code_address
+        // to CaptureTable so subsequent draws enter the compact + bypass fast path.
+        auto it = slot_maps.find({program, 0});
+        if (it != slot_maps.end() && NoteCodeAddress(it->second, gpu_record.shader[s])) {
+            plans_dirty.store(true, std::memory_order_release);
+        }
+    }
+    if (IsBypassMode() && gpu_has_compact && (s == 0 || s == 1) && gpu_compact.spec_sig[s] &&
+        !(gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs))) {
+        prev_learn_plan[s] = plan;
+        prev_learn_sig[s] = gpu_compact.spec_sig[s];
     }
     return true;
 }
@@ -2263,6 +2775,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
 }
 
 void ClearGpuDraw() {
+    CommitPrevLearnSigs();
     gpu_has_record = false;
     gpu_has_compact = false;
 }
@@ -2278,11 +2791,16 @@ void NoteTag(const void* nop) {
 
 void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32 index_offset, bool indirect,
                  const Vulkan::PreparedDraw* prepared, u64 reg_checksum) {
-    if (flat_mode == FlatFill) {
+    CommitPrevLearnSigs();
+    if (IsFlatFill()) {
         if (packet != tag_next) {
             gpu_has_record = false;
             gpu_has_compact = false;
         } else {
+            if (IsBypassMode() && tag_number >= gpu_last_published_consumed + 64u) {
+                gpu_last_published_consumed = tag_number;
+                gpu_consumed_key.store(tag_number, std::memory_order_release);
+            }
             const bool ok = FindCompactOrFull(tag_number, gpu_compact, gpu_record, gpu_has_compact);
             gpu_has_record = ok && (gpu_has_compact ? (gpu_compact.flags & CompactFlagCompute) == 0
                                                     : !gpu_record.compute);
@@ -2296,7 +2814,7 @@ void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32
             LearnPrepared(gpu_record, regs, prepared);
         }
         PublishIfDirty();
-        if (report_stats) {
+        if (report_stats && ((++gpu_report_tick & 4095u) == 0)) {
             const u64 now = NowMs();
             if (now - last_report >= 5000) {
                 Report(now);
@@ -2369,10 +2887,11 @@ void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32
     }
 }
 
-void PatchImage(unsigned char* image, std::uint64_t) {
+void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* env = std::getenv("BB_RENDER_BOUNDARY");
     if (!env || (std::strcmp(env, "observe") != 0 && std::strcmp(env, "mesh") != 0 &&
-                 std::strcmp(env, "flat-check") != 0 && std::strcmp(env, "flat") != 0)) {
+                 std::strcmp(env, "flat-check") != 0 && std::strcmp(env, "flat") != 0 &&
+                 std::strcmp(env, "bypass") != 0)) {
         return;
     }
     const char* census = std::getenv("BB_DRAW_CENSUS");
@@ -2380,10 +2899,15 @@ void PatchImage(unsigned char* image, std::uint64_t) {
         std::printf("Render boundary: not with BB_DRAW_CENSUS=1 (the same hooks)\n");
         return;
     }
-    const bool want_flat_fill = std::strcmp(env, "flat") == 0;
+    const bool want_bypass = std::strcmp(env, "bypass") == 0;
+    const bool want_flat_fill = want_bypass || std::strcmp(env, "flat") == 0;
     const char* rs = std::getenv("BB_RENDER_BOUNDARY_STATS");
     const char* fs = std::getenv("BB_FRAME_STATS");
-    report_stats = (rs && rs[0] && rs[0] != '0') || (fs && fs[0] && fs[0] != '0');
+    if (rs && rs[0]) {
+        report_stats = rs[0] != '0';
+    } else {
+        report_stats = (fs && fs[0] && fs[0] != '0');
+    }
     track_stats = report_stats || !want_flat_fill;
     // Keep compute hooks identical whether BB_RENDER_BOUNDARY_STATS is on or off (print-only flag).
     const bool hook_compute = true;
@@ -2407,12 +2931,28 @@ void PatchImage(unsigned char* image, std::uint64_t) {
         std::printf("Render boundary: no hook at %#llx\n", static_cast<unsigned long long>(offset));
         return false;
     };
-    int installed = 0, wanted = 0;
+    auto fnv1a_range = [&](u64 offset, u64 len) -> u64 {
+        if (offset > size || len > size - offset) {
+            return 0;
+        }
+        u64 h = 0xcbf29ce484222325ull;
+        const u8* p = image + offset;
+        for (u64 i = 0; i < len; ++i) {
+            h = (h ^ p[i]) * 0x100000001b3ull;
+        }
+        return h;
+    };
+    int installed = 0, wanted = 0, native_draws = 0;
     for (u32 m = 0; m < Methods; ++m, ++wanted) {
         installed += install(method_offsets[m], m, OnMethod);
     }
     for (const u64 offset : gnm_offsets) {
-        installed += install(offset, GnmTag, OnGnmDraw);
+        if (runtime_gnm_native_has_draw(offset)) {
+            ++installed;
+            ++native_draws;
+        } else {
+            installed += install(offset, GnmTag, OnGnmDraw);
+        }
         ++wanted;
     }
     if (hook_compute) {
@@ -2423,15 +2963,37 @@ void PatchImage(unsigned char* image, std::uint64_t) {
             ++wanted;
         }
     }
+    bool bypass_active = false;
+    if (want_bypass && installed == wanted) {
+        const u64 vb_hash = fnv1a_range(CommitVertexBuffers, CommitVertexBuffersSize);
+        const u64 cg_hash = fnv1a_range(CommitGraphicsVsPsOffset, CommitGraphicsVsPsSize);
+        if (vb_hash == CommitVertexBuffersFnv1a && cg_hash == CommitGraphicsVsPsFnv1a) {
+            if (Core::InstallGuestCodeHookGprOnly(image + CommitVertexBuffers, std::span<const u8>(r15),
+                                                  CommitVbTag, OnCommitVertexBuffers)) {
+                bypass_active = true;
+            } else {
+                std::printf("Render boundary: bypass hook at commitVertexBuffers failed, falling back to flat\n");
+            }
+        } else {
+            std::printf("Render boundary: bypass hash mismatch (commitVertexBuffers=%#llx, commitGraphics=%#llx), "
+                        "falling back to flat\n",
+                        static_cast<unsigned long long>(vb_hash), static_cast<unsigned long long>(cg_hash));
+        }
+    }
     observing = installed == wanted;
+    if (observing && native_draws > 0) {
+        runtime_gnm_native_set_draw_hook(OnNativeGnmDraw);
+    }
     take_mesh_draws = observing && std::strcmp(env, "mesh") == 0;
-    flat_mode = !observing ? FlatOff : want_flat_fill ? FlatFill
+    flat_mode = !observing ? FlatOff : bypass_active ? FlatBypass : want_flat_fill ? FlatFill
               : std::strcmp(env, "flat-check") == 0 ? FlatCheck : FlatOff;
-    if (flat_mode == FlatFill) {
+    if (IsFlatFill()) {
         compact_slots = new CompactFlatSlot[BbRenderBoundaryCore::CompactSlots]();
     }
-    std::printf("Render boundary: observing draws%s (%d of %d hooks)\n",
-                take_mesh_draws ? ", mesh draws' resources from the draw state" : "", installed, wanted);
+    std::printf("Render boundary: observing draws%s (%d of %d hooks, %d native GNM draws%s)\n",
+                take_mesh_draws ? ", mesh draws' resources from the draw state"
+                                : bypass_active ? ", commitGraphics VS+PS bypass enabled" : "",
+                installed, wanted, native_draws, bypass_active ? ", +1 commitVertexBuffers" : "");
     last_report = NowMs();
 }
 

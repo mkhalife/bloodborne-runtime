@@ -19,6 +19,28 @@ result into a buffer the shader reads.
   `GpuStageFlat`/`LearnGpuStage` run graphics and compute learning/filling directly on the GPU
   thread when `BB_PREP_WORKERS=0`.
 
+- **Bypass mode (`BB_RENDER_BOUNDARY=bypass`) and native libGnm draws:**
+  `CG::ResourceBinder::commitStageResources` (`0x26ce5e0`) is only called by five
+  `SurfaceOps`/viewport helpers (~2% of draws), while all six `CG::GraphicsContext::draw*`
+  methods go through `CG::ResourceBinder::commitGraphics` (`0x26bc320`), which inlines the VS/PS
+  resource loops immediately after `CG::ResourceBinder::commitVertexBuffers` (`0x26cfcf0`).
+  In `BB_RENDER_BOUNDARY=bypass` (opt-in), after FNV-1a verification of `commitVertexBuffers`
+  (`0x26cfcf0`, `0x5d1` B, `0xf3c6cfd45adcfa85`) and `commitGraphics` Branch 2's VS+PS loops
+  (`0x26c03f8`, `0x1c76` B, `0x8b5ed39a8c80e0e6`), `OnMethod` captures the stage's planned
+  resources into `CompactFlatSlot`, and a GPR-only entry hook on `commitVertexBuffers` (keeping
+  both functions recompiled in `bbcpu_recomp`) resolves constant-buffer addresses, checks a
+  GPU-thread-verified specialization signature (`known_sigs[16]`, reading descriptor words
+  directly with no stale pointer cache and including blend/target-mask/paired-VS state), saves
+  and clears the `ResourceBinder` VS/PS dirty masks (`0x18..0x30`, preserving EUD vertex-buffer
+  bit `0x648` when `vs_shader` or `input_layout` changed; `0x1918..0x1930` for PS) so
+  `commitGraphics` jumps past both resource loops, and ORs the saved dirty masks back at the
+  draw call so any subsequent non-bypassed draw flushes cleanly. Many-to-one `CaptureTable`
+  indexing (`SlotMap::code_addresses`) lets material copies sharing a shader binary reuse the
+  same `CompiledPlan`. Hash-verified native emitters for
+  `Gnm::DrawCommandBuffer::{drawIndexAuto, drawIndex, drawIndexOffset}` (`0x10741b0`, `0x1074360`,
+  `0x1074420`; `BB_NATIVE_GNM_DRAW=1` or auto-on under `bypass`) emit the tag NOP and draw packet
+  directly without guest execution or the PA NOP.
+
 With `BB_RENDER_BOUNDARY=flat` and `BB_PREP_WORKERS=0` (1024×720, 40 FPS target, Apple M6),
 94.5% of untessellated vertex and pixel stages that have a walker skip it in Central Yharnam
 (`2,063,417` of `2,182,513`; 91.0% Cleric Beast, 77.8% Living Failures, 76.8% Forbidden Woods in
@@ -29,18 +51,30 @@ stages (including register-only ones) was 92% of draw and 79% of dispatch stages
 
 ## Where it stands
 
-0% for players: the walker runs for everyone, because that mode is a developer switch. In that
-mode the shaders themselves do not change: the same flat buffer is filled another way, and programs
-still learn their slots from the walker. With dead `TrackGfxRegChecksum()` removed, GPR-only
-render-boundary hooks (skipping 672 B snapshots and 1 KiB YMM copies), a 1024-entry hash lookup,
-and a compact 4 MiB L2-resident `CompactFlatSlot[8192]` ring with plan-guided capture and
-`CompiledPlan` POD arrays (cached on `Vulkan::Program`), `BB_RENDER_BOUNDARY=flat` breaks even at
-40 FPS on Apple M6 (`BB_PREP_WORKERS=0`, Central Yharnam `1024×720`, alternating 2-pair A/B:
-`off` 170.7% / 161.5%, mean 166.1%; `flat` 176.0% / 157.0%, mean 166.5%, +0.4 points;
-2,073,160 of 2,192,451 draw stages filled, 94.6%). `flat-check` across two runs verified 42.2M
-sharps (`differing 0`) and 40.8M inline CB lookups (`differing 0`).
+0% for players: the walker runs for everyone, because `flat` and `bypass` are opt-in developer
+switches. In `bypass`, planned VS/PS stages skip both the engine's resource-binding PM4 loops and
+the renderer's SRT walker, while `applyPipelineState`, `OutputMergerState`, `bindVertexPixelShaders`,
+`commitVertexBuffers`, and all non-planned/unmatched stages stay intact on the fallback path.
+Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
+
+- **`flat-check` equivalence (full-record fill only; does not exercise compact capture or dirty-mask bypass):** Central Yharnam (`1,565,014 / 1,761,581` stages filled,
+  16,178,808 sharps / 16,615,230 inline CBs / 800 compute sharps, **0 differing**) and Cleric
+  Beast (`1,429,925 / 1,539,052` stages filled, 15,506,320 sharps / 14,239,843 inline CBs /
+  1,600 compute sharps, **0 differing**), visually clean PNGs, 0 faults.
+- **Alternating 2× Mac A/B (`off` vs `bypass`, Central Yharnam, pre-review measurements):**
+  - `off`: CPU `137.6%` / `148.4%` (mean `143.0%`), GPU `3.252` / `3.638` µs/draw (mean `3.445`),
+    GPU idle `81.82%` / `79.58%` (mean `80.70%`), worst frame `41.2` / `47.3` ms (mean `44.3` ms).
+  - `bypass`: CPU `146.6%` / `139.2%` (mean `142.9%`, no measurable CPU difference across 2 runs),
+    GPU `3.522` / `3.356` µs/draw (mean `3.439`), GPU idle `79.94%` / `80.94%` (mean `80.44%`),
+    worst frame `32.4` / `30.5` ms (mean `31.5` ms).
+  - Bypass hit rate: **99.9%** of planned compact stages (`2,171,772 / 2,174,288` in run 1;
+    `2,532,048 / 2,534,764` in run 2; `94.8%–95.0%` of all walker stages filled from draw state;
+    `82.9%–83.1%` of all GPU walker stages bypassed including warmup and non-method draws). In
+    Cleric Beast: **98.9%** of planned compact stages (`1,224,618 / 1,238,724`; VS `99.9%`, PS
+    `97.8%`), worst frame `31.5` ms vs `63.9` ms (`off`), 0 faults.
 
 ## What is left
 
-Bypassing `CG::ResourceBinder::commitStageResources` for planned stages and removing PM4 command
-decoding so draws come straight from the engine, then enabling the mode by default.
+Removing the remaining PM4 command decoding so draws come straight from the engine (avoiding the
+dual cost of PM4 state submission + `CompactFlatSlot` transfer), then enabling the mode by
+default after unified multi-zone review.

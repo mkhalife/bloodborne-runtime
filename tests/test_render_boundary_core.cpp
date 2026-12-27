@@ -315,19 +315,110 @@ int main() {
     big_b.cap_cb_count = 1;
     assert(!CanPackTwoStages(big_a, big_b)); // 17 > MaxCompactCbSizes
 
-    // CaptureTable lookup + ambiguous code_address guard
+    // CaptureTable lookup + many-to-one code_address + ambiguous code_address guard
     CaptureTable table;
     table.Init(4);
     table.Insert(0x100000, &vs_plan);
+    table.Insert(0x100000, &vs_plan); // same plan re-inserted: remains valid
+    table.Insert(0x100800, &vs_plan); // second material copy of same binary: many-to-one valid
     assert(table.Find(0x100000) == &vs_plan);
+    assert(table.Find(0x100800) == &vs_plan);
     assert(table.Find(0x200000) == nullptr);
-    table.Insert(0x100000, &disagree_plan); // ambiguous -> nullptr sentinel
+    table.Insert(0x100000, &disagree_plan); // different plan at same address -> ambiguous sentinel
     assert(table.Find(0x100000) == nullptr);
+    assert(table.Find(0x100800) == &vs_plan);
 
     // Oversized write rejected cleanly
     CompactFlatSnapshot too_big = snap;
     too_big.values_total = MaxCompactValues + 1;
     assert(!WriteCompactSlot(ring.get(), too_big));
+
+    // Bypass eligibility, known_sigs cache, ring headroom, CompactStageReady, spec_sig roundtrip
+    using BbRenderBoundaryCore::BypassRejectReason;
+    using BbRenderBoundaryCore::CheckStageBypass;
+    using BbRenderBoundaryCore::CompactFlagBypassedPs;
+    using BbRenderBoundaryCore::CompactFlagBypassedVs;
+    using BbRenderBoundaryCore::CompactStageReady;
+    using BbRenderBoundaryCore::DefaultBypassCmdRoomBytes;
+    using BbRenderBoundaryCore::DefaultBypassRingMinFree;
+    using BbRenderBoundaryCore::HasRingHeadroom;
+
+    // spec_sig + bypass flags survive CompactFlatSlot roundtrip
+    CompactFlatSnapshot sig_snap = snap;
+    sig_snap.key = 1234;
+    sig_snap.flags = CompactFlagBypassedVs | CompactFlagBypassedPs;
+    sig_snap.spec_sig[0] = 0x1122334455667789ull;
+    sig_snap.spec_sig[1] = 0x9988776655443321ull;
+    assert(WriteCompactSlot(ring.get(), sig_snap));
+    assert(ReadCompactSlot(ring.get(), 1234, read_out) == CompactReadResult::Hit);
+    assert(read_out.flags == (CompactFlagBypassedVs | CompactFlagBypassedPs));
+    assert(read_out.spec_sig[0] == 0x1122334455667789ull);
+    assert(read_out.spec_sig[1] == 0x9988776655443321ull);
+
+    // Ring headroom guards
+    assert(HasRingHeadroom(100, 100));
+    assert(HasRingHeadroom(100 + CompactSlots - DefaultBypassRingMinFree - 1, 100));
+    assert(!HasRingHeadroom(100 + CompactSlots - DefaultBypassRingMinFree, 100));
+    assert(!HasRingHeadroom(50, 100)); // next < consumed rejected
+
+    // known_sigs cache: insert, lookup, dedup, capacity cap, clear/invalidation
+    vs_plan.safe_to_bypass = true;
+    vs_plan.all_single_cand = true;
+    assert(!vs_plan.HasKnownSig(0));
+    assert(!vs_plan.AddKnownSig(0));
+    assert(!vs_plan.HasKnownSig(0xabc1));
+    assert(vs_plan.AddKnownSig(0xabc1));
+    assert(vs_plan.AddKnownSig(0xabc1)); // dedup
+    assert(vs_plan.HasKnownSig(0xabc1));
+    for (std::uint64_t k = 2; k <= CompiledPlan::MaxKnownSigs; ++k) {
+        assert(vs_plan.AddKnownSig(0xabc0 + k));
+    }
+    assert(!vs_plan.AddKnownSig(0xdeadbeef)); // table full -> falls back cleanly
+    assert(!vs_plan.HasKnownSig(0xdeadbeef));
+    vs_plan.ClearKnownSigs();
+    assert(!vs_plan.HasKnownSig(0xabc1));
+    assert(vs_plan.AddKnownSig(0xabc1));
+
+    // CheckStageBypass: every reject reason + eligible pass
+    assert(CheckStageBypass(nullptr, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::NoPlan);
+    vs_plan.safe_to_bypass = false;
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::UnsafePlan);
+    vs_plan.safe_to_bypass = true;
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0x9999, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::UnseenSig);
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::UnseenSig);
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0xabc1, CompactSlots, 0, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::RingFull);
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes - 1) ==
+           BypassRejectReason::NoCmdRoom);
+    assert(CheckStageBypass(&vs_plan, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::Eligible);
+
+    // Null resource pointer or zero CB address rejects bypass
+    CompactFlatSnapshot null_tex_snap = snap;
+    null_tex_snap.values[0] = 0;
+    assert(!CompactStageReady(vs_plan, null_tex_snap, 0));
+    assert(CheckStageBypass(&vs_plan, null_tex_snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::StageNotReady);
+    CompactFlatSnapshot null_cb_snap = snap;
+    null_cb_snap.values[2] = 0;
+    assert(!CompactStageReady(vs_plan, null_cb_snap, 0));
+
+    // Multi-candidate stage readiness matches FillFromCompact agreement
+    disagree_plan.safe_to_bypass = true;
+    disagree_plan.all_single_cand = false;
+    assert(disagree_plan.AddKnownSig(0xdef1));
+    disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_b);
+    assert(!CompactStageReady(disagree_plan, disagree_snap, 0));
+    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::StageNotReady);
+    disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_a);
+    assert(CompactStageReady(disagree_plan, disagree_snap, 0));
+    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90, DefaultBypassCmdRoomBytes) ==
+           BypassRejectReason::Eligible);
 
     std::puts("render-boundary-core test passed");
     return 0;
