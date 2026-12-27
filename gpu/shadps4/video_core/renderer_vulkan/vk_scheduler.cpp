@@ -1025,15 +1025,32 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         // a wake-up syscall per kick. With few hardware threads (Steam Deck: 8) the spin would
         // take time from guest threads. The others sleep until a new segment reaches them.
         if (spin_us > 0 && active_worker.load(std::memory_order_relaxed) == index) {
+#if defined(__aarch64__)
+            static const u64 spin_ticks = [] {
+                u64 freq = 0;
+                __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+                return (freq * u64{spin_us}) / 1000000ull;
+            }();
+            auto read_ticks = []() noexcept -> u64 {
+                u64 ticks = 0;
+                __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+                return ticks;
+            };
+            const u64 spin_until = read_ticks() + spin_ticks;
+            const auto spin_expired = [&] { return read_ticks() >= spin_until; };
+#else
             const auto spin_until =
                 std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+            const auto spin_expired = [&] {
+                return std::chrono::steady_clock::now() >= spin_until;
+            };
+#endif
             for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
                                 ordered_queued.load(std::memory_order_acquire) == 0;
                  ++spins) {
                 __builtin_ia32_pause();
                 // The clock is read every 256 pauses, not per iteration.
-                if (!(spins & 255) &&
-                    (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
+                if (!(spins & 255) && (stoken.stop_requested() || spin_expired())) {
                     break;
                 }
             }

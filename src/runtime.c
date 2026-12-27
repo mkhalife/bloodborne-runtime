@@ -33,6 +33,13 @@ static _Atomic size_t guards_acquired, guards_released;
 typedef struct { uint64_t stack_canary; int32_t need_libc_internal; } ImportedData;
 static ImportedData *imported_data;
 static _Atomic size_t memory_calls;
+static _Thread_local size_t memory_calls_local;
+static inline void count_memory_call(void) {
+    if (++memory_calls_local >= 4096) {
+        atomic_fetch_add_explicit(&memory_calls, memory_calls_local, memory_order_relaxed);
+        memory_calls_local = 0;
+    }
+}
 static int memory_watch;
 /* Dynamic TLS of linked modules: module IDs 2..7 (1 is the eboot's static TLS). */
 #define TLS_MODULES 8
@@ -119,6 +126,10 @@ void runtime_report(void) {
     runtime_pad_report();
     runtime_savedata_report();
     runtime_file_report();
+    if (memory_calls_local) {
+        atomic_fetch_add_explicit(&memory_calls, memory_calls_local, memory_order_relaxed);
+        memory_calls_local = 0;
+    }
     printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
 }
 static ABI void init_env(void) {
@@ -206,28 +217,28 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
     exit(22);
 }
 static ABI void *guest_memset(void *dst, int value, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    count_memory_call();
     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
     memset(dst, value, size);
     if (memory_watch) bbcpu_watch_write((uintptr_t)dst, size);
     runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    count_memory_call();
     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
     memcpy(dst, src, size);
     if (memory_watch) bbcpu_watch_write((uintptr_t)dst, size);
     runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    count_memory_call();
     runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
     memmove(dst, src, size);
     if (memory_watch) bbcpu_watch_write((uintptr_t)dst, size);
     runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);
+    count_memory_call(); return memcmp(a, b, size);
 }
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
 /* Busy libc calls of the game (recompiled code reaches these without the translator). */
@@ -279,7 +290,7 @@ static ABI uint16_t *guest_wmemcpy(uint16_t *dst, const uint16_t *src, size_t co
     return guest_memcpy(dst, src, count * 2);
 }
 static ABI uint16_t *guest_wmemset(uint16_t *dst, unsigned value, size_t count) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    count_memory_call();
     runtime_memory_prepare_cpu_write((uintptr_t)dst, count * 2);
     for (size_t i = 0; i < count; ++i) dst[i] = (uint16_t)value;
     if (memory_watch) bbcpu_watch_write((uintptr_t)dst, count * 2);
