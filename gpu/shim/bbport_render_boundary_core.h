@@ -298,7 +298,9 @@ struct PlanOp {
 };
 
 struct CompiledPlan {
-    static constexpr std::size_t MaxKnownSigs = 16;
+    static constexpr std::size_t MaxKnownSigs = 128;
+    static constexpr std::size_t KnownSigMask = MaxKnownSigs - 1u;
+    static_assert((MaxKnownSigs & KnownSigMask) == 0u, "MaxKnownSigs must be a power of 2");
 
     std::uint64_t capture_id = 0;
     std::uint32_t flat_bufsize_dw = 0;
@@ -363,18 +365,26 @@ struct CompiledPlan {
         return *this;
     }
 
+    static std::size_t KnownSigSlot(std::uint64_t sig) {
+        std::uint64_t h = sig * 0x9e3779b97f4a7c15ull;
+        h ^= h >> 32;
+        return static_cast<std::size_t>(h) & KnownSigMask;
+    }
+
     bool HasKnownSig(std::uint64_t sig) const {
         if (!sig) {
             return false;
         }
-        for (std::size_t i = 0; i < MaxKnownSigs; ++i) {
-            const std::uint64_t v = known_sigs[i].load(std::memory_order_acquire);
+        std::size_t idx = KnownSigSlot(sig);
+        for (std::size_t step = 0; step < MaxKnownSigs; ++step) {
+            const std::uint64_t v = known_sigs[idx].load(std::memory_order_acquire);
             if (v == sig) {
                 return true;
             }
             if (v == 0) {
                 return false;
             }
+            idx = (idx + 1u) & KnownSigMask;
         }
         return false;
     }
@@ -383,20 +393,22 @@ struct CompiledPlan {
         if (!sig) {
             return false;
         }
-        for (std::size_t i = 0; i < MaxKnownSigs; ++i) {
-            std::uint64_t v = known_sigs[i].load(std::memory_order_acquire);
+        std::size_t idx = KnownSigSlot(sig);
+        for (std::size_t step = 0; step < MaxKnownSigs; ++step) {
+            std::uint64_t v = known_sigs[idx].load(std::memory_order_acquire);
             if (v == sig) {
                 return true;
             }
             if (v == 0) {
-                if (known_sigs[i].compare_exchange_strong(v, sig, std::memory_order_release,
-                                                          std::memory_order_acquire)) {
+                if (known_sigs[idx].compare_exchange_strong(v, sig, std::memory_order_release,
+                                                            std::memory_order_acquire)) {
                     return true;
                 }
                 if (v == sig) {
                     return true;
                 }
             }
+            idx = (idx + 1u) & KnownSigMask;
         }
         return false;
     }
@@ -419,17 +431,39 @@ inline bool HasRingHeadroom(std::uint64_t next_key, std::uint64_t consumed_key,
     return (next_key - consumed_key) < (CompactSlots - min_free);
 }
 
+enum class StageNotReadyReason : std::uint8_t {
+    Ready = 0,
+    PlanMismatch = 1,
+    TexNull = 2,
+    SampNull = 3,
+    CbZero = 4,
+    TexDisagree = 5,
+    SampDisagree = 6,
+    CbDisagree = 7,
+    WritableBuf = 8,
+    Count = 9,
+};
+
 /// Verifies on the game thread (before bypassing PM4 emission) that FillFromCompact is guaranteed
 /// to succeed for `stage_idx` on the GPU thread: every required slot is non-null / non-zero and
 /// every multi-candidate op's candidates agree on their sharp values.
 inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapshot& snap,
-                              int stage_idx) {
+                              int stage_idx, StageNotReadyReason* out_reason = nullptr) {
+    const auto fail = [&](StageNotReadyReason why) {
+        if (out_reason) {
+            *out_reason = why;
+        }
+        return false;
+    };
+    if (out_reason) {
+        *out_reason = StageNotReadyReason::Ready;
+    }
     if (stage_idx < 0 || stage_idx > 1 || !plan.fits_compact ||
         snap.plan_id[stage_idx] != plan.capture_id ||
         snap.tex_count[stage_idx] != plan.cap_tex_count ||
         snap.samp_count[stage_idx] != plan.cap_samp_count ||
         snap.cb_count[stage_idx] != plan.cap_cb_count) {
-        return false;
+        return fail(StageNotReadyReason::PlanMismatch);
     }
     const std::uint32_t tex_base = snap.tex_base[stage_idx];
     const std::uint32_t samp_base = snap.samp_base[stage_idx];
@@ -439,22 +473,22 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         samp_base + plan.cap_samp_count > snap.values_total ||
         cb_base + plan.cap_cb_count > snap.values_total ||
         cb_size_base + plan.cap_cb_count > snap.cb_size_total) {
-        return false;
+        return fail(StageNotReadyReason::PlanMismatch);
     }
     if (plan.all_single_cand) {
         for (std::uint32_t i = 0; i < plan.cap_tex_count; ++i) {
             if (!snap.values[tex_base + i]) {
-                return false;
+                return fail(StageNotReadyReason::TexNull);
             }
         }
         for (std::uint32_t i = 0; i < plan.cap_samp_count; ++i) {
             if (!snap.values[samp_base + i]) {
-                return false;
+                return fail(StageNotReadyReason::SampNull);
             }
         }
         for (std::uint32_t i = 0; i < plan.cap_cb_count; ++i) {
             if (!snap.values[cb_base + i]) {
-                return false;
+                return fail(StageNotReadyReason::CbZero);
             }
         }
         return true;
@@ -463,12 +497,12 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         switch (op.kind) {
         case PlanOpKind::Image: {
             if (op.cand_count == 0) {
-                return false;
+                return fail(StageNotReadyReason::PlanMismatch);
             }
             const std::uint64_t first_obj =
                 snap.values[tex_base + plan.compact_cands[op.cand_offset]];
             if (!first_obj) {
-                return false;
+                return fail(StageNotReadyReason::TexNull);
             }
             if (op.cand_count > 1) {
                 std::uint32_t dwords[8];
@@ -477,13 +511,13 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
                     const std::uint64_t obj =
                         snap.values[tex_base + plan.compact_cands[op.cand_offset + c]];
                     if (!obj) {
-                        return false;
+                        return fail(StageNotReadyReason::TexNull);
                     }
                     if (obj != first_obj) {
                         std::uint32_t other[8];
                         std::memcpy(other, reinterpret_cast<const void*>(obj + 0x10u), sizeof(other));
                         if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
-                            return false;
+                            return fail(StageNotReadyReason::TexDisagree);
                         }
                     }
                 }
@@ -492,12 +526,12 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         }
         case PlanOpKind::Sampler: {
             if (op.cand_count == 0) {
-                return false;
+                return fail(StageNotReadyReason::PlanMismatch);
             }
             const std::uint64_t first_obj =
                 snap.values[samp_base + plan.compact_cands[op.cand_offset]];
             if (!first_obj) {
-                return false;
+                return fail(StageNotReadyReason::SampNull);
             }
             if (op.cand_count > 1) {
                 std::uint32_t dwords[4];
@@ -506,13 +540,13 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
                     const std::uint64_t obj =
                         snap.values[samp_base + plan.compact_cands[op.cand_offset + c]];
                     if (!obj) {
-                        return false;
+                        return fail(StageNotReadyReason::SampNull);
                     }
                     if (obj != first_obj) {
                         std::uint32_t other[4];
                         std::memcpy(other, reinterpret_cast<const void*>(obj), sizeof(other));
                         if (std::memcmp(dwords, other, sizeof(dwords)) != 0) {
-                            return false;
+                            return fail(StageNotReadyReason::SampDisagree);
                         }
                     }
                 }
@@ -521,25 +555,25 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         }
         case PlanOpKind::ConstBuffer: {
             if (op.cand_count == 0) {
-                return false;
+                return fail(StageNotReadyReason::PlanMismatch);
             }
             const std::uint8_t first_idx = plan.compact_cands[op.cand_offset];
             const std::uint64_t addr = snap.values[cb_base + first_idx];
             const std::uint32_t size = snap.cb_sizes[cb_size_base + first_idx];
             if (!addr) {
-                return false;
+                return fail(StageNotReadyReason::CbZero);
             }
             for (std::uint32_t c = 1; c < op.cand_count; ++c) {
                 const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
                 if (snap.values[cb_base + idx] != addr ||
                     snap.cb_sizes[cb_size_base + idx] != size) {
-                    return false;
+                    return fail(StageNotReadyReason::CbDisagree);
                 }
             }
             break;
         }
         case PlanOpKind::WritableBuf:
-            return false;
+            return fail(StageNotReadyReason::WritableBuf);
         }
     }
     return true;
@@ -561,7 +595,11 @@ inline BypassRejectReason CheckStageBypass(const CompiledPlan* plan,
                                            std::uint64_t spec_sig,
                                            std::uint64_t next_key,
                                            std::uint64_t consumed_key,
-                                           std::uint64_t cmdbuf_room_bytes) {
+                                           std::uint64_t cmdbuf_room_bytes,
+                                           StageNotReadyReason* out_ready_reason = nullptr) {
+    if (out_ready_reason) {
+        *out_ready_reason = StageNotReadyReason::Ready;
+    }
     if (!plan) {
         return BypassRejectReason::NoPlan;
     }
@@ -577,7 +615,7 @@ inline BypassRejectReason CheckStageBypass(const CompiledPlan* plan,
     if (cmdbuf_room_bytes < DefaultBypassCmdRoomBytes) {
         return BypassRejectReason::NoCmdRoom;
     }
-    if (!CompactStageReady(*plan, snap, stage_idx)) {
+    if (!CompactStageReady(*plan, snap, stage_idx, out_ready_reason)) {
         return BypassRejectReason::StageNotReady;
     }
     return BypassRejectReason::Eligible;

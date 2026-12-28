@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -361,7 +362,10 @@ int main() {
     assert(!HasRingHeadroom(100 + CompactSlots - DefaultBypassRingMinFree, 100));
     assert(!HasRingHeadroom(50, 100)); // next < consumed rejected
 
-    // known_sigs cache: insert, lookup, dedup, capacity cap, clear/invalidation
+    // known_sigs open-addressed cache: power-of-2 capacity (128), insert, lookup, dedup,
+    // hash collisions, full-table termination, clear/invalidation, and concurrent access.
+    using BbRenderBoundaryCore::StageNotReadyReason;
+    static_assert(CompiledPlan::MaxKnownSigs == 128);
     vs_plan.safe_to_bypass = true;
     vs_plan.all_single_cand = true;
     assert(!vs_plan.HasKnownSig(0));
@@ -373,11 +377,56 @@ int main() {
     for (std::uint64_t k = 2; k <= CompiledPlan::MaxKnownSigs; ++k) {
         assert(vs_plan.AddKnownSig(0xabc0 + k));
     }
-    assert(!vs_plan.AddKnownSig(0xdeadbeef)); // table full -> falls back cleanly
+    for (std::uint64_t k = 1; k <= CompiledPlan::MaxKnownSigs; ++k) {
+        assert(vs_plan.HasKnownSig(0xabc0 + k));
+    }
+    assert(!vs_plan.AddKnownSig(0xdeadbeef)); // table full -> terminates and falls back cleanly
     assert(!vs_plan.HasKnownSig(0xdeadbeef));
     vs_plan.ClearKnownSigs();
     assert(!vs_plan.HasKnownSig(0xabc1));
     assert(vs_plan.AddKnownSig(0xabc1));
+
+    // Forced hash-collision cluster: find keys that map to the same KnownSigSlot.
+    vs_plan.ClearKnownSigs();
+    const std::size_t target_slot = CompiledPlan::KnownSigSlot(0x1001);
+    std::vector<std::uint64_t> colliding;
+    for (std::uint64_t k = 1; colliding.size() < 8 && k < 100000; ++k) {
+        if (CompiledPlan::KnownSigSlot(k) == target_slot) {
+            colliding.push_back(k);
+        }
+    }
+    assert(colliding.size() == 8);
+    for (const std::uint64_t k : colliding) {
+        assert(vs_plan.AddKnownSig(k));
+    }
+    for (const std::uint64_t k : colliding) {
+        assert(vs_plan.HasKnownSig(k));
+        assert(vs_plan.AddKnownSig(k)); // dedup inside collision chain
+    }
+    assert(!vs_plan.HasKnownSig(colliding.back() + 0x99999999ull));
+    vs_plan.ClearKnownSigs();
+
+    // Multi-threaded concurrency sanity: concurrent writers + readers on disjoint/overlapping keys.
+    {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                for (std::uint64_t i = 0; i < 32; ++i) {
+                    const std::uint64_t sig = 0x50000ull + std::uint64_t(t) * 16ull + (i % 24ull);
+                    (void)vs_plan.AddKnownSig(sig);
+                    (void)vs_plan.HasKnownSig(sig);
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        for (std::uint64_t i = 0; i < 16; ++i) {
+            assert(vs_plan.HasKnownSig(0x50000ull + i));
+        }
+        vs_plan.ClearKnownSigs();
+        assert(vs_plan.AddKnownSig(0xabc1));
+    }
 
     // CheckStageBypass: every reject reason + eligible pass
     assert(CheckStageBypass(nullptr, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
@@ -397,28 +446,38 @@ int main() {
     assert(CheckStageBypass(&vs_plan, snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
            BypassRejectReason::Eligible);
 
-    // Null resource pointer or zero CB address rejects bypass
+    // Null resource pointer or zero CB address rejects bypass with exact sub-reason
+    StageNotReadyReason ready_reason = StageNotReadyReason::Ready;
     CompactFlatSnapshot null_tex_snap = snap;
     null_tex_snap.values[0] = 0;
-    assert(!CompactStageReady(vs_plan, null_tex_snap, 0));
-    assert(CheckStageBypass(&vs_plan, null_tex_snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes) ==
-           BypassRejectReason::StageNotReady);
+    assert(!CompactStageReady(vs_plan, null_tex_snap, 0, &ready_reason));
+    assert(ready_reason == StageNotReadyReason::TexNull);
+    assert(CheckStageBypass(&vs_plan, null_tex_snap, 0, 0xabc1, 100, 90, DefaultBypassCmdRoomBytes,
+                            &ready_reason) == BypassRejectReason::StageNotReady);
+    assert(ready_reason == StageNotReadyReason::TexNull);
     CompactFlatSnapshot null_cb_snap = snap;
     null_cb_snap.values[2] = 0;
-    assert(!CompactStageReady(vs_plan, null_cb_snap, 0));
+    assert(!CompactStageReady(vs_plan, null_cb_snap, 0, &ready_reason));
+    assert(ready_reason == StageNotReadyReason::CbZero);
 
     // Multi-candidate stage readiness matches FillFromCompact agreement
     disagree_plan.safe_to_bypass = true;
     disagree_plan.all_single_cand = false;
     assert(disagree_plan.AddKnownSig(0xdef1));
     disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_b);
-    assert(!CompactStageReady(disagree_plan, disagree_snap, 0));
-    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90, DefaultBypassCmdRoomBytes) ==
+    assert(!CompactStageReady(disagree_plan, disagree_snap, 0, &ready_reason));
+    assert(ready_reason == StageNotReadyReason::TexDisagree);
+    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90,
+                            DefaultBypassCmdRoomBytes, &ready_reason) ==
            BypassRejectReason::StageNotReady);
+    assert(ready_reason == StageNotReadyReason::TexDisagree);
     disagree_snap.values[1] = reinterpret_cast<std::uint64_t>(tex_obj_a);
-    assert(CompactStageReady(disagree_plan, disagree_snap, 0));
-    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90, DefaultBypassCmdRoomBytes) ==
+    assert(CompactStageReady(disagree_plan, disagree_snap, 0, &ready_reason));
+    assert(ready_reason == StageNotReadyReason::Ready);
+    assert(CheckStageBypass(&disagree_plan, disagree_snap, 0, 0xdef1, 100, 90,
+                            DefaultBypassCmdRoomBytes, &ready_reason) ==
            BypassRejectReason::Eligible);
+    assert(ready_reason == StageNotReadyReason::Ready);
 
     std::puts("render-boundary-core test passed");
     return 0;

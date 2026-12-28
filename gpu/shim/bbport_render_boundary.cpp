@@ -173,6 +173,7 @@ using BbRenderBoundaryCore::MaxCompactCbSizes;
 using BbRenderBoundaryCore::MaxCompactValues;
 using BbRenderBoundaryCore::PlanOp;
 using BbRenderBoundaryCore::PlanOpKind;
+using BbRenderBoundaryCore::StageNotReadyReason;
 
 struct Pending {
     bool valid;
@@ -230,9 +231,12 @@ std::atomic<bool> plans_dirty{false};
 struct BypassTally {
     std::atomic<u64> vs_total{0}, vs_bypassed{0}, ps_total{0}, ps_bypassed{0};
     std::atomic<u64> vs_reject[7]{}, ps_reject[7]{};
+    std::atomic<u64> vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
+    std::atomic<u64> ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
     std::atomic<u64> vs_embedded_cb{0}, ps_embedded_cb{0}, vs_eud_kept{0};
     std::atomic<u64> unsafe_ud_mask{0}, unsafe_readconst{0}, unsafe_fmask{0}, unsafe_flatbuf{0};
 } bypass_tally;
+bool compute_hooks_installed = false;
 u64 gpu_last_published_consumed = 0;
 u32 gpu_report_tick = 0;
 u64 gpu_batch_stages = 0, gpu_batch_filled = 0;
@@ -653,14 +657,20 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
     if (!pending.valid || !pending.compact || pending.context != context || pending.compact_state != state) {
         return;
     }
-    // Resolve CB addresses now so CompactStageReady can verify non-zero addresses and multi-cand agreement.
-    const u64 manager = context + ContextBufferManager;
-    for (u32 i = 0; i < pending.compact_cb_total; ++i) {
-        const u64 cb = pending.compact_cb_ptrs[i];
-        pending.compact_snap.values[pending.compact_cb_pos[i]] =
-            cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+    const CompiledPlan* vs_plan = pending.compact_plan[0];
+    const CompiledPlan* ps_plan = pending.compact_plan[1];
+    const bool vs_candidate = vs_plan && pending.compact_vs_shader && vs_plan->safe_to_bypass;
+    const bool ps_candidate = ps_plan && pending.compact_ps_shader && ps_plan->safe_to_bypass;
+
+    // Resolve CB addresses now only when at least one stage can actually be bypassed.
+    if (vs_candidate || ps_candidate) {
+        const u64 manager = context + ContextBufferManager;
+        for (u32 i = 0; i < pending.compact_cb_total; ++i) {
+            const u64 cb = pending.compact_cb_ptrs[i];
+            pending.compact_snap.values[pending.compact_cb_pos[i]] =
+                cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
+        }
     }
-    pending.compact_cbs_resolved = true;
 
     const u64 cmdbuf = context + 0x10u;
     const u64 cmd_end = Read<u64>(cmdbuf + CommandEnd);
@@ -669,55 +679,69 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
     const u64 cur_next = next_number.load(std::memory_order_relaxed);
     const u64 cur_consumed = gpu_consumed_key.load(std::memory_order_acquire);
 
-    const u64 vs_code_sig =
-        pending.compact_vs_shader ? Read<u64>(pending.compact_vs_shader + ShaderCode) : 0;
-    const CompiledPlan* vs_plan = pending.compact_plan[0];
-    const CompiledPlan* ps_plan = pending.compact_plan[1];
+    // Key PS RT signature by the paired VS CompiledPlan capture_id (one per VS binary hash) rather
+    // than raw per-material CgShader code_address so identical VS binaries share one PS signature.
+    const u64 paired_vs_sig =
+        vs_plan ? (vs_plan->capture_id ^ 0x5653494400000000ull)
+                : (pending.compact_vs_shader ? Read<u64>(pending.compact_vs_shader + ShaderCode) : 0);
 
     if (vs_plan && pending.compact_vs_shader) {
         if (track_stats) {
             ++tl_stats.vs_total;
         }
-        const u64 sig = ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
-        pending.compact_snap.spec_sig[0] = sig;
-        const bool embedded_cb = Read<u8>(pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
-                                 (Read<u64>(binder + BinderVsUsedSampCb) & 0x80000000ull) != 0;
-        if (embedded_cb) {
+        if (!vs_plan->safe_to_bypass) {
             if (track_stats) {
-                bypass_tally.vs_embedded_cb.fetch_add(1, std::memory_order_relaxed);
+                bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
+                    1, std::memory_order_relaxed);
             }
         } else {
-            const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
-                vs_plan, pending.compact_snap, 0, sig, cur_next, cur_consumed, cmd_room);
-            if (why == BypassRejectReason::Eligible) {
-                u64 d0 = Read<u64>(binder + BinderVsDirtyBase);
-                u64 d1 = Read<u64>(binder + BinderVsDirtyBase + 8u);
-                u64 d2 = Read<u64>(binder + BinderVsDirtyBase + 16u);
-                u64 d3 = Read<u64>(binder + BinderVsDirtyBase + 24u);
-                if (d0 | d1 | d2 | d3) {
-                    pending.saved_vs_dirty[0] = d0;
-                    pending.saved_vs_dirty[1] = d1;
-                    pending.saved_vs_dirty[2] = d2;
-                    pending.saved_vs_dirty[3] = d3;
-                    const u64 zero = 0;
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase), &zero, sizeof(zero));
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 8u), &zero, sizeof(zero));
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 16u), &zero, sizeof(zero));
-                    const u64 kept_ud =
-                        vs_or_layout_changed ? (d3 & Read<u64>(binder + BinderVsEudMask)) : 0ull;
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 24u), &kept_ud, sizeof(kept_ud));
-                    pending.saved_binder = binder;
-                    pending.saved_vs_valid = true;
-                    if (track_stats && kept_ud) {
-                        ++tl_stats.vs_eud_kept;
+            const u64 sig = ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
+            pending.compact_snap.spec_sig[0] = sig;
+            const bool embedded_cb = Read<u8>(pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
+                                     (Read<u64>(binder + BinderVsUsedSampCb) & 0x80000000ull) != 0;
+            if (embedded_cb) {
+                if (track_stats) {
+                    bypass_tally.vs_embedded_cb.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                StageNotReadyReason ready_reason = StageNotReadyReason::Ready;
+                const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
+                    vs_plan, pending.compact_snap, 0, sig, cur_next, cur_consumed, cmd_room,
+                    track_stats ? &ready_reason : nullptr);
+                if (why == BypassRejectReason::Eligible) {
+                    u64 d0 = Read<u64>(binder + BinderVsDirtyBase);
+                    u64 d1 = Read<u64>(binder + BinderVsDirtyBase + 8u);
+                    u64 d2 = Read<u64>(binder + BinderVsDirtyBase + 16u);
+                    u64 d3 = Read<u64>(binder + BinderVsDirtyBase + 24u);
+                    if (d0 | d1 | d2 | d3) {
+                        pending.saved_vs_dirty[0] = d0;
+                        pending.saved_vs_dirty[1] = d1;
+                        pending.saved_vs_dirty[2] = d2;
+                        pending.saved_vs_dirty[3] = d3;
+                        const u64 zero = 0;
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase), &zero, sizeof(zero));
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 8u), &zero, sizeof(zero));
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 16u), &zero, sizeof(zero));
+                        const u64 kept_ud =
+                            vs_or_layout_changed ? (d3 & Read<u64>(binder + BinderVsEudMask)) : 0ull;
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 24u), &kept_ud, sizeof(kept_ud));
+                        pending.saved_binder = binder;
+                        pending.saved_vs_valid = true;
+                        if (track_stats && kept_ud) {
+                            ++tl_stats.vs_eud_kept;
+                        }
+                    }
+                    pending.compact_snap.flags |= CompactFlagBypassedVs;
+                    if (track_stats) {
+                        ++tl_stats.vs_bypassed;
+                    }
+                } else if (track_stats) {
+                    bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+                    if (why == BypassRejectReason::StageNotReady) {
+                        bypass_tally.vs_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
+                            1, std::memory_order_relaxed);
                     }
                 }
-                pending.compact_snap.flags |= CompactFlagBypassedVs;
-                if (track_stats) {
-                    ++tl_stats.vs_bypassed;
-                }
-            } else if (track_stats) {
-                bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -726,44 +750,65 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
         if (track_stats) {
             ++tl_stats.ps_total;
         }
-        const u64 sig = ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, vs_code_sig);
-        pending.compact_snap.spec_sig[1] = sig;
-        const bool embedded_cb = Read<u8>(pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
-                                 (Read<u64>(binder + BinderPsUsedSampCb) & 0x80000000ull) != 0;
-        if (embedded_cb) {
+        if (!ps_plan->safe_to_bypass) {
             if (track_stats) {
-                bypass_tally.ps_embedded_cb.fetch_add(1, std::memory_order_relaxed);
+                bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
+                    1, std::memory_order_relaxed);
             }
         } else {
-            const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
-                ps_plan, pending.compact_snap, 1, sig, cur_next, cur_consumed, cmd_room);
-            if (why == BypassRejectReason::Eligible) {
-                u64 d0 = Read<u64>(binder + BinderPsDirtyBase);
-                u64 d1 = Read<u64>(binder + BinderPsDirtyBase + 8u);
-                u64 d2 = Read<u64>(binder + BinderPsDirtyBase + 16u);
-                u64 d3 = Read<u64>(binder + BinderPsDirtyBase + 24u);
-                if (d0 | d1 | d2 | d3) {
-                    pending.saved_ps_dirty[0] = d0;
-                    pending.saved_ps_dirty[1] = d1;
-                    pending.saved_ps_dirty[2] = d2;
-                    pending.saved_ps_dirty[3] = d3;
-                    const u64 zero = 0;
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase), &zero, sizeof(zero));
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 8u), &zero, sizeof(zero));
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 16u), &zero, sizeof(zero));
-                    std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 24u), &zero, sizeof(zero));
-                    pending.saved_binder = binder;
-                    pending.saved_ps_valid = true;
-                }
-                pending.compact_snap.flags |= CompactFlagBypassedPs;
+            const u64 sig = ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, paired_vs_sig);
+            pending.compact_snap.spec_sig[1] = sig;
+            const bool embedded_cb = Read<u8>(pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
+                                     (Read<u64>(binder + BinderPsUsedSampCb) & 0x80000000ull) != 0;
+            if (embedded_cb) {
                 if (track_stats) {
-                    ++tl_stats.ps_bypassed;
+                    bypass_tally.ps_embedded_cb.fetch_add(1, std::memory_order_relaxed);
                 }
-            } else if (track_stats) {
-                bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+            } else {
+                StageNotReadyReason ready_reason = StageNotReadyReason::Ready;
+                const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
+                    ps_plan, pending.compact_snap, 1, sig, cur_next, cur_consumed, cmd_room,
+                    track_stats ? &ready_reason : nullptr);
+                if (why == BypassRejectReason::Eligible) {
+                    u64 d0 = Read<u64>(binder + BinderPsDirtyBase);
+                    u64 d1 = Read<u64>(binder + BinderPsDirtyBase + 8u);
+                    u64 d2 = Read<u64>(binder + BinderPsDirtyBase + 16u);
+                    u64 d3 = Read<u64>(binder + BinderPsDirtyBase + 24u);
+                    if (d0 | d1 | d2 | d3) {
+                        pending.saved_ps_dirty[0] = d0;
+                        pending.saved_ps_dirty[1] = d1;
+                        pending.saved_ps_dirty[2] = d2;
+                        pending.saved_ps_dirty[3] = d3;
+                        const u64 zero = 0;
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase), &zero, sizeof(zero));
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 8u), &zero, sizeof(zero));
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 16u), &zero, sizeof(zero));
+                        std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 24u), &zero, sizeof(zero));
+                        pending.saved_binder = binder;
+                        pending.saved_ps_valid = true;
+                    }
+                    pending.compact_snap.flags |= CompactFlagBypassedPs;
+                    if (track_stats) {
+                        ++tl_stats.ps_bypassed;
+                    }
+                } else if (track_stats) {
+                    bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+                    if (why == BypassRejectReason::StageNotReady) {
+                        bypass_tally.ps_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
             }
         }
     }
+
+    // Re-resolve CB addresses in FileAndTagCmdbuf after commitGraphics whenever any present stage
+    // ran its normal binding loop (e.g. a CB address was not yet registered in BufferManager).
+    const bool all_bypassed =
+        (vs_candidate || ps_candidate) &&
+        (!vs_plan || (pending.compact_snap.flags & CompactFlagBypassedVs) != 0) &&
+        (!ps_plan || (pending.compact_snap.flags & CompactFlagBypassedPs) != 0);
+    pending.compact_cbs_resolved = all_bypassed;
 }
 
 void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapshot* r) {
@@ -2276,6 +2321,26 @@ void Report(u64 now) {
                         static_cast<unsigned long long>(bypass_tally.unsafe_readconst.load()),
                         static_cast<unsigned long long>(bypass_tally.unsafe_fmask.load()),
                         static_cast<unsigned long long>(bypass_tally.unsafe_flatbuf.load()));
+            std::printf("Render boundary: bypass not_ready VS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
+                        "tdiff=%llu sdiff=%llu cbdiff=%llu rw=%llu] "
+                        "PS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
+                        "tdiff=%llu sdiff=%llu cbdiff=%llu rw=%llu]\n",
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::PlanMismatch)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexNull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampNull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbZero)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::WritableBuf)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::PlanMismatch)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexNull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampNull)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbZero)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbDisagree)].load()),
+                        static_cast<unsigned long long>(bypass_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::WritableBuf)].load()));
         }
     }
     std::printf("Render boundary: compute: commitCompute %llu, dispatches tagged %llu, libGnm dispatches without "
@@ -2518,6 +2583,10 @@ void ObserveDispatch(const void* packet) {
     CommitPrevLearnSigs();
     if (track_stats) {
         ++compute_tally.packets;
+    }
+    if (!compute_hooks_installed) {
+        gpu_compute_has_record = false;
+        return;
     }
     gpu_compute_has_record = packet == tag_next && Find(tag_number, gpu_compute_record) && gpu_compute_record.compute;
     if (track_stats) {
@@ -2910,7 +2979,10 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     }
     track_stats = report_stats || !want_flat_fill;
     // Keep compute hooks identical whether BB_RENDER_BOUNDARY_STATS is on or off (print-only flag).
-    const bool hook_compute = true;
+    // In flat/bypass modes, skip the 3 compute hooks by default to avoid trampoline overhead on
+    // direct SurfaceOps dispatches (they keep the walker path); BB_RENDER_BOUNDARY_COMPUTE=1 enables them.
+    const char* compute_env = std::getenv("BB_RENDER_BOUNDARY_COMPUTE");
+    const bool hook_compute = !want_flat_fill || (compute_env && compute_env[0] == '1');
 
     image_base = reinterpret_cast<u64>(image);
     slots = new Slot[Slots]();
@@ -2956,12 +3028,16 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         ++wanted;
     }
     if (hook_compute) {
+        const int before = installed;
         installed += install(CommitCompute, ComputeTag, OnCompute);
         ++wanted;
         for (const u64 offset : gnm_dispatch_offsets) {
             installed += install(offset, GnmDispatchTag, OnGnmDispatch);
             ++wanted;
         }
+        compute_hooks_installed = (installed - before) == (1 + int(std::size(gnm_dispatch_offsets)));
+    } else {
+        compute_hooks_installed = false;
     }
     bool bypass_active = false;
     if (want_bypass && installed == wanted) {

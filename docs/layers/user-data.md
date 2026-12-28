@@ -29,8 +29,8 @@ result into a buffer the shader reads.
   (`0x26c03f8`, `0x1c76` B, `0x8b5ed39a8c80e0e6`), `OnMethod` captures the stage's planned
   resources into `CompactFlatSlot`, and a GPR-only entry hook on `commitVertexBuffers` (keeping
   both functions recompiled in `bbcpu_recomp`) resolves constant-buffer addresses, checks a
-  GPU-thread-verified specialization signature (`known_sigs[16]`, reading descriptor words
-  directly with no stale pointer cache and including blend/target-mask/paired-VS state), saves
+  GPU-thread-verified specialization signature (`known_sigs[128]` open-addressed table, reading descriptor words
+  directly with no stale pointer cache and including blend/target-mask/paired-VS `capture_id` state), saves
   and clears the `ResourceBinder` VS/PS dirty masks (`0x18..0x30`, preserving EUD vertex-buffer
   bit `0x648` when `vs_shader` or `input_layout` changed; `0x1918..0x1930` for PS) so
   `commitGraphics` jumps past both resource loops, and ORs the saved dirty masks back at the
@@ -45,7 +45,8 @@ With `BB_RENDER_BOUNDARY=flat` and `BB_PREP_WORKERS=0` (1024×720, 40 FPS target
 94.5% of untessellated vertex and pixel stages that have a walker skip it in Central Yharnam
 (`2,063,417` of `2,182,513`; 91.0% Cleric Beast, 77.8% Living Failures, 76.8% Forbidden Woods in
 `flat-check`). `flat-check` matches 49.0M sharps across those four zones with 0 differences.
-Compute dispatches in the Central Yharnam run filled 735 of 2,641 recorded stages (another
+Compute dispatches in the Central Yharnam run (with `BB_RENDER_BOUNDARY_COMPUTE=1`, since compute
+hooks are off by default under `flat`/`bypass`) filled 735 of 2,641 recorded stages (another
 22,072 table-walking stages had no compute-state record). The earlier M3 Pro figure across all
 stages (including register-only ones) was 92% of draw and 79% of dispatch stages.
 

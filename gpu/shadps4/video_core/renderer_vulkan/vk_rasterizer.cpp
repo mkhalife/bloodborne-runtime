@@ -4089,14 +4089,31 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             const u64 generation = texture_cache.RegistryGeneration();
-            image_id = texture_cache.FindImage(desc);
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                generation == texture_cache.RegistryGeneration() &&
-                desc_entry.pinned != bind_epoch) {
-                desc_entry.found_generation = generation;
-                desc_entry.found_id = image_id;
-                desc_entry.found_desc = desc;
-                desc_entry.view_memo = {};
+                !image_desc.is_written && BbTexLayer::NativeEnabled()) {
+                if (const auto hit = texture_cache.TryFindSentinelTexture(desc); hit.image_id) {
+                    image_id = hit.image_id;
+                    if (generation == texture_cache.RegistryGeneration() &&
+                        desc_entry.pinned != bind_epoch) {
+                        desc_entry.found_generation = generation;
+                        desc_entry.found_id = hit.image_id;
+                        desc_entry.found_desc = desc;
+                        desc_entry.view_memo = {hit.image_id, hit.backing, hit.view_id};
+                        desc_entry.pinned = bind_epoch;
+                        image_binding_entries.back() = &desc_entry;
+                    }
+                }
+            }
+            if (!image_id) {
+                image_id = texture_cache.FindImage(desc);
+                if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+                    generation == texture_cache.RegistryGeneration() &&
+                    desc_entry.pinned != bind_epoch) {
+                    desc_entry.found_generation = generation;
+                    desc_entry.found_id = image_id;
+                    desc_entry.found_desc = desc;
+                    desc_entry.view_memo = {};
+                }
             }
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {

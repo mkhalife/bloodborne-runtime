@@ -125,6 +125,18 @@ public:
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
+    /// bbport (Layer 1 x Layer 5): O(1) direct fast path for exact-match SRV views of
+    /// engine_native SentinelArena images (never overlap, never GPU-written, never alias RAM).
+    /// Returns a populated SentinelHit without running PageTable / LookupCovering / overlap
+    /// checks; returns an empty SentinelHit on miss or view-parameter mismatch so the caller
+    /// falls through cleanly to FindImage + FindTexture.
+    struct SentinelHit {
+        ImageId image_id{};
+        ImageViewId view_id{};
+        const void* backing = nullptr;
+    };
+    [[nodiscard]] SentinelHit TryFindSentinelTexture(const ImageDesc& desc);
+
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 
@@ -461,6 +473,24 @@ private:
         int view_slice = -1;
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
+    // bbport (Layer 1 x Layer 5): O(1) map keyed by SentinelArena base VA (guarded by `mutex`).
+    // Invalidated deterministically in DeleteImage (called by DrainEngineReleasedImages /
+    // FreeImage) before BbTexLayer::ReleaseNativeTexture returns the sentinel VA to the arena.
+    struct SentinelFastEntry {
+        ImageId image_id{};
+        u64 image_uid = 0;
+        ImageViewId view_id{};
+        const void* view_backing = nullptr;
+        u32 guest_size = 0;
+        Extent3D extent{};
+        Backend::Format format = Backend::Format::Undefined;
+        AmdGpu::ImageType type{};
+        SubresourceExtent resources{};
+        ImageViewInfo view_info{};
+        bool has_view = false;
+    };
+    tsl::robin_map<VAddr, SentinelFastEntry> sentinel_fast_map;
+    std::atomic<u64> sentinel_pending_views{0};
     std::atomic<u64> registry_generation{0};
     struct DeferredEngineRelease {
         u64 gpu_addr = 0;

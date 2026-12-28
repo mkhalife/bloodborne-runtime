@@ -726,11 +726,68 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+TextureCache::SentinelHit TextureCache::TryFindSentinelTexture(const ImageDesc& desc) {
+    const auto& info = desc.info;
+    if (desc.type != BindingType::Texture || !BbTexLayer::NativeEnabled() ||
+        !BbTexLayer::IsSentinelAddr(info.guest_address)) {
+        return {};
+    }
+    std::scoped_lock lock{mutex};
+    const auto it = sentinel_fast_map.find(info.guest_address);
+    if (it == sentinel_fast_map.end() || !it->second.has_view) {
+        return {};
+    }
+    const auto& entry = it->second;
+    if (!slot_images.is_allocated(entry.image_id)) {
+        return {};
+    }
+    Image& image = slot_images[entry.image_id];
+    if (image.image_uid != entry.image_uid || !image.engine_native ||
+        False(image.flags & ImageFlagBits::Registered) ||
+        image.info.guest_address != info.guest_address || image.binding.needs_rebind ||
+        image.depth_id || True(image.flags & ImageFlagBits::Dirty)) {
+        return {};
+    }
+    // Exact SRV descriptor match; subset mips/layers or reinterpreted formats fall through.
+    if (entry.guest_size != info.guest_size || entry.extent != info.size ||
+        entry.format != info.pixel_format || entry.type != info.type ||
+        entry.resources != info.resources || entry.view_info != desc.view_info ||
+        entry.view_backing != image.backing || !slot_image_views.is_allocated(entry.view_id)) {
+        return {};
+    }
+    image.tick_accessed_last = device.CurrentTick();
+    TouchImage(image);
+    return {entry.image_id, entry.view_id, entry.view_backing};
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
     std::scoped_lock lock{mutex};
+
+    const bool is_sentinel =
+        BbTexLayer::NativeEnabled() && BbTexLayer::IsSentinelAddr(info.guest_address);
+    if (is_sentinel && desc.type == BindingType::Texture) {
+        if (const auto it = sentinel_fast_map.find(info.guest_address);
+            it != sentinel_fast_map.end()) {
+            const auto& entry = it->second;
+            if (slot_images.is_allocated(entry.image_id)) {
+                Image& image = slot_images[entry.image_id];
+                if (image.image_uid == entry.image_uid && image.engine_native &&
+                    True(image.flags & ImageFlagBits::Registered) &&
+                    image.info.guest_address == info.guest_address &&
+                    entry.guest_size == info.guest_size && entry.extent == info.size &&
+                    entry.format == info.pixel_format && entry.type == info.type &&
+                    entry.resources == info.resources && entry.view_info == desc.view_info &&
+                    (!exact_fmt || info.pixel_format == image.info.pixel_format)) {
+                    image.tick_accessed_last = device.CurrentTick();
+                    TouchImage(image);
+                    return entry.image_id;
+                }
+            }
+        }
+    }
 
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
@@ -802,8 +859,6 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
-    const bool is_sentinel =
-        BbTexLayer::NativeEnabled() && BbTexLayer::IsSentinelAddr(info.guest_address);
     if (!image_id && is_sentinel) {
         // Resolve subset mip/layer views directly onto the single adopted native image.
         for (const auto& cache_id : image_ids) {
@@ -905,6 +960,29 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
 
     Image& image = slot_images[image_id];
+    if (is_sentinel && desc.type == BindingType::Texture && image.engine_native) {
+        const auto it = sentinel_fast_map.find(info.guest_address);
+        const bool preserve_primary =
+            it != sentinel_fast_map.end() && it->second.has_view &&
+            it->second.image_id == image_id && it->second.image_uid == image.image_uid;
+        if (!preserve_primary) {
+            const bool had_pending = it != sentinel_fast_map.end() && !it->second.has_view;
+            sentinel_fast_map[info.guest_address] = SentinelFastEntry{
+                .image_id = image_id,
+                .image_uid = image.image_uid,
+                .guest_size = info.guest_size,
+                .extent = info.size,
+                .format = info.pixel_format,
+                .type = info.type,
+                .resources = info.resources,
+                .view_info = desc.view_info,
+                .has_view = false,
+            };
+            if (!had_pending) {
+                sentinel_pending_views.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
     CheckEngineImmutableStale(image_id, image);
     image.tick_accessed_last = device.CurrentTick();
     TouchImage(image);
@@ -990,13 +1068,49 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
         ImageView& view = image.FindView(desc.view_info);
         const auto& ids = image.backing->image_view_ids;
         const u32 last = image.backing->last_view;
+        const ImageViewId view_id =
+            last < ids.size() && &slot_image_views[ids[last]] == &view ? ids[last] : ids.back();
         memo->image_id = image_id;
         memo->backing = image.backing;
-        memo->view_id = last < ids.size() && &slot_image_views[ids[last]] == &view ? ids[last]
-                                                                                    : ids.back();
+        memo->view_id = view_id;
+        if (sentinel_pending_views.load(std::memory_order_acquire) != 0 &&
+            desc.type == BindingType::Texture && image.engine_native &&
+            BbTexLayer::NativeEnabled() && image.IsTracked() && !image.binding.needs_rebind &&
+            !image.depth_id && False(image.flags & ImageFlagBits::Dirty)) {
+            std::scoped_lock lock{mutex};
+            if (const auto it = sentinel_fast_map.find(image.info.guest_address);
+                it != sentinel_fast_map.end() && !it->second.has_view &&
+                it->second.image_id == image_id && it->second.image_uid == image.image_uid &&
+                it->second.view_info == desc.view_info) {
+                it.value().view_id = view_id;
+                it.value().view_backing = image.backing;
+                it.value().has_view = true;
+                sentinel_pending_views.fetch_sub(1, std::memory_order_release);
+            }
+        }
         return view;
     }
-    return image.FindView(desc.view_info);
+    ImageView& view = image.FindView(desc.view_info);
+    if (sentinel_pending_views.load(std::memory_order_acquire) != 0 &&
+        desc.type == BindingType::Texture && image.engine_native &&
+        BbTexLayer::NativeEnabled() && image.IsTracked() && !image.binding.needs_rebind &&
+        !image.depth_id && False(image.flags & ImageFlagBits::Dirty)) {
+        const auto& ids = image.backing->image_view_ids;
+        const u32 last = image.backing->last_view;
+        const ImageViewId view_id =
+            last < ids.size() && &slot_image_views[ids[last]] == &view ? ids[last] : ids.back();
+        std::scoped_lock lock{mutex};
+        if (const auto it = sentinel_fast_map.find(image.info.guest_address);
+            it != sentinel_fast_map.end() && !it->second.has_view &&
+            it->second.image_id == image_id && it->second.image_uid == image.image_uid &&
+            it->second.view_info == desc.view_info) {
+            it.value().view_id = view_id;
+            it.value().view_backing = image.backing;
+            it.value().has_view = true;
+            sentinel_pending_views.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    return view;
 }
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
@@ -1919,6 +2033,16 @@ void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
+
+    if (image.engine_native) {
+        if (const auto it = sentinel_fast_map.find(image.info.guest_address);
+            it != sentinel_fast_map.end() && it->second.image_id == image_id) {
+            if (!it->second.has_view) {
+                sentinel_pending_views.fetch_sub(1, std::memory_order_release);
+            }
+            sentinel_fast_map.erase(it);
+        }
+    }
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
