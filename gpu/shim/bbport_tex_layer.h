@@ -104,6 +104,9 @@ std::uint64_t ReleaseEpoch() noexcept;
 /// Lock-free check for queued engine releases.
 bool HasPendingReleases() noexcept;
 
+/// Lock-free count of queued engine releases.
+std::size_t PendingReleaseCount() noexcept;
+
 /// Moves up to `max_count` pending releases into `out`.
 std::size_t DrainPendingReleases(std::vector<BbTexLayerCore::PendingRelease>& out,
                                  std::size_t max_count);
@@ -119,7 +122,7 @@ void NoteCpuWriteOnImmutable(bool still_live, std::uint64_t addr, std::uint64_t 
                              std::uint32_t fmt, std::uint32_t tile);
 void NoteGpuWriteOnImmutable(const char* kind, std::uint64_t addr, std::uint64_t size,
                              std::uint8_t bind_flags, std::uint8_t dim);
-void NotePromptRelease(std::uint64_t guest_bytes);
+void NotePromptRelease(std::uint64_t guest_bytes, bool immutable = true);
 void NoteWatcherSkipped();
 void NoteStaleGenDetected();
 

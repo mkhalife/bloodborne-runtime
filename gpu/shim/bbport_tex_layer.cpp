@@ -111,6 +111,8 @@ struct Telemetry {
     std::atomic<u64> gpu_writes_immutable{0};
     std::atomic<u64> prompt_releases{0};
     std::atomic<u64> prompt_release_bytes{0};
+    std::atomic<u64> non_imm_prompt_releases{0};
+    std::atomic<u64> non_imm_prompt_release_bytes{0};
     std::atomic<u64> watchers_skipped{0};
     std::atomic<u64> stale_gen_detected{0};
     std::atomic<u64> srv_null_or_non_tex{0};
@@ -636,6 +638,10 @@ bool HasPendingReleases() noexcept {
     return Active() && g_registry.HasPendingReleases();
 }
 
+std::size_t PendingReleaseCount() noexcept {
+    return Active() ? g_registry.PendingCount() : 0;
+}
+
 std::size_t DrainPendingReleases(std::vector<BbTexLayerCore::PendingRelease>& out,
                                  std::size_t max_count) {
     if (!Active()) {
@@ -707,9 +713,13 @@ void NoteGpuWriteOnImmutable(const char* kind, u64 addr, u64 size, u8 bind_flags
     }
 }
 
-void NotePromptRelease(u64 guest_bytes) {
+void NotePromptRelease(u64 guest_bytes, bool immutable) {
     g_tel.prompt_releases.fetch_add(1, std::memory_order_relaxed);
     g_tel.prompt_release_bytes.fetch_add(guest_bytes, std::memory_order_relaxed);
+    if (!immutable) {
+        g_tel.non_imm_prompt_releases.fetch_add(1, std::memory_order_relaxed);
+        g_tel.non_imm_prompt_release_bytes.fetch_add(guest_bytes, std::memory_order_relaxed);
+    }
 }
 
 void NoteWatcherSkipped() {
@@ -766,7 +776,8 @@ void MaybeReport() {
         "cpu_w_live=%llu cpu_w_after=%llu gpu_w_imm=%llu | "
         "skip_watch=%llu prompt_rel=%llu (%.1f MiB) stale=%llu pend_drop=%llu | "
         "imm_tile[1m/>1m] lin=%llu(%.1fM)/%llu(%.1fM) t1d=%llu(%.1fM)/%llu(%.1fM) "
-        "t2d=%llu(%.1fM)/%llu(%.1fM) oth=%llu(%.1fM)/%llu(%.1fM)%s\n",
+        "t2d=%llu(%.1fM)/%llu(%.1fM) oth=%llu(%.1fM)/%llu(%.1fM)%s "
+        "| non_imm_rel=%llu (%.1f MiB) pend=%llu\n",
         (unsigned long long)st.live_dev_tex, (unsigned long long)st.live_immutable,
         double(st.live_immutable_bytes) / (1024.0 * 1024.0),
         double(st.live_bytes) / (1024.0 * 1024.0),
@@ -809,7 +820,11 @@ void MaybeReport() {
                 (unsigned long long)g_tel.native_gpu_writes.load(std::memory_order_relaxed),
                 (unsigned long long)g_arena.LiveCount());
             return nbuf;
-        }());
+        }(),
+        (unsigned long long)g_tel.non_imm_prompt_releases.load(std::memory_order_relaxed),
+        double(g_tel.non_imm_prompt_release_bytes.load(std::memory_order_relaxed)) /
+            (1024.0 * 1024.0),
+        (unsigned long long)st.pending_count);
 }
 
 } // namespace BbTexLayer

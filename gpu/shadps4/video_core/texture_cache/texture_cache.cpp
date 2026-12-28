@@ -37,7 +37,6 @@ namespace {
 void ClearEngineImmutable(Image& image) {
     if (True(image.flags & ImageFlagBits::EngineImmutable)) {
         image.flags &= ~ImageFlagBits::EngineImmutable;
-        image.engine_tex_gen = 0;
         BbTexLayer::NoteImmutableCleared(image.info.guest_size);
     }
 }
@@ -1878,8 +1877,7 @@ void TextureCache::CheckEngineImmutableStale(ImageId image_id, Image& image) {
     if (image.engine_native) {
         return;
     }
-    if (!BbTexLayer::Active() || False(image.flags & ImageFlagBits::EngineImmutable) ||
-        image.engine_tex_gen == 0) {
+    if (!BbTexLayer::Active() || image.engine_tex_gen == 0) {
         return;
     }
     const u64 epoch = BbTexLayer::ReleaseEpoch();
@@ -1888,11 +1886,15 @@ void TextureCache::CheckEngineImmutableStale(ImageId image_id, Image& image) {
     }
     image.engine_check_epoch = epoch;
     const auto cur = BbTexLayer::LookupCovering(image.info.guest_address, image.info.guest_size);
-    if (!cur.found || !cur.immutable || cur.gen != image.engine_tex_gen) {
+    const bool same = cur.found && cur.gen == image.engine_tex_gen;
+    if (True(image.flags & ImageFlagBits::EngineImmutable) && (!same || !cur.immutable)) {
         BbTexLayer::NoteStaleGenDetected();
         UntrackImage(image_id);
         ClearEngineImmutable(image);
         image.flags |= ImageFlagBits::CpuDirty;
+    }
+    if (!same) {
+        image.engine_tex_gen = cur.found ? cur.gen : 0;
     }
 }
 
@@ -1924,88 +1926,137 @@ void TextureCache::DrainEngineReleasedImages() {
     if (!BbTexLayer::Active()) {
         return;
     }
-    if (!BbTexLayer::HasPendingReleases() && deferred_engine_releases.empty()) {
+    if (!BbTexLayer::HasPendingReleases() && deferred_engine_releases.empty() &&
+        deferred_non_sentinel_releases.empty()) {
         return;
     }
+    static constexpr std::size_t kNormalPopBatch = 64;
+    static constexpr std::size_t kBurstPopBatch = 512;
+    static constexpr std::size_t kNormalFreeBudget = 32;
+    static constexpr std::size_t kBurstFreeBudget = 256;
+    static constexpr std::size_t kMaxNonSentinelDeferred = 4096;
+
     std::scoped_lock lock{mutex};
+    const bool backlog = BbTexLayer::PendingReleaseCount() > kNormalPopBatch ||
+                         deferred_engine_releases.size() > kNormalPopBatch ||
+                         deferred_non_sentinel_releases.size() > kNormalPopBatch;
+    const std::size_t pop_limit = backlog ? kBurstPopBatch : kNormalPopBatch;
+    const std::size_t free_budget = backlog ? kBurstFreeBudget : kNormalFreeBudget;
+
     std::vector<BbTexLayerCore::PendingRelease> batch;
-    batch.reserve(64);
-    BbTexLayer::DrainPendingReleases(batch, 64);
+    batch.reserve(pop_limit);
+    BbTexLayer::DrainPendingReleases(batch, pop_limit);
+    const u64 seen_tick = device.CurrentTick();
     for (const auto& rel : batch) {
-        if (!rel.immutable || rel.gpu_addr == 0 || rel.size == 0) {
+        if (rel.gpu_addr == 0 || rel.size == 0) {
             continue;
         }
-        if (deferred_engine_releases.size() >= 512 &&
-            !BbTexLayer::IsSentinelAddr(rel.gpu_addr)) {
-            if (!BbTexLayer::IsSentinelAddr(deferred_engine_releases.front().gpu_addr)) {
-                deferred_engine_releases.pop_front();
-            } else {
+        const DeferredEngineRelease entry{
+            .gpu_addr = rel.gpu_addr,
+            .gen = rel.gen,
+            .seen_tick = seen_tick,
+            .size = rel.size,
+            .immutable = rel.immutable,
+        };
+        if (BbTexLayer::IsSentinelAddr(rel.gpu_addr)) {
+            deferred_engine_releases.push_back(entry);
+        } else {
+            if (deferred_non_sentinel_releases.size() >= kMaxNonSentinelDeferred) {
+                deferred_non_sentinel_releases.pop_front();
+            }
+            deferred_non_sentinel_releases.push_back(entry);
+        }
+    }
+
+    const u64 completed = device.CompletedTick();
+    auto drain_queue = [&](std::deque<DeferredEngineRelease>& queue, bool is_sentinel,
+                           std::size_t budget) -> std::size_t {
+        const std::size_t count = queue.size();
+        std::size_t freed = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto rel = queue.front();
+            queue.pop_front();
+            if (freed >= budget) {
+                queue.push_back(rel);
                 continue;
             }
-        }
-        deferred_engine_releases.push_back({rel.gpu_addr, rel.size, rel.gen});
-    }
-    const u64 completed = device.CompletedTick();
-    const std::size_t count = deferred_engine_releases.size();
-    std::size_t freed = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto rel = deferred_engine_releases.front();
-        deferred_engine_releases.pop_front();
-        const bool is_sentinel = BbTexLayer::IsSentinelAddr(rel.gpu_addr);
-        if (freed >= 32) {
-            deferred_engine_releases.push_back(rel);
-            continue;
-        }
-        bool still_in_flight = false;
-        ImageIds to_free;
-        ForEachImageInRegion(rel.gpu_addr, rel.size, [&](ImageId id, Image& image) {
-            if (is_sentinel) {
-                // Sentinel VAs are unique until freed below: remove every cached image in the
-                // range regardless of EngineImmutable/gen/GpuModified once GPU work finishes.
-                if (!image.engine_native) {
+            bool still_in_flight = false;
+            ImageIds to_free;
+            ForEachImageInRegion(rel.gpu_addr, rel.size, [&](ImageId id, Image& image) {
+                if (is_sentinel) {
+                    // Sentinel VAs are unique until freed below: remove every cached image in the
+                    // range regardless of EngineImmutable/gen/GpuModified once GPU work finishes.
+                    if (!image.engine_native) {
+                        return;
+                    }
+                    const bool in_flight = image.tick_accessed_last > completed ||
+                                           image.binding.is_target != 0 ||
+                                           image.binding.is_bound != 0;
+                    if (in_flight) {
+                        still_in_flight = true;
+                        return;
+                    }
+                    to_free.push_back(id);
                     return;
                 }
-                if (image.tick_accessed_last > completed) {
+                if (image.engine_native) {
+                    return;
+                }
+                if (rel.gen == 0 || image.engine_tex_gen != rel.gen) {
+                    return;
+                }
+                const auto cur =
+                    BbTexLayer::LookupCovering(image.info.guest_address, image.info.guest_size);
+                if (cur.found && cur.gen == image.engine_tex_gen) {
+                    return;
+                }
+                if (cur.found || image.tick_accessed_last > rel.seen_tick) {
+                    // Address was reused by a newer texture or accessed after the release was
+                    // queued: detach instead of freeing/dirtying a live replacement target.
+                    if (True(image.flags & ImageFlagBits::EngineImmutable)) {
+                        UntrackImage(id);
+                        ClearEngineImmutable(image);
+                        image.flags |= ImageFlagBits::CpuDirty;
+                    }
+                    image.engine_tex_gen = cur.found ? cur.gen : 0;
+                    return;
+                }
+                const bool in_flight = image.tick_accessed_last > completed ||
+                                       image.gpu_write_tick > completed ||
+                                       image.binding.is_target != 0 ||
+                                       image.binding.is_bound != 0;
+                if (in_flight) {
                     still_in_flight = true;
-                    return;
-                }
-                to_free.push_back(id);
-                return;
-            }
-            if (False(image.flags & ImageFlagBits::EngineImmutable) ||
-                True(image.flags & ImageFlagBits::GpuModified)) {
-                return;
-            }
-            if (rel.gen == 0 || image.engine_tex_gen != rel.gen) {
-                return;
-            }
-            const auto cur =
-                BbTexLayer::LookupCovering(image.info.guest_address, image.info.guest_size);
-            if (cur.found && cur.gen == image.engine_tex_gen) {
-                return;
-            }
-            if (image.tick_accessed_last > completed) {
-                still_in_flight = true;
-                if (cur.found) {
+                    // Untrack immediately so TLSF writes to freed/reused guest pages do not fault
+                    // on the dying target; keep engine_tex_gen intact so it frees once completed.
                     UntrackImage(id);
                     ClearEngineImmutable(image);
                     image.flags |= ImageFlagBits::CpuDirty;
+                    return;
                 }
-                return;
+                to_free.push_back(id);
+            });
+            for (const ImageId id : to_free) {
+                BbTexLayer::NotePromptRelease(slot_images[id].info.guest_size, rel.immutable);
+                FreeImage(id);
+                ++freed;
             }
-            to_free.push_back(id);
-        });
-        for (const ImageId id : to_free) {
-            BbTexLayer::NotePromptRelease(slot_images[id].info.guest_size);
-            FreeImage(id);
-            ++freed;
+            if (still_in_flight) {
+                queue.push_back(rel);
+            } else if (BbTexLayer::NativeEnabled() && is_sentinel) {
+                BbTexLayer::ReleaseNativeTexture(rel.gpu_addr);
+            }
         }
-        if (still_in_flight && (is_sentinel || deferred_engine_releases.size() < 512)) {
-            deferred_engine_releases.push_back(rel);
-        } else if (!still_in_flight && BbTexLayer::NativeEnabled() && is_sentinel) {
-            BbTexLayer::ReleaseNativeTexture(rel.gpu_addr);
-        }
-    }
+        return freed;
+    };
+
+    const std::size_t sentinel_budget =
+        deferred_non_sentinel_releases.empty() ? free_budget : (backlog ? 192 : 24);
+    const std::size_t sentinel_freed =
+        drain_queue(deferred_engine_releases, true, sentinel_budget);
+    const std::size_t non_sentinel_budget =
+        free_budget > sentinel_freed ? (free_budget - sentinel_freed) : 0;
+    drain_queue(deferred_non_sentinel_releases, false, non_sentinel_budget);
 }
 
 void TextureCache::RunGarbageCollector() {

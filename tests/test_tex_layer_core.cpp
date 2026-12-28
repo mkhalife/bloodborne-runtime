@@ -385,6 +385,108 @@ static void TestPendingRetryQueue() {
     assert(!r.accepted && drops == 6 && disabled.Stats().rejected_oversize == 1);
 }
 
+static void TestNonImmutableReleaseAndGenMismatch() {
+    Registry reg(64);
+    const std::uint8_t kRtv = BindSrv | BindRtv;
+    const std::uint8_t kDsv = BindSrv | BindDsv;
+    const std::uint8_t kUav = BindSrv | BindUav;
+
+    assert(reg.Register(0x1001, 0x1000000, 0x10000, 3, 0, 0, kRtv));
+    assert(reg.Register(0x1002, 0x1020000, 0x20000, 3, 0, 0, kDsv));
+    assert(reg.Register(0x1003, 0x1050000, 0x8000, 3, 0, 0, kUav));
+    const auto g_rtv1 = reg.LookupCovering(0x1000000, 0x10000).gen;
+    const auto g_dsv = reg.LookupCovering(0x1020000, 0x20000).gen;
+    const auto g_uav = reg.LookupCovering(0x1050000, 0x8000).gen;
+    assert(g_rtv1 != 0 && g_dsv != 0 && g_uav != 0);
+    assert(!reg.LookupCovering(0x1000000, 0x10000).immutable);
+    assert(!reg.LookupCovering(0x1020000, 0x20000).immutable);
+    assert(!reg.LookupCovering(0x1050000, 0x8000).immutable);
+    assert(reg.PendingCount() == 0);
+
+    // Unregistering non-immutable targets enqueues releases with immutable=false and exact gen.
+    assert(reg.Unregister(0x1001, true));
+    assert(reg.Unregister(0x1002, true));
+    assert(reg.Unregister(0x1003, true));
+    assert(reg.PendingCount() == 3);
+    assert(reg.HasPendingReleases());
+
+    // Immediate reuse at the exact same RTV address gets a strictly newer generation.
+    assert(reg.Register(0x2001, 0x1000000, 0x10000, 3, 0, 0, kRtv));
+    const auto cur_rtv = reg.LookupCovering(0x1000000, 0x10000);
+    assert(cur_rtv.found && !cur_rtv.immutable && cur_rtv.gen > g_rtv1);
+
+    std::vector<PendingRelease> drained;
+    assert(reg.DrainPendingReleases(drained, 16) == 3);
+    assert(drained.size() == 3);
+    assert(!drained[0].immutable && drained[0].gpu_addr == 0x1000000 && drained[0].gen == g_rtv1);
+    assert(!drained[1].immutable && drained[1].gpu_addr == 0x1020000 && drained[1].gen == g_dsv);
+    assert(!drained[2].immutable && drained[2].gpu_addr == 0x1050000 && drained[2].gen == g_uav);
+    // Drained release gen must not match the newly registered target reusing the same address.
+    assert(drained[0].gen != cur_rtv.gen);
+    assert(reg.PendingCount() == 0);
+    assert(!reg.HasPendingReleases());
+}
+
+static void TestAreaUnloadBacklogAndPendingCount() {
+    Registry reg(4096);
+    const std::uint64_t sent_base = DefaultSentinelBase;
+    constexpr std::size_t kSentinels = 600;
+    constexpr std::size_t kNonImm = 300;
+    constexpr std::size_t kImm = 200;
+
+    for (std::size_t i = 0; i < kSentinels; ++i) {
+        const std::uint64_t dev = 0x300000ull + i * 16u;
+        const std::uint64_t addr = sent_base + i * 4096u;
+        assert(reg.Register(dev, addr, 4096u, 3, 0, 0, BindSrv));
+        assert(reg.Unregister(dev, true));
+    }
+    for (std::size_t i = 0; i < kNonImm; ++i) {
+        const std::uint64_t dev = 0x400000ull + i * 16u;
+        const std::uint64_t addr = 0x20000000ull + i * 0x10000u;
+        assert(reg.Register(dev, addr, 0x10000u, 3, 0, 0, BindSrv | BindRtv));
+        assert(reg.Unregister(dev, true));
+    }
+    for (std::size_t i = 0; i < kImm; ++i) {
+        const std::uint64_t dev = 0x500000ull + i * 16u;
+        const std::uint64_t addr = 0x40000000ull + i * 0x4000u;
+        assert(reg.Register(dev, addr, 0x4000u, 3, 0, 0, BindSrv));
+        assert(reg.Unregister(dev, true));
+    }
+
+    const std::size_t total_expected = kSentinels + kNonImm + kImm;
+    assert(reg.PendingCount() == total_expected);
+    assert(reg.Stats().pending_count == total_expected);
+    assert(reg.Stats().pending_dropped == 0);
+
+    // Simulate adaptive burst draining (512 when PendingCount > 64, else 64).
+    std::vector<PendingRelease> all;
+    std::size_t ticks = 0;
+    while (reg.HasPendingReleases()) {
+        const std::size_t limit = reg.PendingCount() > 64 ? 512 : 64;
+        const std::size_t got = reg.DrainPendingReleases(all, limit);
+        assert(got > 0 && got <= limit);
+        ++ticks;
+    }
+    assert(ticks == 3); // 1100 -> 588 -> 76 -> 0 (512 + 512 + 76)
+    assert(all.size() == total_expected);
+    assert(reg.PendingCount() == 0);
+    assert(reg.Stats().pending_count == 0);
+
+    // Verify sentinels drained first and all non-immutable releases arrived intact.
+    std::size_t seen_sent = 0, seen_non_imm = 0, seen_imm = 0;
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        if (IsSentinelAddr(all[i].gpu_addr)) {
+            assert(i < kSentinels);
+            ++seen_sent;
+        } else if (!all[i].immutable) {
+            ++seen_non_imm;
+        } else {
+            ++seen_imm;
+        }
+    }
+    assert(seen_sent == kSentinels && seen_non_imm == kNonImm && seen_imm == kImm);
+}
+
 int main() {
     TestZeroAndWrapGuards();
     TestClassifyAndLookup();
@@ -395,5 +497,7 @@ int main() {
     TestSentinelPendingNeverDrops();
     TestNeedsFormatViewsForNative();
     TestPendingRetryQueue();
+    TestNonImmutableReleaseAndGenMismatch();
+    TestAreaUnloadBacklogAndPendingCount();
     return 0;
 }

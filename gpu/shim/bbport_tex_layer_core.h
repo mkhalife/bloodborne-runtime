@@ -192,10 +192,12 @@ public:
             } else {
                 if (pending_.size() >= max_pending_) {
                     pending_.pop_front();
+                    pending_count_.fetch_sub(1, std::memory_order_release);
                     ++pending_dropped_;
                 }
                 pending_.push_back(rel);
             }
+            pending_count_.fetch_add(1, std::memory_order_release);
             has_pending_.store(true, std::memory_order_release);
         }
         return true;
@@ -263,6 +265,11 @@ public:
         return has_pending_.load(std::memory_order_acquire);
     }
 
+    /// Lock-free count of queued pending releases (sentinel + non-sentinel).
+    std::size_t PendingCount() const noexcept {
+        return pending_count_.load(std::memory_order_acquire);
+    }
+
     /// Lock-free epoch incremented whenever a DeviceTexture is unregistered.
     std::uint64_t ReleaseEpoch() const noexcept {
         return release_epoch_.load(std::memory_order_acquire);
@@ -284,6 +291,9 @@ public:
             out.push_back(pending_.front());
             pending_.pop_front();
             ++drained;
+        }
+        if (drained != 0) {
+            pending_count_.fetch_sub(drained, std::memory_order_release);
         }
         if (pending_.empty() && pending_sentinel_.empty()) {
             has_pending_.store(false, std::memory_order_release);
@@ -328,6 +338,7 @@ private:
     std::uint64_t pending_dropped_ = 0;
     std::uint64_t next_gen_ = 1;
     std::atomic<std::uint64_t> release_epoch_{0};
+    std::atomic<std::size_t> pending_count_{0};
     std::atomic<bool> has_pending_{false};
 };
 

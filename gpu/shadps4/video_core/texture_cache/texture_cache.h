@@ -494,10 +494,13 @@ private:
     std::atomic<u64> registry_generation{0};
     struct DeferredEngineRelease {
         u64 gpu_addr = 0;
-        u32 size = 0;
         u64 gen = 0;
+        u64 seen_tick = 0;
+        u32 size = 0;
+        bool immutable = false;
     };
     std::deque<DeferredEngineRelease> deferred_engine_releases;
+    std::deque<DeferredEngineRelease> deferred_non_sentinel_releases;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
     std::atomic<bool> downloads_queued{false}; ///< download_images may be non-empty (checked without the lock)
