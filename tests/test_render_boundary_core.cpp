@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_render_boundary_core.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -196,11 +198,14 @@ int main() {
     assert(ReadCompactSlot(ring.get(), 42 + CompactSlots, read_out) == CompactReadResult::Miss);
     ring[42].sequence.fetch_and(~1u, std::memory_order_relaxed);
 
-    // Overflow marker
-    WriteCompactOverflow(ring.get(), 77, CompactFlagCompute);
+    // Overflow marker (including odd-sequence rejection returning false)
+    assert(WriteCompactOverflow(ring.get(), 77, CompactFlagCompute));
     assert(ReadCompactSlot(ring.get(), 77, read_out) == CompactReadResult::Overflow);
     assert((read_out.flags & CompactFlagCompute) != 0);
     assert((read_out.flags & CompactFlagOverflow) != 0);
+    ring[77].sequence.fetch_or(1u, std::memory_order_relaxed);
+    assert(!WriteCompactOverflow(ring.get(), 77, CompactFlagCompute));
+    ring[77].sequence.fetch_and(~1u, std::memory_order_relaxed);
 
     // Compiled POD plan + FillFromCompact
     CompiledPlan vs_plan{};
@@ -344,7 +349,8 @@ int main() {
     using BbRenderBoundaryCore::DefaultBypassRingMinFree;
     using BbRenderBoundaryCore::HasRingHeadroom;
 
-    // spec_sig + bypass flags survive CompactFlatSlot roundtrip
+    // spec_sig + bypass flags survive CompactFlatSlot roundtrip; zero spec_sig never leaks stale
+    // cache-line-7 bytes from a prior occupant and CompactFlagHasSpecSig is never exposed.
     CompactFlatSnapshot sig_snap = snap;
     sig_snap.key = 1234;
     sig_snap.flags = CompactFlagBypassedVs | CompactFlagBypassedPs;
@@ -355,6 +361,19 @@ int main() {
     assert(read_out.flags == (CompactFlagBypassedVs | CompactFlagBypassedPs));
     assert(read_out.spec_sig[0] == 0x1122334455667789ull);
     assert(read_out.spec_sig[1] == 0x9988776655443321ull);
+    CompactFlatSnapshot no_sig_snap = sig_snap;
+    no_sig_snap.key = 1234 + CompactSlots; // same bucket, zero spec_sig
+    no_sig_snap.spec_sig[0] = 0;
+    no_sig_snap.spec_sig[1] = 0;
+    assert(WriteCompactSlot(ring.get(), no_sig_snap));
+    read_out.spec_sig[0] = 0xdeadbeefull;
+    read_out.spec_sig[1] = 0xcafebabeull;
+    assert(ReadCompactSlot(ring.get(), no_sig_snap.key, read_out) == CompactReadResult::Hit);
+    assert(read_out.flags == (CompactFlagBypassedVs | CompactFlagBypassedPs));
+    assert(read_out.spec_sig[0] == 0 && read_out.spec_sig[1] == 0);
+    // Verify slot's cache-line-7 spec_sig was left untouched when zero spec_sig was written
+    assert(ring[1234].spec_sig[0] == 0x1122334455667789ull);
+    assert(ring[1234].spec_sig[1] == 0x9988776655443321ull);
 
     // Ring headroom guards
     assert(HasRingHeadroom(100, 100));
@@ -478,6 +497,195 @@ int main() {
                             DefaultBypassCmdRoomBytes, &ready_reason) ==
            BypassRejectReason::Eligible);
     assert(ready_reason == StageNotReadyReason::Ready);
+
+    // Batched thread-local key allocator (AllocateKey): contiguous batches + multi-thread uniqueness
+    using BbRenderBoundaryCore::AllocateKey;
+    using BbRenderBoundaryCore::KeyBatchSize;
+    using BbRenderBoundaryCore::TlKeyRange;
+    {
+        std::atomic<std::uint64_t> global_next{1};
+        TlKeyRange local{};
+        for (std::uint64_t i = 0; i < KeyBatchSize * 3 + 5; ++i) {
+            assert(AllocateKey(global_next, local) == 1 + i);
+        }
+        assert(global_next.load() == 1 + KeyBatchSize * 4);
+    }
+    // Stale thread-local batch must expire once global_next advances past MaxKeyLag
+    {
+        std::atomic<std::uint64_t> global_next{1};
+        TlKeyRange local{};
+        assert(AllocateKey(global_next, local) == 1);
+        global_next.fetch_add(CompactSlots, std::memory_order_relaxed);
+        const std::uint64_t fresh = AllocateKey(global_next, local);
+        assert(fresh >= 1 + CompactSlots);
+    }
+    {
+        constexpr int kThreads = 6;
+        constexpr int kPerThread = 200;
+        std::atomic<std::uint64_t> global_next{1};
+        std::vector<std::uint64_t> all_keys(kThreads * kPerThread, 0);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                TlKeyRange local{};
+                for (int i = 0; i < kPerThread; ++i) {
+                    const std::uint64_t k = AllocateKey(global_next, local);
+                    all_keys[std::size_t(t * kPerThread + i)] = k;
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        std::sort(all_keys.begin(), all_keys.end());
+        assert(all_keys.front() == 1);
+        for (std::size_t i = 1; i < all_keys.size(); ++i) {
+            assert(all_keys[i] > all_keys[i - 1]); // strictly unique
+        }
+        assert(global_next.load() > all_keys.back()); // strictly conservative for HasRingHeadroom
+    }
+
+    // FlatOverflowSlot compact 2-stage overflow ring
+    using BbRenderBoundaryCore::FlatOverflowSlot;
+    using BbRenderBoundaryCore::FlatOverflowStage;
+    using BbRenderBoundaryCore::FlatOverflowStageView;
+    using BbRenderBoundaryCore::MaxFlatCbs;
+    using BbRenderBoundaryCore::MaxFlatSamplers;
+    using BbRenderBoundaryCore::MaxFlatTextures;
+    using BbRenderBoundaryCore::MaxFlatWritable;
+    using BbRenderBoundaryCore::ReadFlatOverflow;
+    using BbRenderBoundaryCore::WriteFlatOverflow;
+
+    static_assert(sizeof(FlatOverflowSlot) == 2752u);
+    static_assert(alignof(FlatOverflowSlot) == 64u);
+    auto ovf_ring = std::make_unique<FlatOverflowSlot[]>(CompactSlots);
+
+    std::uint64_t s0_samp[MaxFlatSamplers] = {};
+    std::uint32_t s0_cbsz[MaxFlatCbs] = {};
+    std::uint64_t s0_cbad[MaxFlatCbs] = {};
+    std::uint64_t s0_tex[MaxFlatTextures] = {};
+    s0_samp[0] = 0x101; s0_samp[15] = 0x110;
+    s0_cbsz[0] = 64; s0_cbsz[13] = 128;
+    s0_cbad[0] = 0x2000; s0_cbad[13] = 0x2d00;
+    s0_tex[0] = 0x3000; s0_tex[1] = 0x3008; s0_tex[2] = 0x3010;
+    const FlatOverflowStageView v0{s0_samp, s0_cbsz, s0_cbad, 3u, s0_tex};
+
+    std::uint64_t s1_samp[MaxFlatSamplers] = {};
+    std::uint32_t s1_cbsz[MaxFlatCbs] = {};
+    std::uint64_t s1_cbad[MaxFlatCbs] = {};
+    std::uint64_t s1_tex[MaxFlatTextures] = {};
+    s1_samp[2] = 0x402;
+    s1_cbsz[1] = 256;
+    s1_cbad[1] = 0x5000;
+    s1_tex[0] = 0x6000;
+    const FlatOverflowStageView v1{s1_samp, s1_cbsz, s1_cbad, 1u, s1_tex};
+
+    // Draw roundtrip (VS + PS; writable zeroed on read)
+    assert(WriteFlatOverflow(ovf_ring.get(), 17, false, 0xaa00, &v0, 0xbb00, &v1, nullptr));
+    bool out_compute = true;
+    std::uint64_t out_shader[2] = {};
+    std::uint64_t out_writable[MaxFlatWritable];
+    std::fill_n(out_writable, MaxFlatWritable, 0xdeadull);
+    std::uint32_t seen_tex[2] = {};
+    std::uint64_t seen_samp0[2] = {};
+    std::uint64_t seen_cbad[2] = {};
+    std::uint32_t seen_cbsz[2] = {};
+    auto apply_stage = [&](int idx, const FlatOverflowStage* st) {
+        if (!st) {
+            seen_tex[idx] = 999u;
+            return;
+        }
+        seen_tex[idx] = st->textures;
+        seen_samp0[idx] = idx == 0 ? st->sampler[0] : st->sampler[2];
+        seen_cbad[idx] = idx == 0 ? st->cb_addr[13] : st->cb_addr[1];
+        seen_cbsz[idx] = idx == 0 ? st->cb_size[13] : st->cb_size[1];
+    };
+    assert(ReadFlatOverflow(ovf_ring.get(), 17, out_compute, out_shader, apply_stage, out_writable));
+    assert(!out_compute && out_shader[0] == 0xaa00 && out_shader[1] == 0xbb00);
+    assert(seen_tex[0] == 3u && seen_tex[1] == 1u);
+    assert(seen_samp0[0] == 0x101 && seen_samp0[1] == 0x402);
+    assert(seen_cbad[0] == 0x2d00 && seen_cbad[1] == 0x5000);
+    assert(seen_cbsz[0] == 128u && seen_cbsz[1] == 256u);
+    for (std::uint64_t w : out_writable) assert(w == 0u);
+    // Miss on wrong key
+    assert(!ReadFlatOverflow(ovf_ring.get(), 18, out_compute, out_shader, apply_stage, out_writable));
+
+    // Empty PS draw skips stage 1
+    assert(WriteFlatOverflow(ovf_ring.get(), 19, false, 0xaa01, &v0, 0, &v1, nullptr));
+    assert(ReadFlatOverflow(ovf_ring.get(), 19, out_compute, out_shader, apply_stage, out_writable));
+    assert(!out_compute && out_shader[0] == 0xaa01 && out_shader[1] == 0 && seen_tex[0] == 3u && seen_tex[1] == 999u);
+
+    // Compute roundtrip preserves writable[8]
+    const std::uint64_t cs_writable[MaxFlatWritable] = {1, 2, 3, 4, 5, 6, 7, 8};
+    assert(WriteFlatOverflow(ovf_ring.get(), 20, true, 0xcc00, &v0, 0xbb00, &v1, cs_writable));
+    assert(ReadFlatOverflow(ovf_ring.get(), 20, out_compute, out_shader, apply_stage, out_writable));
+    assert(out_compute && out_shader[0] == 0xcc00 && out_shader[1] == 0);
+    for (std::uint32_t i = 0; i < MaxFlatWritable; ++i) assert(out_writable[i] == i + 1);
+
+    // Odd sequence rejects both write and read
+    ovf_ring[20].sequence.fetch_or(1u, std::memory_order_relaxed);
+    assert(!WriteFlatOverflow(ovf_ring.get(), 20, true, 0xcc00, &v0, 0, nullptr, cs_writable));
+    assert(!ReadFlatOverflow(ovf_ring.get(), 20, out_compute, out_shader, apply_stage, out_writable));
+    ovf_ring[20].sequence.fetch_and(~1u, std::memory_order_relaxed);
+
+    // Multi-producer CAS contention on shared slots + producer->consumer handoff (TSan-clean)
+    {
+        constexpr int kProducers = 6;
+        constexpr int kItemsPerProducer = 64;
+        std::atomic<std::uint64_t> global_next{1000};
+        std::atomic<std::uint64_t> published_count{0};
+        std::vector<std::uint64_t> published_keys(kProducers * kItemsPerProducer, 0);
+        std::vector<std::thread> producers;
+        for (int p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p] {
+                TlKeyRange local{};
+                for (int i = 0; i < kItemsPerProducer; ++i) {
+                    const std::uint64_t k = AllocateKey(global_next, local);
+                    CompactFlatSnapshot s = snap;
+                    s.key = k;
+                    s.spec_sig[0] = (i & 1) ? (0xabc000ull + k) : 0ull;
+                    s.spec_sig[1] = 0;
+                    assert(WriteCompactSlot(ring.get(), s));
+                    if ((i % 4) == 0) {
+                        assert(WriteFlatOverflow(ovf_ring.get(), k + CompactSlots, false, 0xaa00 + k,
+                                                 &v0, 0xbb00 + k, &v1, nullptr));
+                    }
+                    published_keys[std::size_t(p * kItemsPerProducer + i)] = k;
+                }
+                published_count.fetch_add(kItemsPerProducer, std::memory_order_release);
+            });
+        }
+        // Contending writers hitting the exact same slot (no two writers may race on payload)
+        std::atomic<std::size_t> contested_ok{0};
+        std::vector<std::thread> contenders;
+        for (int c = 0; c < 4; ++c) {
+            contenders.emplace_back([&, c] {
+                for (int i = 0; i < 64; ++i) {
+                    CompactFlatSnapshot s = snap;
+                    s.key = 4096 + std::uint64_t(c) * CompactSlots; // same bucket!
+                    s.plan_id[0] = std::uint64_t(c * 1000 + i);
+                    if (WriteCompactSlot(ring.get(), s)) {
+                        contested_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+        for (auto& th : contenders) th.join();
+        assert(published_count.load(std::memory_order_acquire) == kProducers * kItemsPerProducer);
+        assert(contested_ok.load() > 0);
+        for (std::size_t i = 0; i < published_keys.size(); ++i) {
+            const std::uint64_t k = published_keys[i];
+            CompactFlatSnapshot out{};
+            assert(ReadCompactSlot(ring.get(), k, out) == CompactReadResult::Hit);
+            assert(out.key == k);
+            if ((i % kItemsPerProducer) % 4 == 0) {
+                assert(ReadFlatOverflow(ovf_ring.get(), k + CompactSlots, out_compute, out_shader,
+                                        apply_stage, out_writable));
+                assert(out_shader[0] == 0xaa00 + k && out_shader[1] == 0xbb00 + k);
+            }
+        }
+    }
 
     std::puts("render-boundary-core test passed");
     return 0;

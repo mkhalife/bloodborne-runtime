@@ -169,11 +169,15 @@ using BbRenderBoundaryCore::CompactFlatSlot;
 using BbRenderBoundaryCore::CompactFlatSnapshot;
 using BbRenderBoundaryCore::CompactReadResult;
 using BbRenderBoundaryCore::CompiledPlan;
+using BbRenderBoundaryCore::FlatOverflowSlot;
+using BbRenderBoundaryCore::FlatOverflowStage;
+using BbRenderBoundaryCore::FlatOverflowStageView;
 using BbRenderBoundaryCore::MaxCompactCbSizes;
 using BbRenderBoundaryCore::MaxCompactValues;
 using BbRenderBoundaryCore::PlanOp;
 using BbRenderBoundaryCore::PlanOpKind;
 using BbRenderBoundaryCore::StageNotReadyReason;
+using BbRenderBoundaryCore::TlKeyRange;
 
 struct Pending {
     bool valid;
@@ -181,6 +185,7 @@ struct Pending {
     bool compact_cbs_resolved;
     bool saved_vs_valid;
     bool saved_ps_valid;
+    TlKeyRange key_range;
     Record record;
     u64 context;
     u64 constant_buffer[StageCount][14]; // the CgConstantBuffer objects, by slot
@@ -211,6 +216,7 @@ struct Slot {
     Record record;
 };
 Slot* slots = nullptr;
+FlatOverflowSlot* flat_overflow_slots = nullptr; // FlatFill/FlatBypass overflow ring (21.5 MiB)
 CompactFlatSlot* compact_slots = nullptr; // FlatFill/FlatBypass L2-resident ring (4 MiB)
 bool observing = false;
 bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
@@ -224,7 +230,8 @@ inline bool IsBypassMode() { return flat_mode == FlatBypass; }
 const CompiledPlan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
 void SyncCaptureTable();
 u64 image_base = 0;
-std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0}, next_number{1};
+std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0};
+alignas(64) std::atomic<u64> next_number{1};
 std::atomic<u64> gpu_consumed_key{0};
 std::atomic<u64> cb_lookup_checked{0}, cb_lookup_differ{0};
 std::atomic<bool> plans_dirty{false};
@@ -370,15 +377,56 @@ std::size_t SlotOf(u64 key) {
     return std::size_t(key) & (Slots - 1);
 }
 
-void File(const Record& record) {
+bool File(const Record& record) {
     Slot& slot = slots[SlotOf(record.key)];
     u32 s = slot.sequence.load(std::memory_order_relaxed);
-    if (s & 1 || !slot.sequence.compare_exchange_strong(s, s + 1, std::memory_order_acquire)) {
-        return; // another thread is writing it: drop this one
+    if (s & 1 || !slot.sequence.compare_exchange_strong(s, s + 1, std::memory_order_acq_rel,
+                                                        std::memory_order_relaxed)) {
+        return false; // another thread is writing it: drop this one
     }
     std::atomic_thread_fence(std::memory_order_release);
     CopyRecord(slot.record, record);
     slot.sequence.store(s + 2, std::memory_order_release);
+    return true;
+}
+
+bool FindFlatOverflow(u64 key, Record& out) {
+    u64 shaders[2] = {};
+    auto apply_stage = [&](int idx, const FlatOverflowStage* src) {
+        const int dst_idx = idx == 0 ? Vertex : Pixel;
+        Record::Resources& dst = out.stage[dst_idx];
+        if (!src) {
+            dst.textures = 0;
+            std::memset(dst.sampler, 0, sizeof(dst.sampler));
+            std::memset(dst.constant_buffer_size, 0, sizeof(dst.constant_buffer_size));
+            std::memset(dst.constant_buffer_address, 0, sizeof(dst.constant_buffer_address));
+            return;
+        }
+        const u32 used = std::min<u32>(src->textures, StageTextureSlots);
+        std::memcpy(dst.sampler, src->sampler, sizeof(dst.sampler));
+        std::memcpy(dst.constant_buffer_size, src->cb_size, sizeof(dst.constant_buffer_size));
+        std::memcpy(dst.constant_buffer_address, src->cb_addr, sizeof(dst.constant_buffer_address));
+        dst.textures = used;
+        if (used) {
+            std::memcpy(dst.texture, src->texture, used * sizeof(u64));
+        }
+    };
+    std::uint64_t writable[BbRenderBoundaryCore::MaxFlatWritable] = {};
+    if (!BbRenderBoundaryCore::ReadFlatOverflow(flat_overflow_slots, key, out.compute, shaders,
+                                                apply_stage, writable)) {
+        return false;
+    }
+    out.key = key;
+    if (out.compute) {
+        out.shader[0] = shaders[0];
+        std::memcpy(out.stage[0].writable, writable, sizeof(out.stage[0].writable));
+    } else {
+        out.shader[Vertex] = shaders[0];
+        out.shader[Pixel] = shaders[1];
+        std::memset(out.stage[Vertex].writable, 0, sizeof(out.stage[Vertex].writable));
+        std::memset(out.stage[Pixel].writable, 0, sizeof(out.stage[Pixel].writable));
+    }
+    return true;
 }
 
 bool Find(u64 key, Record& out) {
@@ -426,8 +474,6 @@ void ReadStage(u64 stage, int s, Record& d) {
     if (!Read<u64>(stage + StageShader)) {
         r.textures = 0;
         if (IsFlatFill()) {
-            std::memset(r.sampler, 0, sizeof(r.sampler));
-            std::memset(r.constant_buffer_size, 0, sizeof(r.constant_buffer_size));
             std::memset(pending.constant_buffer[s], 0, sizeof(pending.constant_buffer[s]));
         }
         return;
@@ -487,12 +533,12 @@ bool FindCompactOrFull(u64 key, CompactFlatSnapshot& compact_out, Record& full_o
         }
         if (res == CompactReadResult::Overflow) {
             is_compact = false;
-            return Find(key, full_out);
+            return flat_overflow_slots ? FindFlatOverflow(key, full_out) : Find(key, full_out);
         }
         return false;
     }
     is_compact = false;
-    return Find(key, full_out);
+    return flat_overflow_slots ? FindFlatOverflow(key, full_out) : Find(key, full_out);
 }
 
 void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
@@ -522,25 +568,29 @@ void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
     }
 }
 
-inline void RestoreBypassDirty() {
-    if (pending.saved_vs_valid) {
-        const u64 b = pending.saved_binder;
+inline void RestoreBypassDirty(Pending& p) {
+    if (p.saved_vs_valid) {
+        const u64 b = p.saved_binder;
         for (int i = 0; i < 4; ++i) {
             const u64 off = BinderVsDirtyBase + 8u * u64(i);
-            const u64 v = Read<u64>(b + off) | pending.saved_vs_dirty[i];
+            const u64 v = Read<u64>(b + off) | p.saved_vs_dirty[i];
             std::memcpy(reinterpret_cast<void*>(b + off), &v, sizeof(v));
         }
-        pending.saved_vs_valid = false;
+        p.saved_vs_valid = false;
     }
-    if (pending.saved_ps_valid) {
-        const u64 b = pending.saved_binder;
+    if (p.saved_ps_valid) {
+        const u64 b = p.saved_binder;
         for (int i = 0; i < 4; ++i) {
             const u64 off = BinderPsDirtyBase + 8u * u64(i);
-            const u64 v = Read<u64>(b + off) | pending.saved_ps_dirty[i];
+            const u64 v = Read<u64>(b + off) | p.saved_ps_dirty[i];
             std::memcpy(reinterpret_cast<void*>(b + off), &v, sizeof(v));
         }
-        pending.saved_ps_valid = false;
+        p.saved_ps_valid = false;
     }
+}
+
+inline void RestoreBypassDirty() {
+    RestoreBypassDirty(pending);
 }
 
 inline u64 MixSig(u64 h, u64 v) {
@@ -696,10 +746,10 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
             }
         } else {
             const u64 sig = ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
-            pending.compact_snap.spec_sig[0] = sig;
             const bool embedded_cb = Read<u8>(pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
                                      (Read<u64>(binder + BinderVsUsedSampCb) & 0x80000000ull) != 0;
             if (embedded_cb) {
+                pending.compact_snap.spec_sig[0] = sig;
                 if (track_stats) {
                     bypass_tally.vs_embedded_cb.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -731,15 +781,20 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
                             ++tl_stats.vs_eud_kept;
                         }
                     }
+                    // Bypassed stages are never learned on the GPU thread; keep spec_sig[0] == 0
+                    // so WriteCompactSlot/ReadCompactSlot can skip cache line 7.
                     pending.compact_snap.flags |= CompactFlagBypassedVs;
                     if (track_stats) {
                         ++tl_stats.vs_bypassed;
                     }
-                } else if (track_stats) {
-                    bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
-                    if (why == BypassRejectReason::StageNotReady) {
-                        bypass_tally.vs_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
-                            1, std::memory_order_relaxed);
+                } else {
+                    pending.compact_snap.spec_sig[0] = sig;
+                    if (track_stats) {
+                        bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+                        if (why == BypassRejectReason::StageNotReady) {
+                            bypass_tally.vs_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -757,10 +812,10 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
             }
         } else {
             const u64 sig = ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, paired_vs_sig);
-            pending.compact_snap.spec_sig[1] = sig;
             const bool embedded_cb = Read<u8>(pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
                                      (Read<u64>(binder + BinderPsUsedSampCb) & 0x80000000ull) != 0;
             if (embedded_cb) {
+                pending.compact_snap.spec_sig[1] = sig;
                 if (track_stats) {
                     bypass_tally.ps_embedded_cb.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -787,15 +842,20 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
                         pending.saved_binder = binder;
                         pending.saved_ps_valid = true;
                     }
+                    // Bypassed stages are never learned on the GPU thread; keep spec_sig[1] == 0
+                    // so WriteCompactSlot/ReadCompactSlot can skip cache line 7.
                     pending.compact_snap.flags |= CompactFlagBypassedPs;
                     if (track_stats) {
                         ++tl_stats.ps_bypassed;
                     }
-                } else if (track_stats) {
-                    bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
-                    if (why == BypassRejectReason::StageNotReady) {
-                        bypass_tally.ps_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
-                            1, std::memory_order_relaxed);
+                } else {
+                    pending.compact_snap.spec_sig[1] = sig;
+                    if (track_stats) {
+                        bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+                        if (why == BypassRejectReason::StageNotReady) {
+                            bypass_tally.ps_not_ready[static_cast<std::size_t>(ready_reason)].fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -951,20 +1011,21 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     pending.valid = true;
 }
 
-bool FileAndTagCmdbuf(u64 buffer);
+bool FileAndTagCmdbuf(Pending& p, u64 buffer);
 
 void HandleGnmDraw(u64 buffer, u64 ret_addr) {
-    if (!pending.valid || (!pending.compact && pending.record.compute)) {
+    Pending& p = pending;
+    if (!p.valid || (!p.compact && p.record.compute)) {
         if (track_stats) {
             gnm_without_method.fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }
     const u64 back = ret_addr - image_base;
-    if (!pending.compact) {
+    if (!p.compact) {
         // Only the method's own draw takes the record: a draw the method makes through something else
         // first (a fast-clear resolve when a render target changes) returns elsewhere.
-        const u64 method = pending.record.method;
+        const u64 method = p.record.method;
         if (back - method_offsets[method] >= method_sizes[method]) {
             if (track_stats) {
                 gnm_nested.fetch_add(1, std::memory_order_relaxed);
@@ -982,8 +1043,8 @@ void HandleGnmDraw(u64 buffer, u64 ret_addr) {
     }
     // Always restore bypassed dirty bits into ResourceBinder before returning so any subsequent
     // non-bypassed draw flushes all accumulated changes cleanly.
-    RestoreBypassDirty();
-    if (FileAndTagCmdbuf(buffer) && track_stats) {
+    RestoreBypassDirty(p);
+    if (FileAndTagCmdbuf(p, buffer) && track_stats) {
         ++tl_stats.filed;
     }
 }
@@ -998,8 +1059,8 @@ void OnNativeGnmDraw(void* cmdbuf, u64 ret_addr) {
 
 // The pending record filed under a new number, and a NOP naming it written into the command
 // buffer (rdi: libGnm's DrawCommandBuffer) just before the packet libGnm is about to write.
-bool FileAndTagCmdbuf(u64 buffer) {
-    pending.valid = false;
+bool FileAndTagCmdbuf(Pending& p, u64 buffer) {
+    p.valid = false;
     u32* at = reinterpret_cast<u32*>(Read<u64>(buffer + CommandPointer));
     const u64 end = Read<u64>(buffer + CommandEnd);
     if (end < reinterpret_cast<u64>(at + 3)) {
@@ -1009,18 +1070,18 @@ bool FileAndTagCmdbuf(u64 buffer) {
         return false;
     }
     // The binder has run: the buffer manager knows this draw's constant buffers.
-    const u64 manager = pending.context + ContextBufferManager;
-    if (pending.compact) {
-        if (!pending.compact_cbs_resolved) {
-            for (u32 i = 0; i < pending.compact_cb_total; ++i) {
-                const u64 cb = pending.compact_cb_ptrs[i];
-                pending.compact_snap.values[pending.compact_cb_pos[i]] =
+    const u64 manager = p.context + ContextBufferManager;
+    if (p.compact) {
+        if (!p.compact_cbs_resolved) {
+            for (u32 i = 0; i < p.compact_cb_total; ++i) {
+                const u64 cb = p.compact_cb_ptrs[i];
+                p.compact_snap.values[p.compact_cb_pos[i]] =
                     cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
             }
         }
-        const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
-        pending.compact_snap.key = number;
-        if (!BbRenderBoundaryCore::WriteCompactSlot(compact_slots, pending.compact_snap)) {
+        const u64 number = BbRenderBoundaryCore::AllocateKey(next_number, p.key_range);
+        p.compact_snap.key = number;
+        if (!BbRenderBoundaryCore::WriteCompactSlot(compact_slots, p.compact_snap)) {
             if (track_stats) {
                 no_room.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1035,10 +1096,10 @@ bool FileAndTagCmdbuf(u64 buffer) {
     }
     const auto resolve_stage = [&](int s) {
         for (u32 i = 0; i < 14; ++i) {
-            if (const u64 cb = pending.constant_buffer[s][i]) {
+            if (const u64 cb = p.constant_buffer[s][i]) {
                 const u64 key = cb + ConstantBufferHandle;
                 if (IsFlatFill()) {
-                    pending.record.stage[s].constant_buffer_address[i] =
+                    p.record.stage[s].constant_buffer_address[i] =
                         BbRenderBoundaryCore::LookupConstantBufferAddress(manager, key);
                 } else {
                     const u64 guest_addr =
@@ -1056,43 +1117,83 @@ bool FileAndTagCmdbuf(u64 buffer) {
                             }
                         }
                     }
-                    pending.record.stage[s].constant_buffer_address[i] = guest_addr;
+                    p.record.stage[s].constant_buffer_address[i] = guest_addr;
                 }
             } else if (IsFlatFill()) {
-                pending.record.stage[s].constant_buffer_address[i] = 0;
+                p.record.stage[s].constant_buffer_address[i] = 0;
             }
         }
     };
     if (IsFlatFill()) {
-        if (pending.record.compute) {
-            resolve_stage(0);
+        if (p.record.compute) {
+            if (p.record.shader[0]) {
+                resolve_stage(0);
+            }
         } else {
-            resolve_stage(Vertex);
-            resolve_stage(Pixel);
-        }
-    } else {
-        for (int s = 0; s < StageCount; ++s) {
-            resolve_stage(s);
-        }
-        const u64 geometry = pending.context + ContextGeometryManager;
-        if (pending.managed_index) {
-            pending.record.index_start =
-                BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_index + BufferHandle) +
-                pending.managed_index_offset;
-        }
-        for (u32 n = 0; n < 32; ++n) {
-            if (pending.managed_vertex[n]) {
-                pending.record.vertex_address[n] +=
-                    BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, pending.managed_vertex[n] + BufferHandle);
+            if (p.record.shader[Vertex]) {
+                resolve_stage(Vertex);
+            }
+            if (p.record.shader[Pixel]) {
+                resolve_stage(Pixel);
             }
         }
+        const u64 number = BbRenderBoundaryCore::AllocateKey(next_number, p.key_range);
+        const auto make_view = [](const Record::Resources& r) {
+            return FlatOverflowStageView{
+                r.sampler, r.constant_buffer_size, r.constant_buffer_address, r.textures, r.texture};
+        };
+        const FlatOverflowStageView v0 = make_view(p.record.stage[p.record.compute ? 0 : Vertex]);
+        const FlatOverflowStageView v1 = make_view(p.record.stage[Pixel]);
+        const bool is_compute = p.record.compute;
+        const bool filed_ok = BbRenderBoundaryCore::WriteFlatOverflow(
+            flat_overflow_slots, number, is_compute,
+            p.record.shader[is_compute ? 0 : Vertex], &v0,
+            is_compute ? 0u : p.record.shader[Pixel], is_compute ? nullptr : &v1,
+            is_compute ? p.record.stage[0].writable : nullptr);
+        if (!filed_ok ||
+            !BbRenderBoundaryCore::WriteCompactOverflow(
+                compact_slots, number, is_compute ? CompactFlagCompute : 0u)) {
+            if (track_stats) {
+                no_room.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false;
+        }
+        at[0] = NopTwoDwords;
+        at[1] = TagPayload;
+        at[2] = u32(number);
+        const u64 next = reinterpret_cast<u64>(at + 3);
+        std::memcpy(reinterpret_cast<void*>(buffer + CommandPointer), &next, sizeof(next));
+        return true;
     }
-    const u64 number = next_number.fetch_add(1, std::memory_order_relaxed);
-    pending.record.key = number;
-    File(pending.record);
-    if (compact_slots) {
-        BbRenderBoundaryCore::WriteCompactOverflow(
-            compact_slots, number, pending.record.compute ? CompactFlagCompute : 0u);
+    for (int s = 0; s < StageCount; ++s) {
+        resolve_stage(s);
+    }
+    const u64 geometry = p.context + ContextGeometryManager;
+    if (p.managed_index) {
+        p.record.index_start =
+            BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, p.managed_index + BufferHandle) +
+            p.managed_index_offset;
+    }
+    for (u32 n = 0; n < 32; ++n) {
+        if (p.managed_vertex[n]) {
+            p.record.vertex_address[n] +=
+                BbGuest::Call<u64>(image_base + GeometryManagerAddressOf, geometry, p.managed_vertex[n] + BufferHandle);
+        }
+    }
+    const u64 number = BbRenderBoundaryCore::AllocateKey(next_number, p.key_range);
+    p.record.key = number;
+    if (!File(p.record)) {
+        if (track_stats) {
+            no_room.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    if (compact_slots && !BbRenderBoundaryCore::WriteCompactOverflow(
+                             compact_slots, number, p.record.compute ? CompactFlagCompute : 0u)) {
+        if (track_stats) {
+            no_room.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
     }
     at[0] = NopTwoDwords;
     at[1] = TagPayload;
@@ -1129,14 +1230,15 @@ void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot*
 // libGnm's dispatch after commitCompute: the dispatch takes the compute record (a draw method's
 // record is left for its own draw).
 void __attribute__((sysv_abi)) OnGnmDispatch(u64, const Core::GuestRegisterSnapshot* r) {
-    if (!pending.valid || pending.compact || !pending.record.compute) {
+    Pending& p = pending;
+    if (!p.valid || p.compact || !p.record.compute) {
         if (track_stats) {
             gnm_dispatch_without_state.fetch_add(1, std::memory_order_relaxed);
             CountDispatchSite(bbcpu_guest_return(Read<u64>(r->rsp)) - image_base);
         }
         return;
     }
-    if (FileAndTagCmdbuf(r->rdi) && track_stats) {
+    if (FileAndTagCmdbuf(p, r->rdi) && track_stats) {
         dispatches_filed.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -2588,7 +2690,10 @@ void ObserveDispatch(const void* packet) {
         gpu_compute_has_record = false;
         return;
     }
-    gpu_compute_has_record = packet == tag_next && Find(tag_number, gpu_compute_record) && gpu_compute_record.compute;
+    gpu_compute_has_record = packet == tag_next &&
+                             (flat_overflow_slots ? FindFlatOverflow(tag_number, gpu_compute_record)
+                                                  : Find(tag_number, gpu_compute_record)) &&
+                             gpu_compute_record.compute;
     if (track_stats) {
         compute_tally.found += gpu_compute_has_record;
     }
@@ -2985,7 +3090,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const bool hook_compute = !want_flat_fill || (compute_env && compute_env[0] == '1');
 
     image_base = reinterpret_cast<u64>(image);
-    slots = new Slot[Slots]();
+    if (!want_flat_fill) {
+        slots = new Slot[Slots]();
+    }
     // The prologues the draw census checks (bbport_draw_census.cpp).
     static constexpr u8 r15[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     static constexpr u8 r14[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
@@ -3065,6 +3172,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
               : std::strcmp(env, "flat-check") == 0 ? FlatCheck : FlatOff;
     if (IsFlatFill()) {
         compact_slots = new CompactFlatSlot[BbRenderBoundaryCore::CompactSlots]();
+        flat_overflow_slots = new FlatOverflowSlot[BbRenderBoundaryCore::CompactSlots]();
+    } else if (!slots) {
+        slots = new Slot[Slots]();
     }
     std::printf("Render boundary: observing draws%s (%d of %d hooks, %d native GNM draws%s)\n",
                 take_mesh_draws ? ", mesh draws' resources from the draw state"

@@ -102,8 +102,32 @@ constexpr std::uint32_t CompactFlagCompute = 1u << 0;
 constexpr std::uint32_t CompactFlagOverflow = 1u << 1;
 constexpr std::uint32_t CompactFlagBypassedVs = 1u << 2;
 constexpr std::uint32_t CompactFlagBypassedPs = 1u << 3;
+// Internal slot flag marking that spec_sig[0..1] (cache line 7 of CompactFlatSlot) holds data.
+// Stripped by ReadCompactSlot so callers observe unchanged flags.
+constexpr std::uint32_t CompactFlagHasSpecSig = 1u << 4;
 constexpr std::uint64_t DefaultBypassRingMinFree = 512u;
 constexpr std::uint64_t DefaultBypassCmdRoomBytes = 2048u;
+// Per-thread key batch size for AllocateKey: cuts cross-core atomic fetch_add contention on
+// next_number by 32x. Stale batches expire once global_next advances past local.next by more than
+// MaxKeyLag so an idle thread can never reuse an old key and overwrite a live ring slot.
+constexpr std::uint64_t KeyBatchSize = 32u;
+constexpr std::uint64_t MaxKeyLag = DefaultBypassRingMinFree / 2u;
+
+struct TlKeyRange {
+    std::uint64_t next = 0;
+    std::uint64_t end = 0;
+};
+
+inline std::uint64_t AllocateKey(std::atomic<std::uint64_t>& global_next, TlKeyRange& local,
+                                 std::uint64_t batch_size = KeyBatchSize) {
+    const std::uint64_t now = global_next.load(std::memory_order_relaxed);
+    if (local.next >= local.end || now - local.next > MaxKeyLag) {
+        const std::uint64_t base = global_next.fetch_add(batch_size, std::memory_order_relaxed);
+        local.next = base;
+        local.end = base + batch_size;
+    }
+    return local.next++;
+}
 
 struct CompactFlatSnapshot {
     std::uint32_t flags = 0;
@@ -142,6 +166,14 @@ struct alignas(64) CompactFlatSlot {
     std::uint64_t spec_sig[2] = {}; // occupies the 16 tail bytes to keep sizeof == 512
 };
 static_assert(sizeof(CompactFlatSlot) == 512, "CompactFlatSlot must remain 512 bytes (4 MiB ring)");
+static_assert(offsetof(CompactFlatSnapshot, key) == offsetof(CompactFlatSlot, key));
+static_assert(offsetof(CompactFlatSnapshot, cb_size_base) == offsetof(CompactFlatSlot, cb_size_base));
+static_assert(offsetof(CompactFlatSnapshot, cb_sizes) == offsetof(CompactFlatSlot, cb_sizes));
+static_assert(offsetof(CompactFlatSnapshot, values) == offsetof(CompactFlatSlot, values));
+static_assert(offsetof(CompactFlatSnapshot, spec_sig) == offsetof(CompactFlatSlot, spec_sig));
+constexpr std::size_t CompactHeaderCopyBytes =
+    offsetof(CompactFlatSlot, cb_sizes) - offsetof(CompactFlatSlot, key);
+static_assert(CompactHeaderCopyBytes == 40u);
 
 enum class CompactReadResult : std::uint8_t {
     Miss = 0,
@@ -160,56 +192,43 @@ inline bool WriteCompactSlot(CompactFlatSlot* ring, const CompactFlatSnapshot& s
                                                std::memory_order_relaxed)) {
         return false; // concurrent writer: drop cleanly
     }
-    slot.flags = snap.flags;
-    slot.key = snap.key;
-    slot.plan_id[0] = snap.plan_id[0];
-    slot.plan_id[1] = snap.plan_id[1];
-    slot.tex_count[0] = snap.tex_count[0];
-    slot.tex_count[1] = snap.tex_count[1];
-    slot.samp_count[0] = snap.samp_count[0];
-    slot.samp_count[1] = snap.samp_count[1];
-    slot.cb_count[0] = snap.cb_count[0];
-    slot.cb_count[1] = snap.cb_count[1];
-    slot.cb_size_total = snap.cb_size_total;
-    slot.values_total = snap.values_total;
-    slot.tex_base[0] = snap.tex_base[0];
-    slot.tex_base[1] = snap.tex_base[1];
-    slot.samp_base[0] = snap.samp_base[0];
-    slot.samp_base[1] = snap.samp_base[1];
-    slot.cb_base[0] = snap.cb_base[0];
-    slot.cb_base[1] = snap.cb_base[1];
-    slot.cb_size_base[0] = snap.cb_size_base[0];
-    slot.cb_size_base[1] = snap.cb_size_base[1];
-    slot.spec_sig[0] = snap.spec_sig[0];
-    slot.spec_sig[1] = snap.spec_sig[1];
-    if (snap.cb_size_total) {
-        std::memcpy(slot.cb_sizes, snap.cb_sizes,
-                    std::size_t(snap.cb_size_total) * sizeof(std::uint32_t));
+    std::atomic_thread_fence(std::memory_order_release);
+    const bool has_sig = (snap.spec_sig[0] | snap.spec_sig[1]) != 0;
+    slot.flags = has_sig ? (snap.flags | CompactFlagHasSpecSig)
+                         : (snap.flags & ~CompactFlagHasSpecSig);
+    std::memcpy(&slot.key, &snap.key, CompactHeaderCopyBytes);
+    if (has_sig) {
+        slot.spec_sig[0] = snap.spec_sig[0];
+        slot.spec_sig[1] = snap.spec_sig[1];
     }
-    if (snap.values_total) {
-        std::memcpy(slot.values, snap.values,
-                    std::size_t(snap.values_total) * sizeof(std::uint64_t));
+    for (std::uint32_t i = 0; i < snap.cb_size_total; ++i) {
+        slot.cb_sizes[i] = snap.cb_sizes[i];
+    }
+    for (std::uint32_t i = 0; i < snap.values_total; ++i) {
+        slot.values[i] = snap.values[i];
     }
     slot.sequence.store(s + 2u, std::memory_order_release);
     return true;
 }
 
-inline void WriteCompactOverflow(CompactFlatSlot* ring, std::uint64_t key, std::uint32_t flags = 0) {
+inline bool WriteCompactOverflow(CompactFlatSlot* ring, std::uint64_t key, std::uint32_t flags = 0) {
     if (!ring) {
-        return;
+        return false;
     }
     CompactFlatSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
     std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
     if ((s & 1u) ||
         !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
                                                std::memory_order_relaxed)) {
-        return;
+        return false;
     }
-    slot.flags = flags | CompactFlagOverflow;
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.flags = (flags & ~CompactFlagHasSpecSig) | CompactFlagOverflow;
     slot.key = key;
     slot.cb_size_total = 0;
     slot.values_total = 0;
     slot.sequence.store(s + 2u, std::memory_order_release);
+    return true;
 }
 
 inline CompactReadResult ReadCompactSlot(const CompactFlatSlot* ring, std::uint64_t key,
@@ -223,41 +242,28 @@ inline CompactReadResult ReadCompactSlot(const CompactFlatSlot* ring, std::uint6
         if (s & 1u) {
             continue;
         }
-        out.flags = slot.flags;
-        out.key = slot.key;
-        out.plan_id[0] = slot.plan_id[0];
-        out.plan_id[1] = slot.plan_id[1];
-        out.tex_count[0] = slot.tex_count[0];
-        out.tex_count[1] = slot.tex_count[1];
-        out.samp_count[0] = slot.samp_count[0];
-        out.samp_count[1] = slot.samp_count[1];
-        out.cb_count[0] = slot.cb_count[0];
-        out.cb_count[1] = slot.cb_count[1];
-        out.cb_size_total = slot.cb_size_total;
-        out.values_total = slot.values_total;
-        out.tex_base[0] = slot.tex_base[0];
-        out.tex_base[1] = slot.tex_base[1];
-        out.samp_base[0] = slot.samp_base[0];
-        out.samp_base[1] = slot.samp_base[1];
-        out.cb_base[0] = slot.cb_base[0];
-        out.cb_base[1] = slot.cb_base[1];
-        out.cb_size_base[0] = slot.cb_size_base[0];
-        out.cb_size_base[1] = slot.cb_size_base[1];
-        out.spec_sig[0] = slot.spec_sig[0];
-        out.spec_sig[1] = slot.spec_sig[1];
+        const std::uint32_t raw_flags = slot.flags;
+        const bool has_sig = (raw_flags & CompactFlagHasSpecSig) != 0;
+        out.flags = raw_flags & ~CompactFlagHasSpecSig;
+        std::memcpy(&out.key, &slot.key, CompactHeaderCopyBytes);
         const bool is_overflow = (out.flags & CompactFlagOverflow) != 0;
         const std::uint32_t cb_n =
             out.cb_size_total <= MaxCompactCbSizes ? out.cb_size_total : MaxCompactCbSizes;
         const std::uint32_t val_n =
             out.values_total <= MaxCompactValues ? out.values_total : MaxCompactValues;
         if (!is_overflow && out.key == key) {
-            if (cb_n) {
-                std::memcpy(out.cb_sizes, slot.cb_sizes,
-                            std::size_t(cb_n) * sizeof(std::uint32_t));
+            if (has_sig) {
+                out.spec_sig[0] = slot.spec_sig[0];
+                out.spec_sig[1] = slot.spec_sig[1];
+            } else {
+                out.spec_sig[0] = 0;
+                out.spec_sig[1] = 0;
             }
-            if (val_n) {
-                std::memcpy(out.values, slot.values,
-                            std::size_t(val_n) * sizeof(std::uint64_t));
+            for (std::uint32_t i = 0; i < cb_n; ++i) {
+                out.cb_sizes[i] = slot.cb_sizes[i];
+            }
+            for (std::uint32_t i = 0; i < val_n; ++i) {
+                out.values[i] = slot.values[i];
             }
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -275,6 +281,131 @@ inline CompactReadResult ReadCompactSlot(const CompactFlatSlot* ring, std::uint6
         }
     }
     return CompactReadResult::Miss;
+}
+
+// ---- Compact 2-stage overflow ring for FlatFill/FlatBypass (8192 * 2752 B = 21.5 MiB) ----
+// Replaces the 60 MiB full Record ring (7648 B/slot) when only VS/PS (or compute stage 0) are used.
+
+constexpr std::uint32_t MaxFlatTextures = 128u;
+constexpr std::uint32_t MaxFlatSamplers = 16u;
+constexpr std::uint32_t MaxFlatCbs = 14u;
+constexpr std::uint32_t MaxFlatWritable = 8u;
+constexpr std::uint32_t FlatOverflowFlagCompute = 1u << 0;
+constexpr std::uint32_t FlatOverflowFlagHasStage0 = 1u << 1;
+constexpr std::uint32_t FlatOverflowFlagHasStage1 = 1u << 2;
+
+struct FlatOverflowStage {
+    std::uint64_t sampler[MaxFlatSamplers] = {};
+    std::uint32_t cb_size[MaxFlatCbs] = {};
+    std::uint64_t cb_addr[MaxFlatCbs] = {};
+    std::uint32_t textures = 0;
+    std::uint64_t texture[MaxFlatTextures] = {};
+};
+constexpr std::size_t FlatOverflowStageHeaderBytes =
+    offsetof(FlatOverflowStage, textures);
+static_assert(FlatOverflowStageHeaderBytes == 296u);
+
+struct FlatOverflowStageView {
+    const std::uint64_t* sampler = nullptr;
+    const std::uint32_t* cb_size = nullptr;
+    const std::uint64_t* cb_addr = nullptr;
+    std::uint32_t textures = 0;
+    const std::uint64_t* texture = nullptr;
+};
+
+struct alignas(64) FlatOverflowSlot {
+    std::atomic<std::uint32_t> sequence{0}; // odd while writing
+    std::uint32_t flags = 0;
+    std::uint64_t key = 0;
+    std::uint64_t shader[2] = {};
+    FlatOverflowStage stage[2];
+    std::uint64_t writable[MaxFlatWritable] = {};
+};
+static_assert(sizeof(FlatOverflowSlot) == 2752u, "FlatOverflowSlot must be 64-byte aligned (43 cache lines)");
+
+inline void WriteFlatOverflowStage(FlatOverflowStage& dst, const FlatOverflowStageView& src) {
+    const std::uint32_t used = src.textures <= MaxFlatTextures ? src.textures : MaxFlatTextures;
+    std::memcpy(dst.sampler, src.sampler, MaxFlatSamplers * sizeof(std::uint64_t));
+    std::memcpy(dst.cb_size, src.cb_size, MaxFlatCbs * sizeof(std::uint32_t));
+    std::memcpy(dst.cb_addr, src.cb_addr, MaxFlatCbs * sizeof(std::uint64_t));
+    dst.textures = used;
+    if (used) {
+        std::memcpy(dst.texture, src.texture, std::size_t(used) * sizeof(std::uint64_t));
+    }
+}
+
+inline bool WriteFlatOverflow(FlatOverflowSlot* ring, std::uint64_t key, bool compute,
+                              std::uint64_t shader0, const FlatOverflowStageView* stage0,
+                              std::uint64_t shader1, const FlatOverflowStageView* stage1,
+                              const std::uint64_t* writable) {
+    if (!ring) {
+        return false;
+    }
+    FlatOverflowSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
+    std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
+    if ((s & 1u) ||
+        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    std::uint32_t flags = compute ? FlatOverflowFlagCompute : 0u;
+    slot.key = key;
+    slot.shader[0] = shader0;
+    slot.shader[1] = compute ? 0u : shader1;
+    if (stage0 && shader0) {
+        flags |= FlatOverflowFlagHasStage0;
+        WriteFlatOverflowStage(slot.stage[0], *stage0);
+    }
+    if (!compute && stage1 && shader1) {
+        flags |= FlatOverflowFlagHasStage1;
+        WriteFlatOverflowStage(slot.stage[1], *stage1);
+    }
+    if (compute && writable) {
+        std::memcpy(slot.writable, writable, MaxFlatWritable * sizeof(std::uint64_t));
+    }
+    slot.flags = flags;
+    slot.sequence.store(s + 2u, std::memory_order_release);
+    return true;
+}
+
+template <typename StageSetter>
+inline bool ReadFlatOverflow(const FlatOverflowSlot* ring, std::uint64_t key,
+                             bool& out_compute, std::uint64_t out_shader[2],
+                             StageSetter&& apply_stage, std::uint64_t out_writable[MaxFlatWritable]) {
+    if (!ring) {
+        return false;
+    }
+    const FlatOverflowSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const std::uint32_t s = slot.sequence.load(std::memory_order_acquire);
+        if (s & 1u) {
+            continue;
+        }
+        const std::uint64_t seen_key = slot.key;
+        if (seen_key == key) {
+            const std::uint32_t flags = slot.flags;
+            out_compute = (flags & FlatOverflowFlagCompute) != 0;
+            out_shader[0] = slot.shader[0];
+            out_shader[1] = slot.shader[1];
+            const bool has0 = (flags & FlatOverflowFlagHasStage0) != 0;
+            const bool has1 = !out_compute && (flags & FlatOverflowFlagHasStage1) != 0;
+            apply_stage(0, has0 ? &slot.stage[0] : nullptr);
+            if (!out_compute) {
+                apply_stage(1, has1 ? &slot.stage[1] : nullptr);
+            }
+            if (out_compute) {
+                std::memcpy(out_writable, slot.writable, MaxFlatWritable * sizeof(std::uint64_t));
+            } else {
+                std::memset(out_writable, 0, MaxFlatWritable * sizeof(std::uint64_t));
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.sequence.load(std::memory_order_relaxed) == s) {
+            return seen_key == key;
+        }
+    }
+    return false;
 }
 
 // ---- Precompiled flat POD plan ops ----
