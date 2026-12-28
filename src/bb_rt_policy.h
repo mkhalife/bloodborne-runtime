@@ -69,7 +69,9 @@ static inline uint64_t bb_rt_window_update(BbRtWindow *w, uint64_t frame_cpu_ns,
     const uint64_t by_peak = (uint64_t)(((__uint128_t)peak * 11u) / 10u); /* 1.10x peak */
     uint64_t comp = by_p90 > by_peak ? by_p90 : by_peak;
 
-    const uint64_t cap = (uint64_t)(((__uint128_t)period_ns * 9u) / 10u); /* 0.90x period */
+    /* Cap at 0.75x period so a single RT thread cannot consume 90% of a P-core and starve
+     * shadPS4:GpuCommandProcessor / audio / completion handlers on 2-P-core iPhones. */
+    const uint64_t cap = (uint64_t)(((__uint128_t)period_ns * 3u) / 4u); /* 0.75x period */
     const uint64_t floor_ns = BB_RT_MIN_COMP_NS < cap ? BB_RT_MIN_COMP_NS : cap;
     if (comp < floor_ns) comp = floor_ns;
     if (comp > cap) comp = cap;

@@ -25,19 +25,20 @@ int main(void) {
     assert(bb_rt_window_update(&w, 12u * ms, period_40) == 13200000u);
 
     /* 4. Period change triggers immediate re-declaration even when computation is unchanged,
-     *    while small period jitter (within 12.5%) stays suppressed. */
+     *    clamping the prior 13.2 ms peak to 0.75x period_60 (12.5 ms), while small period jitter
+     *    (within 12.5%) stays suppressed. */
     const uint64_t period_60 = 16666667u;
     const uint64_t after_period = bb_rt_window_update(&w, 8500000u, period_60);
-    assert(after_period == 13200000u);
+    assert(after_period == (period_60 * 3u) / 4u);
     assert(bb_rt_window_update(&w, 8500000u, period_60 + 500000u) == 0); /* 3% <= 12.5% */
 
-    /* 5. Cap at 0.90x period and floor at 1 ms. */
+    /* 5. Cap at 0.75x period (leaves >=25% P-core headroom) and floor at 1 ms. */
     BbRtWindow hi;
     memset(&hi, 0, sizeof(hi));
     for (uint32_t i = 0; i < BB_RT_MIN_SAMPLES; ++i) {
         const uint64_t c = bb_rt_window_update(&hi, 40u * ms, period_40);
         if (i + 1u < BB_RT_MIN_SAMPLES) assert(c == 0);
-        else assert(c == (period_40 * 9u) / 10u);
+        else assert(c == (period_40 * 3u) / 4u);
     }
 
     BbRtWindow lo;
@@ -72,6 +73,30 @@ int main(void) {
     assert(bb_rt_next_declared(0, 1) == 1);
     assert(bb_rt_next_declared(1, 0) == 1);
     assert(bb_rt_next_declared(1, 1) == 1);
+
+    /* 10. Slow-frame recovery while anchored to target period: a single 50 ms CPU spike on a
+     *     25 ms target clamps to 0.75x target (18.75 ms, not 45 ms) and drops back to steady-state
+     *     10.0 ms once the spike rolls out of the BB_RT_WIN ring buffer. */
+    BbRtWindow rec;
+    memset(&rec, 0, sizeof(rec));
+    for (uint32_t i = 0; i < BB_RT_MIN_SAMPLES; ++i) {
+        const uint64_t c = bb_rt_window_update(&rec, 8u * ms, period_40);
+        if (i + 1u < BB_RT_MIN_SAMPLES) assert(c == 0);
+        else assert(c == 10u * ms);
+    }
+    assert(bb_rt_window_update(&rec, 50u * ms, period_40) == (period_40 * 3u) / 4u);
+    assert(rec.last_period_ns == period_40);
+    uint64_t recovered = 0;
+    for (uint32_t i = 0; i < BB_RT_WIN; ++i) {
+        const uint64_t c = bb_rt_window_update(&rec, 8u * ms, period_40);
+        if (i + 1u < BB_RT_WIN) {
+            assert(c == 0);
+        } else {
+            recovered = c;
+        }
+    }
+    assert(recovered == 10u * ms);
+    assert(rec.last_period_ns == period_40);
 
     printf("rt-policy-test: OK\n");
     return 0;

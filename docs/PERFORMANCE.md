@@ -229,8 +229,8 @@ measurements pending):
 - `BB_RT_THREADS=1`: active only when `FrameStep` is hooked (not `BB_FPS=30` or
   `BB_FRAME_HOOKS=0`). Enables adaptive Mach `THREAD_TIME_CONSTRAINT_POLICY` on `bb:GameMain` and
   `bb:VkRecorder` using a 32-frame rolling window (`max(1.25×p90, 1.10×peak)`, clamped to
-  `[1 ms, 0.90×period]`, 12.5% re-declaration hysteresis) over `max(target_period, measured_dt)`
-  (with `measured_dt` capped at `50 ms`).
+  `[1 ms, 0.75×period]`, 12.5% re-declaration hysteresis) over the target `effective_period_ns`
+  (clamped to `2.083–50 ms`).
   A utility watchdog restores `THREAD_STANDARD_POLICY` with precedence importance 15 if a
   declared thread stalls for `max(8×period, 250 ms)`; post-stall ticks drop the stall sample and
   re-baseline CPU time. Registration returns `-1` if the watchdog fails to start.

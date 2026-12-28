@@ -97,6 +97,8 @@ void bb_guest_thread_qos_self(const char *name) { (void)name; }
 int bb_rt_register_current(const char *name) { (void)name; return -1; }
 void bb_rt_unregister(int slot) { (void)slot; }
 void bb_rt_frame_tick(int slot, uint64_t period_ns) { (void)slot; (void)period_ns; }
+void bb_app_set_backgrounded(int bg) { (void)bg; }
+int bb_app_is_backgrounded(void) { return 0; }
 uintptr_t bb_thread_stack_top(void) {
     pthread_attr_t attr; void *base=NULL; size_t size=0;
     if (!pthread_getattr_np(pthread_self(),&attr)) { pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr); }
@@ -558,11 +560,21 @@ void bb_guest_thread_qos_self(const char *name) {
 }
 unsigned bb_thread_qos_self(void) { return (unsigned)qos_class_self(); }
 
+static atomic_int app_backgrounded = 0;
+void bb_app_set_backgrounded(int bg) {
+    atomic_store_explicit(&app_backgrounded, bg ? 1 : 0, memory_order_release);
+}
+int bb_app_is_backgrounded(void) {
+    return atomic_load_explicit(&app_backgrounded, memory_order_acquire);
+}
+
 /* ---- Opt-in adaptive Mach THREAD_TIME_CONSTRAINT_POLICY (BB_RT_THREADS=1; default 0) ----
  * Each registered frame-critical thread samples its per-frame CPU time and declares
- * max(1.25*p90, 1.10*peak) clamped to [1 ms, 0.90*period]. A utility watchdog restores
- * THREAD_STANDARD_POLICY + THREAD_PRECEDENCE_POLICY(15) if a declared thread stalls past
- * max(8*period, 250 ms), preventing the kernel's fail-safe demotion to priority 0. */
+ * max(1.25*p90, 1.10*peak) clamped to [1 ms, 0.75*period]. Leaving >=25% of each P-core period
+ * prevents bb:GameMain or bb:VkRecorder from starving shadPS4:GpuCommandProcessor on 2-P-core
+ * iPhones. A utility watchdog restores THREAD_STANDARD_POLICY + THREAD_PRECEDENCE_POLICY(15) if
+ * a declared thread stalls past max(8*period, 250 ms), preventing the kernel's fail-safe demotion
+ * to priority 0. */
 #define BB_RT_MAX_THREADS 8
 typedef struct RtSlot {
     _Atomic int active;
@@ -575,6 +587,7 @@ typedef struct RtSlot {
     uint64_t last_cpu_ns;
     uint32_t decl_count;
     uint32_t fail_count;
+    uint64_t last_logged_period_ns;
     BbRtWindow win;
     char name[32];
 } RtSlot;
@@ -678,6 +691,7 @@ int bb_rt_register_current(const char *name) {
             s->last_cpu_ns=0;
             s->decl_count=0;
             s->fail_count=0;
+            s->last_logged_period_ns=0;
             snprintf(s->name,sizeof(s->name),"%s",name ? name : "rt");
             atomic_store_explicit(&s->declared,0,memory_order_relaxed);
             atomic_store_explicit(&s->needs_redeclare,0,memory_order_relaxed);
@@ -756,8 +770,13 @@ void bb_rt_frame_tick(int slot, uint64_t period_ns) {
         atomic_store_explicit(&s->needs_redeclare,1,memory_order_release);
     }
     const uint32_t dc=++s->decl_count;
+    const int period_changed=(kr==KERN_SUCCESS && s->last_logged_period_ns!=0 &&
+                              s->last_logged_period_ns!=period_ns);
+    if (kr==KERN_SUCCESS && (dc<=4 || (period_changed && dc<=16))) {
+        s->last_logged_period_ns=period_ns;
+    }
     pthread_mutex_unlock(&rt_lock);
-    if ((kr==KERN_SUCCESS && dc<=4) || (kr!=KERN_SUCCESS && fc<=4)) {
+    if ((kr==KERN_SUCCESS && (dc<=4 || (period_changed && dc<=16))) || (kr!=KERN_SUCCESS && fc<=4)) {
         printf("RT policy: %s period %.2f ms, comp %.2f ms (%s)\n",
                s->name,(double)period_ns/1e6,(double)comp_ns/1e6,
                kr==KERN_SUCCESS ? "set" : "failed");

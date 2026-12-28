@@ -173,6 +173,7 @@ double IosPresentMinDuration() {
         if (target_fps > 0 && target_fps <= 60) {
             // Cap afterMinimumDuration at <= 15.0 ms (60 Hz ProMotion ceiling): 30.0 ms stalled
             // nextDrawable for 29.7 ms every frame on iOS and starved the swapchain.
+            // Expected values: 30 FPS -> 15.0 ms (clamped), 40 FPS -> 12.5 ms, 60 FPS -> 8.3 ms.
             const double dur = std::min((1.0 / double(target_fps)) * 0.50, 0.015);
             std::printf("Metal present: ProMotion pacing min_duration=%.1f ms (target_fps=%d)\n",
                         dur * 1000.0, target_fps);

@@ -34,6 +34,10 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <mach/mach_time.h>
+#if TARGET_OS_IPHONE
+#include <dispatch/dispatch.h>
+extern "C" __attribute__((weak)) void bb_ios_set_display_hz(int hz);
+#endif
 #endif
 #include <algorithm>
 #include <atomic>
@@ -80,7 +84,6 @@ int base_rate = 0;               /// the launched mode's rate (with BB_FPS_LIMIT
 std::atomic<int> live_limit{0};
 std::atomic<bool> limit_dirty{false};
 std::atomic<std::uint64_t> effective_period_ns{25'000'000ULL};
-std::atomic<std::uint64_t> measured_period_ns{25'000'000ULL};
 std::atomic<std::uint64_t> frame_count{0};
 ThermalStepState thermal_step{};
 std::uint64_t last_thermal_check_ns = 0;
@@ -105,10 +108,39 @@ void ApplyEffectiveRate(int rate) {
 }
 
 std::uint64_t CurrentRtPeriodNs() {
+    // Anchor Mach RT period to the target frame cadence so transient slow frames do not widen it.
     const std::uint64_t target = effective_period_ns.load(std::memory_order_relaxed);
-    const std::uint64_t measured = measured_period_ns.load(std::memory_order_relaxed);
-    return std::clamp<std::uint64_t>(std::max(target, measured), 2'083'333ULL, 50'000'000ULL);
+    return std::clamp<std::uint64_t>(target, 2'083'333ULL, 50'000'000ULL);
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+bool DisplayHzHintAllowed() {
+    static const bool allowed = [] {
+        const char* env = std::getenv("BB_DISPLAY_HZ");
+        // Only update dynamically when BB_DISPLAY_HZ is unset or "auto".
+        return !env || !*env || !std::strcmp(env, "auto");
+    }();
+    return allowed;
+}
+
+void ApplyDisplayHzOnMain(void* ctx) {
+    if (!bb_ios_set_display_hz) {
+        return;
+    }
+    const int hz = static_cast<int>(reinterpret_cast<std::intptr_t>(ctx));
+    bb_ios_set_display_hz(hz);
+}
+
+void UpdateDisplayHzForRate(int rate) {
+    if (!bb_ios_set_display_hz || !DisplayHzHintAllowed()) {
+        return;
+    }
+    const int hz = (rate > 0 && rate <= 30) ? 30 : rate <= 40 ? 40 : rate <= 60 ? 60 : 0;
+    dispatch_async_f(dispatch_get_main_queue(),
+                     reinterpret_cast<void*>(static_cast<std::intptr_t>(hz)),
+                     ApplyDisplayHzOnMain);
+}
+#endif
 
 bool ThermalStepEnabled() {
     static const bool enabled = [] {
@@ -123,8 +155,6 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     frame_count.fetch_add(1, std::memory_order_relaxed);
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
     float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, Frame30);
-    measured_period_ns.store(ThermalStepState::MeasuredPeriodNs(measured, Frame30),
-                             std::memory_order_relaxed);
     // Opt-in thermal-adaptive frame-rate step-down (BB_THERMAL_STEP_DOWN=1; default 0).
     if (ThermalStepEnabled()) {
         const std::uint64_t now_ns = MonotonicNsNow();
@@ -143,6 +173,9 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
             if (eff_rate != last_effective_rate) {
                 const int prev = last_effective_rate > 0 ? last_effective_rate : user_rate;
                 ApplyEffectiveRate(eff_rate);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+                UpdateDisplayHzForRate(eff_rate);
+#endif
                 if (!was_active && thermal_step.Active()) {
                     std::printf("Frame rate: thermal step-down %d -> %d FPS (thermal=%d)\n",
                                 prev, eff_rate, thermal);
@@ -652,8 +685,11 @@ void SetLimit(int fps) {
         // Let FrameStep apply the change on the very next frame so it remains the sole writer
         // of live->shortest and last_effective_rate.
         limit_dirty.store(true, std::memory_order_release);
-    } else {
+    } else if (rate != last_effective_rate) {
         ApplyEffectiveRate(rate);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        UpdateDisplayHzForRate(rate);
+#endif
     }
     std::printf("Frame rate: limit %d FPS (live)\n", rate);
 }
