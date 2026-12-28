@@ -68,6 +68,10 @@ struct NativeUploadResult {
 /// Uploads a verified immutable 2D texture directly to MTLStorageModePrivate (ObjC++ helper).
 NativeUploadResult UploadNativeMetalTexture(const NativeUploadSpec& spec);
 
+/// Retries native uploads that were deferred with MTLCommandBufferErrorNotPermitted when the
+/// app transitioned into the background. Safe to call on foreground transitions.
+void RetryPendingUploads();
+
 /// Installs the guest hooks when BB_TEX_LAYER is observe, 1, or native (from bbgpu_patch_image).
 void PatchImage(unsigned char* image, std::uint64_t size);
 
@@ -123,3 +127,12 @@ void NoteStaleGenDetected();
 void MaybeReport();
 
 } // namespace BbTexLayer
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/// C entry point invoked by the iOS lifecycle observer on UISceneWillEnterForegroundNotification.
+void bb_tex_layer_retry_pending_uploads(void);
+#ifdef __cplusplus
+}
+#endif

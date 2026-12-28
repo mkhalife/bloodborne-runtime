@@ -126,10 +126,15 @@ textures with initial pixel data (`usage <= 1`, `cpu_access == 0`, `misc_flags =
 `sample_count <= 1`, `bind_flags & 0x08`, `!(bind_flags & 0xe0)`, linear or `Thin1DThin`). It
 computes the `Gnm::Texture` T# and surface size via `CG::computeTexture2DStorage` (`0x2ba6af0`),
 detiles `Thin1DThin` pre-tiled slices on the CPU into a single shared staging buffer, blits all
-mips/layers into a `MTLStorageModePrivate` (`MTLTextureUsageShaderRead` only) texture on
+mips/layers into a `MTLStorageModePrivate` (`MTLTextureUsageShaderRead`, adding
+`MTLTextureUsagePixelFormatView` via `NeedsFormatViewsForNative` for BC4/BC5/BC6H and multi-layer
+textures) texture on
 `MetalLayer::MtlQueue()`, assigns a synthetic unmapped VA from `SentinelArena`
 (`[0xfc_0000_0000, 0xff_0000_0000)` on macOS, `[0x7e_0000_0000, 0x7f_ffff_f000)` on iOS), writes
 `storage_out` with a unique `CG::nextResourceId()` (`0x26baef0`), and skips guest RAM allocation.
+On iOS, backgrounded allocations fall back to guest RAM via `bb_app_is_backgrounded()`, and
+`MTLCommandBufferErrorNotPermitted` races enqueue into a bounded ARC-safe `PendingRetryQueue`
+retried on foreground/activation and delayed foreground completion.
 `TextureCache::FindImage` adopts the pre-populated `MTLTexture` through
 `UniqueImage::ScopedNativeTextureAdoption`; both `~DeviceTexture` destructors zero `dev_tex+0x20`
 for sentinel VAs before returning so the guest allocator is not called, and
@@ -169,9 +174,9 @@ bytes in Central Yharnam).
 
 ## What is left
 
-On-device iPhone A/B (footprint, thermals, and frame pacing) and background-upload retry on
-`MTLCommandBufferStatusError` before making `BB_TEX_LAYER=native` the default, plus extending
-lifetime tracking to render/depth targets and the remaining unmatched images.
+On-device iPhone A/B (footprint, thermals, and frame pacing) before making `BB_TEX_LAYER=native`
+the default, plus extending lifetime tracking to render/depth targets and the remaining unmatched
+images.
 
 This layer exists on every platform, and it costs more on PCs with a separate GPU memory, where shared
 data has to be copied and kept in sync. Reading GPU results back there is slow, and the game assumes

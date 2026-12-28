@@ -495,4 +495,179 @@ inline bool DetileThin1DMip(const std::uint8_t* src, std::size_t src_size, std::
     return true;
 }
 
+/// Returns true for block-compressed formats whose Vulkan compatibility class contains a
+/// non-sRGB-twin sibling that Metal refuses to view without MTLTextureUsagePixelFormatView:
+///   - BC4 Unorm (139) <-> BC4 Snorm (140)
+///   - BC5 Unorm (141) <-> BC5 Snorm (142)
+///   - BC6H Ufloat (143) <-> BC6H Sfloat (144)
+/// BC1_RGBA/BC2/BC3/BC7 only pair Unorm <-> sRGB, which Metal supports without PixelFormatView.
+/// Uncompressed single-layer textures stay false to preserve Apple GPU lossless compression.
+inline constexpr bool NeedsFormatViewsForNative(std::uint32_t vk_format) noexcept {
+    switch (vk_format) {
+    case 139u: // VK_FORMAT_BC4_UNORM_BLOCK
+    case 140u: // VK_FORMAT_BC4_SNORM_BLOCK
+    case 141u: // VK_FORMAT_BC5_UNORM_BLOCK
+    case 142u: // VK_FORMAT_BC5_SNORM_BLOCK
+    case 143u: // VK_FORMAT_BC6H_UFLOAT_BLOCK
+    case 144u: // VK_FORMAT_BC6H_SFLOAT_BLOCK
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline constexpr std::size_t DefaultMaxPendingRetries = 64;
+inline constexpr std::size_t DefaultMaxPendingRetryBytes = 128ull << 20;
+inline constexpr std::uint32_t DefaultMaxRetryAttempts = 8;
+
+enum class RetryDecision : std::uint8_t {
+    Succeeded = 0,
+    Retry = 1,
+    DropPermanent = 2,
+};
+
+/// Pure classification for a native upload command buffer completion.
+/// `is_not_permitted` must be true iff the error is MTLCommandBufferErrorNotPermitted in
+/// MTLCommandBufferErrorDomain.
+inline constexpr RetryDecision
+ClassifyUploadOutcome(bool succeeded, bool is_not_permitted, std::uint32_t attempts,
+                      std::uint32_t max_attempts = DefaultMaxRetryAttempts) noexcept {
+    if (succeeded) {
+        return RetryDecision::Succeeded;
+    }
+    if (is_not_permitted && attempts < max_attempts) {
+        return RetryDecision::Retry;
+    }
+    return RetryDecision::DropPermanent;
+}
+
+struct PendingRetryStats {
+    std::size_t pending_count = 0;
+    std::size_t pending_bytes = 0;
+    std::uint64_t enqueued_total = 0;
+    std::uint64_t re_enqueued_total = 0;
+    std::uint64_t evicted_cap = 0;
+    std::uint64_t rejected_oversize = 0;
+    std::uint64_t drained_total = 0;
+    std::uint64_t retried_succeeded = 0;
+    std::uint64_t retried_failed_perm = 0;
+};
+
+struct EnqueueResult {
+    bool accepted = false;
+    std::size_t evicted = 0;
+};
+
+/// Bounded, mutex-guarded FIFO queue holding native upload payloads that failed with
+/// MTLCommandBufferErrorNotPermitted on the iOS background transition edge.
+/// Evicted payloads are destroyed outside the mutex so ARC releases never run under the lock.
+template <typename T>
+class PendingRetryQueue {
+public:
+    struct Entry {
+        T payload;
+        std::size_t bytes = 0;
+        std::uint32_t attempts = 0;
+    };
+
+    explicit PendingRetryQueue(std::size_t max_items = DefaultMaxPendingRetries,
+                               std::size_t max_bytes = DefaultMaxPendingRetryBytes) noexcept
+        : max_items_(max_items), max_bytes_(max_bytes) {}
+
+    EnqueueResult Enqueue(T payload, std::size_t bytes, std::uint32_t attempts,
+                          bool is_retry = false) {
+        if (max_items_ == 0 || bytes > max_bytes_) {
+            std::scoped_lock lock{mutex_};
+            ++rejected_oversize_;
+            return {false, 0};
+        }
+        std::vector<T> evicted;
+        std::size_t evicted_count = 0;
+        {
+            std::scoped_lock lock{mutex_};
+            while (!items_.empty() &&
+                   (items_.size() >= max_items_ || bytes > (max_bytes_ - pending_bytes_))) {
+                pending_bytes_ -= items_.front().bytes;
+                evicted.push_back(std::move(items_.front().payload));
+                items_.pop_front();
+                ++evicted_cap_;
+                ++evicted_count;
+            }
+            items_.push_back(Entry{
+                .payload = std::move(payload),
+                .bytes = bytes,
+                .attempts = attempts,
+            });
+            pending_bytes_ += bytes;
+            ++enqueued_total_;
+            if (is_retry) {
+                ++re_enqueued_total_;
+            }
+            has_pending_.store(true, std::memory_order_release);
+        }
+        return {true, evicted_count};
+    }
+
+    bool HasPending() const noexcept {
+        return has_pending_.load(std::memory_order_acquire);
+    }
+
+    std::vector<Entry> Drain() {
+        std::vector<Entry> out;
+        if (!has_pending_.load(std::memory_order_acquire)) {
+            return out;
+        }
+        std::scoped_lock lock{mutex_};
+        out.reserve(items_.size());
+        while (!items_.empty()) {
+            out.push_back(std::move(items_.front()));
+            items_.pop_front();
+        }
+        drained_total_ += out.size();
+        pending_bytes_ = 0;
+        has_pending_.store(false, std::memory_order_release);
+        return out;
+    }
+
+    void NoteRetrySucceeded() noexcept {
+        std::scoped_lock lock{mutex_};
+        ++retried_succeeded_;
+    }
+
+    void NoteRetryPermanentFailure() noexcept {
+        std::scoped_lock lock{mutex_};
+        ++retried_failed_perm_;
+    }
+
+    PendingRetryStats Stats() const {
+        std::scoped_lock lock{mutex_};
+        return PendingRetryStats{
+            .pending_count = items_.size(),
+            .pending_bytes = pending_bytes_,
+            .enqueued_total = enqueued_total_,
+            .re_enqueued_total = re_enqueued_total_,
+            .evicted_cap = evicted_cap_,
+            .rejected_oversize = rejected_oversize_,
+            .drained_total = drained_total_,
+            .retried_succeeded = retried_succeeded_,
+            .retried_failed_perm = retried_failed_perm_,
+        };
+    }
+
+private:
+    const std::size_t max_items_;
+    const std::size_t max_bytes_;
+    mutable std::mutex mutex_;
+    std::deque<Entry> items_;
+    std::size_t pending_bytes_ = 0;
+    std::uint64_t enqueued_total_ = 0;
+    std::uint64_t re_enqueued_total_ = 0;
+    std::uint64_t evicted_cap_ = 0;
+    std::uint64_t rejected_oversize_ = 0;
+    std::uint64_t drained_total_ = 0;
+    std::uint64_t retried_succeeded_ = 0;
+    std::uint64_t retried_failed_perm_ = 0;
+    std::atomic<bool> has_pending_{false};
+};
+
 } // namespace BbTexLayerCore

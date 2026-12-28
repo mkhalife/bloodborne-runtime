@@ -13,7 +13,11 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
+
+// Provided by runtime/src/platform.{h,c}; always returns 0 on macOS.
+extern "C" int bb_app_is_backgrounded(void);
 
 namespace BbTexLayer {
 
@@ -28,6 +32,130 @@ struct CopyOp {
     NSUInteger width = 0;
     NSUInteger height = 0;
 };
+
+struct PendingUpload {
+    id<MTLBuffer> staging = nil;
+    id<MTLTexture> mtl_tex = nil;
+    std::vector<CopyOp> ops;
+    std::size_t staging_bytes = 0;
+};
+
+BbTexLayerCore::PendingRetryQueue<std::shared_ptr<PendingUpload>> g_pending_retries;
+std::atomic<u32> g_err_logs{0};
+std::atomic<u32> g_retry_ok_logs{0};
+
+constexpr u32 MaxErrorLogs = 16;
+constexpr u32 MaxRetryOkLogs = 8;
+
+bool IsNotPermittedError(NSError* error) {
+    return error && [error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+           error.code == MTLCommandBufferErrorNotPermitted;
+}
+
+bool SubmitUpload(id<MTLCommandQueue> queue, std::shared_ptr<PendingUpload> payload, u32 attempt,
+                  bool is_retry) {
+    if (!queue || !payload || !payload->staging || !payload->mtl_tex) {
+        if (is_retry) {
+            g_pending_retries.NoteRetryPermanentFailure();
+        }
+        return false;
+    }
+    if (bb_app_is_backgrounded()) {
+        if (is_retry) {
+            const u32 prev_attempt = attempt > 0 ? (attempt - 1u) : 0u;
+            const std::size_t staging_bytes = payload->staging_bytes;
+            g_pending_retries.Enqueue(std::move(payload), staging_bytes, prev_attempt, true);
+        }
+        return false;
+    }
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    if (!cmd) {
+        if (is_retry) {
+            g_pending_retries.NoteRetryPermanentFailure();
+        }
+        return false;
+    }
+    cmd.label = is_retry ? @"bbport tex layer upload (retry)" : @"bbport tex layer upload";
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    if (!blit) {
+        if (is_retry) {
+            g_pending_retries.NoteRetryPermanentFailure();
+        }
+        return false;
+    }
+    for (const CopyOp& op : payload->ops) {
+        [blit copyFromBuffer:payload->staging
+                   sourceOffset:op.staging_offset
+              sourceBytesPerRow:op.bytes_per_row
+            sourceBytesPerImage:op.bytes_per_image
+                     sourceSize:MTLSizeMake(op.width, op.height, 1)
+                      toTexture:payload->mtl_tex
+               destinationSlice:op.layer
+               destinationLevel:op.mip
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    [blit endEncoding];
+    const std::size_t staging_bytes = payload->staging_bytes;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.status == MTLCommandBufferStatusCompleted) {
+            if (is_retry) {
+                g_pending_retries.NoteRetrySucceeded();
+                if (g_retry_ok_logs.fetch_add(1, std::memory_order_relaxed) < MaxRetryOkLogs) {
+                    std::fprintf(stderr,
+                                 "Tex layer: native upload retry succeeded (attempt=%u, bytes=%zu)\n",
+                                 attempt, staging_bytes);
+                }
+            }
+            return;
+        }
+        const bool is_error = (cb.status == MTLCommandBufferStatusError);
+        const bool not_permitted = is_error && IsNotPermittedError(cb.error);
+        const auto decision =
+            BbTexLayerCore::ClassifyUploadOutcome(false, not_permitted, attempt);
+        if (decision == BbTexLayerCore::RetryDecision::Retry) {
+            const auto res =
+                g_pending_retries.Enqueue(payload, staging_bytes, attempt, is_retry);
+            if (g_err_logs.fetch_add(1, std::memory_order_relaxed) < MaxErrorLogs) {
+                std::fprintf(stderr,
+                             "Tex layer: native upload deferred (NotPermitted, accepted=%d "
+                             "evicted=%zu attempt=%u bytes=%zu)\n",
+                             int(res.accepted), res.evicted, attempt, staging_bytes);
+            }
+            if (res.accepted && !bb_app_is_backgrounded()) {
+                // Late NotPermitted completion after foreground resume: schedule a retry drain.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                                   RetryPendingUploads();
+                               });
+            }
+            return;
+        }
+        if (is_retry) {
+            g_pending_retries.NoteRetryPermanentFailure();
+        }
+        if (g_err_logs.fetch_add(1, std::memory_order_relaxed) < MaxErrorLogs) {
+            const char* msg =
+                cb.error ? cb.error.localizedDescription.UTF8String : "unknown";
+            const char* dom = cb.error && cb.error.domain ? cb.error.domain.UTF8String : "none";
+            const long code = cb.error ? long(cb.error.code) : -1L;
+            std::fprintf(stderr,
+                         "Tex layer: native upload command buffer failed permanently "
+                         "(status=%lu retry=%d attempt=%u domain=%s code=%ld): %s\n",
+                         (unsigned long)cb.status, int(is_retry), attempt, dom ? dom : "none", code,
+                         msg ? msg : "unknown");
+        }
+    }];
+    if (bb_app_is_backgrounded()) {
+        if (is_retry) {
+            const u32 prev_attempt = attempt > 0 ? (attempt - 1u) : 0u;
+            const std::size_t staging_bytes = payload->staging_bytes;
+            g_pending_retries.Enqueue(std::move(payload), staging_bytes, prev_attempt, true);
+        }
+        return false;
+    }
+    [cmd commit];
+    return true;
+}
 
 constexpr std::size_t AlignUp16(std::size_t v) noexcept {
     return (v + 15u) & ~std::size_t(15u);
@@ -186,48 +314,28 @@ NativeUploadResult UploadNativeMetalTexture(const NativeUploadSpec& spec) {
             .shader_read = true,
             .shader_write = false,
             .render_target = false,
-            .format_views = false,
+            .format_views =
+                BbTexLayerCore::NeedsFormatViewsForNative(spec.vk_format) || spec.layer_count > 1,
         };
         const auto texture = MetalResources::NewTexture(tdesc);
         if (!texture.object) {
             return {};
         }
 
+        if (bb_app_is_backgrounded()) {
+            MetalResources::Release(texture.object);
+            return {};
+        }
         id<MTLTexture> mtl_tex = (__bridge id<MTLTexture>)texture.object;
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
-        if (!cmd) {
+        auto payload = std::make_shared<PendingUpload>();
+        payload->staging = staging;
+        payload->mtl_tex = mtl_tex;
+        payload->ops = std::move(ops);
+        payload->staging_bytes = total_staging;
+        if (!SubmitUpload(queue, std::move(payload), /*attempt=*/0, /*is_retry=*/false)) {
             MetalResources::Release(texture.object);
             return {};
         }
-        cmd.label = @"bbport tex layer upload";
-        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-        if (!blit) {
-            MetalResources::Release(texture.object);
-            return {};
-        }
-        for (const CopyOp& op : ops) {
-            [blit copyFromBuffer:staging
-                       sourceOffset:op.staging_offset
-                  sourceBytesPerRow:op.bytes_per_row
-                sourceBytesPerImage:op.bytes_per_image
-                         sourceSize:MTLSizeMake(op.width, op.height, 1)
-                          toTexture:mtl_tex
-                   destinationSlice:op.layer
-                   destinationLevel:op.mip
-                  destinationOrigin:MTLOriginMake(0, 0, 0)];
-        }
-        [blit endEncoding];
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            if (cb.status == MTLCommandBufferStatusError) {
-                static std::atomic<u32> err_logs{0};
-                if (err_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    const char* msg = cb.error ? cb.error.localizedDescription.UTF8String : "unknown";
-                    std::fprintf(stderr, "Tex layer: native upload command buffer failed: %s\n",
-                                 msg ? msg : "unknown");
-                }
-            }
-        }];
-        [cmd commit];
         return NativeUploadResult{
             .mtl_texture = texture.object,
             .size_bytes = texture.size_bytes,
@@ -235,5 +343,36 @@ NativeUploadResult UploadNativeMetalTexture(const NativeUploadSpec& spec) {
     }
 }
 
+void RetryPendingUploads() {
+    @autoreleasepool {
+        if (!g_pending_retries.HasPending() || bb_app_is_backgrounded()) {
+            return;
+        }
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)MetalLayer::MtlQueue();
+        if (!queue) {
+            return;
+        }
+        auto batch = g_pending_retries.Drain();
+        bool backgrounded = false;
+        for (auto& entry : batch) {
+            if (!entry.payload) {
+                continue;
+            }
+            if (backgrounded || bb_app_is_backgrounded()) {
+                backgrounded = true;
+                g_pending_retries.Enqueue(std::move(entry.payload), entry.bytes, entry.attempts,
+                                          true);
+                continue;
+            }
+            const u32 next_attempt = entry.attempts + 1u;
+            SubmitUpload(queue, std::move(entry.payload), next_attempt, /*is_retry=*/true);
+        }
+    }
+}
+
 } // namespace BbTexLayer
+
+extern "C" void bb_tex_layer_retry_pending_uploads(void) {
+    BbTexLayer::RetryPendingUploads();
+}
 #endif

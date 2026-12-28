@@ -270,6 +270,121 @@ void TestSentinelPendingNeverDrops() {
     assert(reg.Stats().pending_count == 0);
 }
 
+static void TestNeedsFormatViewsForNative() {
+    // Non-sRGB block-compressed pairs require MTLTextureUsagePixelFormatView.
+    assert(NeedsFormatViewsForNative(139u)); // BC4 Unorm
+    assert(NeedsFormatViewsForNative(140u)); // BC4 Snorm
+    assert(NeedsFormatViewsForNative(141u)); // BC5 Unorm
+    assert(NeedsFormatViewsForNative(142u)); // BC5 Snorm
+    assert(NeedsFormatViewsForNative(143u)); // BC6H Ufloat
+    assert(NeedsFormatViewsForNative(144u)); // BC6H Sfloat
+
+    // sRGB<->linear BC pairs and uncompressed formats do not enable it.
+    assert(!NeedsFormatViewsForNative(131u)); // BC1 RGB Unorm
+    assert(!NeedsFormatViewsForNative(133u)); // BC1 RGBA Unorm
+    assert(!NeedsFormatViewsForNative(134u)); // BC1 RGBA sRGB
+    assert(!NeedsFormatViewsForNative(135u)); // BC2 Unorm
+    assert(!NeedsFormatViewsForNative(136u)); // BC2 sRGB
+    assert(!NeedsFormatViewsForNative(137u)); // BC3 Unorm
+    assert(!NeedsFormatViewsForNative(138u)); // BC3 sRGB
+    assert(!NeedsFormatViewsForNative(145u)); // BC7 Unorm
+    assert(!NeedsFormatViewsForNative(146u)); // BC7 sRGB
+    assert(!NeedsFormatViewsForNative(37u));  // R8G8B8A8 Unorm
+    assert(!NeedsFormatViewsForNative(43u));  // R8G8B8A8 sRGB
+    assert(!NeedsFormatViewsForNative(44u));  // B8G8R8A8 Unorm
+    assert(!NeedsFormatViewsForNative(50u));  // B8G8R8A8 sRGB
+    assert(!NeedsFormatViewsForNative(0u));
+}
+
+struct TrackedPayload {
+    int id = 0;
+    int* drops = nullptr;
+    TrackedPayload() = default;
+    TrackedPayload(int id_, int* drops_) : id(id_), drops(drops_) {}
+    TrackedPayload(const TrackedPayload&) = delete;
+    TrackedPayload& operator=(const TrackedPayload&) = delete;
+    TrackedPayload(TrackedPayload&& o) noexcept : id(o.id), drops(o.drops) {
+        o.drops = nullptr;
+    }
+    TrackedPayload& operator=(TrackedPayload&& o) noexcept {
+        if (this != &o) {
+            if (drops) {
+                ++(*drops);
+            }
+            id = o.id;
+            drops = o.drops;
+            o.drops = nullptr;
+        }
+        return *this;
+    }
+    ~TrackedPayload() {
+        if (drops) {
+            ++(*drops);
+        }
+    }
+};
+
+static void TestPendingRetryQueue() {
+    // Classification rules.
+    assert(ClassifyUploadOutcome(true, false, 0) == RetryDecision::Succeeded);
+    assert(ClassifyUploadOutcome(false, true, 0) == RetryDecision::Retry);
+    assert(ClassifyUploadOutcome(false, true, DefaultMaxRetryAttempts - 1) == RetryDecision::Retry);
+    assert(ClassifyUploadOutcome(false, true, DefaultMaxRetryAttempts) ==
+           RetryDecision::DropPermanent);
+    assert(ClassifyUploadOutcome(false, false, 0) == RetryDecision::DropPermanent);
+
+    // Item cap eviction, byte cap eviction, oversize rejection.
+    int drops = 0;
+    PendingRetryQueue<TrackedPayload> q(2, 100);
+    assert(!q.HasPending());
+
+    auto r = q.Enqueue(TrackedPayload{1, &drops}, 40, 0);
+    assert(r.accepted && r.evicted == 0 && q.HasPending());
+    r = q.Enqueue(TrackedPayload{2, &drops}, 40, 0);
+    assert(r.accepted && r.evicted == 0 && drops == 0);
+    // Third item hits item cap (2) -> evicts id=1.
+    r = q.Enqueue(TrackedPayload{3, &drops}, 40, 0);
+    assert(r.accepted && r.evicted == 1 && drops == 1);
+    assert(q.Stats().pending_count == 2 && q.Stats().pending_bytes == 80);
+    // Byte cap: adding 70 bytes with 80 present (cap 100) evicts both id=2 and id=3.
+    r = q.Enqueue(TrackedPayload{4, &drops}, 70, 0);
+    assert(r.accepted && r.evicted == 2 && drops == 3);
+    assert(q.Stats().pending_count == 1 && q.Stats().pending_bytes == 70);
+    // Single item larger than byte cap is rejected without evicting existing entries.
+    r = q.Enqueue(TrackedPayload{5, &drops}, 101, 0);
+    assert(!r.accepted && r.evicted == 0 && drops == 4);
+    assert(q.Stats().pending_count == 1 && q.Stats().rejected_oversize == 1);
+
+    // Drain, re-enqueue on NotPermitted, succeed on retry, permanent drop.
+    auto batch = q.Drain();
+    assert(batch.size() == 1 && batch[0].payload.id == 4 && batch[0].attempts == 0);
+    assert(!q.HasPending() && q.Stats().pending_bytes == 0);
+
+    // Simulate NotPermitted re-enqueue after attempt 1.
+    const std::uint32_t next_attempt = batch[0].attempts + 1u;
+    assert(ClassifyUploadOutcome(false, true, next_attempt) == RetryDecision::Retry);
+    r = q.Enqueue(std::move(batch[0].payload), batch[0].bytes, next_attempt, true);
+    assert(r.accepted && q.HasPending());
+    assert(q.Stats().re_enqueued_total == 1);
+
+    auto retry_batch = q.Drain();
+    assert(retry_batch.size() == 1 && retry_batch[0].attempts == 1);
+    q.NoteRetrySucceeded();
+    retry_batch.clear();
+    assert(drops == 5); // id=4 released after retry completed
+
+    // Permanent failure accounting.
+    q.NoteRetryPermanentFailure();
+    const auto st = q.Stats();
+    assert(st.pending_count == 0 && st.evicted_cap == 3 && st.rejected_oversize == 1 &&
+           st.drained_total == 2 && st.retried_succeeded == 1 && st.retried_failed_perm == 1);
+
+    // Zero max_items rejects cleanly.
+    PendingRetryQueue<TrackedPayload> disabled(0, 100);
+    r = disabled.Enqueue(TrackedPayload{6, &drops}, 10, 0);
+    assert(!r.accepted && drops == 6 && disabled.Stats().rejected_oversize == 1);
+}
+
 int main() {
     TestZeroAndWrapGuards();
     TestClassifyAndLookup();
@@ -278,5 +393,7 @@ int main() {
     TestSentinelArena();
     TestDetileThin1DMip();
     TestSentinelPendingNeverDrops();
+    TestNeedsFormatViewsForNative();
+    TestPendingRetryQueue();
     return 0;
 }

@@ -23,6 +23,8 @@
 #include <unordered_map>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+// Provided by runtime/src/platform.{h,c} (Track A4); always returns 0 on macOS.
+extern "C" int bb_app_is_backgrounded(void);
 #endif
 
 namespace BbTexLayer {
@@ -166,6 +168,9 @@ void __attribute__((sysv_abi)) OnAlloc2DStorage(u64 /*tag*/,
     if (!MetalResources::Enabled() || !MetalLayer::FrameEnabled() || !MetalLayer::MtlQueue()) {
         return;
     }
+    if (bb_app_is_backgrounded()) {
+        return;
+    }
     const auto* desc = reinterpret_cast<const u8*>(r->rdx);
     u32 width = 0, height = 0, desc_array = 0, fmt = 0;
     u32 sample_count = 0, sample_quality = 0, usage = 0, bind_flags = 0, cpu_access = 0,
@@ -290,6 +295,9 @@ void __attribute__((sysv_abi)) OnAlloc2DStorage(u64 /*tag*/,
         spec.pre_tiled_size = surface_size;
     }
 
+    if (bb_app_is_backgrounded()) {
+        return;
+    }
     const NativeUploadResult up = UploadNativeMetalTexture(spec);
     if (!up.mtl_texture) {
         g_tel.native_fallbacks.fetch_add(1, std::memory_order_relaxed);
