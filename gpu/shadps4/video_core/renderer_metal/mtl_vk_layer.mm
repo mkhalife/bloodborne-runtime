@@ -1384,30 +1384,70 @@ bool WaitEvent(void* event, unsigned long long value, unsigned long long timeout
     if (timeout_ns == 0) {
         return false;
     }
-    static MTLSharedEventListener* listener = [[MTLSharedEventListener alloc]
-        initWithDispatchQueue:dispatch_queue_create("bbport.ticks", DISPATCH_QUEUE_CONCURRENT)];
-    dispatch_semaphore_t reached = dispatch_semaphore_create(0);
-    @autoreleasepool {
-        [shared notifyListener:listener
-                       atValue:value
-                         block:^(id<MTLSharedEvent>, uint64_t) {
-                           dispatch_semaphore_signal(reached);
-                         }];
+    static MTLSharedEventListener* listener = [] {
+        const char* qos_env = std::getenv("BB_THREAD_QOS");
+        const qos_class_t qos = (qos_env && qos_env[0] == '0')
+                                    ? QOS_CLASS_DEFAULT
+                                    : QOS_CLASS_USER_INTERACTIVE;
+        return [[MTLSharedEventListener alloc]
+            initWithDispatchQueue:dispatch_queue_create(
+                                      "bbport.ticks",
+                                      dispatch_queue_attr_make_with_qos_class(
+                                          DISPATCH_QUEUE_CONCURRENT, qos, 0))];
+    }();
+    // Reuse a single notifyListener registration across repeated bounded waits (e.g.
+    // GpuSignalLoop's 5 ms poll loop) so long GPU frames don't stack duplicate listeners.
+    struct PendingWait {
+        __weak id<MTLSharedEvent> event = nil;
+        uint64_t value = 0;
+        dispatch_semaphore_t reached = nil;
+    };
+    thread_local PendingWait pending;
+    dispatch_semaphore_t reached = nil;
+    id<MTLSharedEvent> pending_event = pending.event;
+    if (pending.reached && pending_event == shared && pending.value == value) {
+        reached = pending.reached;
+    } else {
+        reached = dispatch_semaphore_create(0);
+        pending.event = shared;
+        pending.value = value;
+        pending.reached = reached;
+        @autoreleasepool {
+            [shared notifyListener:listener
+                           atValue:value
+                             block:^(id<MTLSharedEvent>, uint64_t) {
+                               dispatch_semaphore_signal(reached);
+                             }];
+        }
     }
     if (timeout_ns != ~0ull) {
         // A late signal still runs the block; it signals a semaphore nobody waits on.
-        return dispatch_semaphore_wait(reached, dispatch_time(DISPATCH_TIME_NOW,
-                                                              int64_t(std::min<unsigned long long>(
-                                                                  timeout_ns, INT64_MAX)))) == 0;
+        const long wait_res = dispatch_semaphore_wait(
+            reached,
+            dispatch_time(DISPATCH_TIME_NOW,
+                          int64_t(std::min<unsigned long long>(timeout_ns, INT64_MAX))));
+        if (wait_res == 0 || shared.signaledValue >= value) {
+            pending.event = nil;
+            pending.value = 0;
+            pending.reached = nil;
+            return true;
+        }
+        return false;
     }
     bool reported = false;
     while (dispatch_semaphore_wait(reached, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+        if (shared.signaledValue >= value) {
+            break;
+        }
         if (!reported) {
             std::printf("Metal layer: still waiting for tick %llu (at %llu) after 10 s\n", value,
                         shared.signaledValue);
             reported = true;
         }
     }
+    pending.event = nil;
+    pending.value = 0;
+    pending.reached = nil;
     return true;
 }
 
