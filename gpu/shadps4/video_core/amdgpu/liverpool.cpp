@@ -47,6 +47,17 @@ extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, 
 
 namespace AmdGpu {
 
+namespace {
+// bbport: BB_COALESCE_SUBMITS=0 disables end-of-submit and frame-end coalescing.
+bool CoalesceSubmits() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_COALESCE_SUBMITS");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return on;
+}
+
+} // namespace
 
 static const char* dcb_task_name{"DCB_TASK"};
 static const char* ccb_task_name{"CCB_TASK"};
@@ -144,8 +155,11 @@ void Liverpool::Process(std::stop_token stoken) {
             (rasterizer->HasUnsubmittedSignals() || !rasterizer->DrawPipeIdle())) {
             std::unique_lock lk{submit_mutex};
             static const auto idle_wait = std::chrono::microseconds([] {
-                const char* env = std::getenv("BB_HONEST_IDLE_US");
-                return env ? std::strtoll(env, nullptr, 10) : 200ll;
+                if (const char* env = std::getenv("BB_HONEST_IDLE_US")) {
+                    const long long us = std::strtoll(env, nullptr, 10);
+                    return us > 0 ? us : 0ll;
+                }
+                return 200ll;
             }());
             const bool work = submit_cv.wait_for(lk, idle_wait, [this] {
                 return num_commands || num_submits || submit_done;
@@ -241,16 +255,19 @@ void Liverpool::Process(std::stop_token stoken) {
                     submit_cv.notify_all();
                 }
                 // BB_SUBMIT_LOCK=frame: the last submission of a frame (any queue) is decoded.
+                // When coalescing is enabled and the queues are empty, break immediately so
+                // submit_done, NoteFramesRetired, and SignalGpuIdle coalesce onto one Flush()
+                // (safe because the post-loop block retires any popped frame_ends either way).
                 if (frame_end) {
+                    if (CoalesceSubmits() && !num_submits && !num_commands) {
+                        break;
+                    }
                     SignalDecodedFrames();
                 }
             }
         }
 
-        static const bool coalesce_submits = [] {
-            const char* env = std::getenv("BB_COALESCE_SUBMITS");
-            return !(env && env[0] == '0' && env[1] == '\0');
-        }();
+        const bool coalesce_submits = CoalesceSubmits();
         bool did_submit_done = false;
         u64 decoded_frame = 0;
         if (coalesce_submits) {
@@ -2119,6 +2136,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DmaData: {
+                if (PredicationSkips(header)) {
+                    break;
+                }
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
