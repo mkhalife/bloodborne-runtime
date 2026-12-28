@@ -836,7 +836,11 @@ private:
         CommandPool* pool{};
         std::unique_ptr<CommandPool> own_pool;
         std::deque<std::unique_ptr<RecordChunk>> queue; ///< guarded by recorder_mutex
-        std::atomic<size_t> queued{0};                  ///< queue.size() for lock-free polling
+#if defined(__APPLE__) && defined(__aarch64__)
+        alignas(128) std::atomic<size_t> queued{0}; ///< queue.size() for lock-free polling
+#else
+        alignas(64) std::atomic<size_t> queued{0}; ///< queue.size() for lock-free polling
+#endif
         bool busy = false;     ///< running a chunk (guarded by recorder_mutex)
         bool sleeping = false; ///< waiting on cv (guarded by recorder_mutex)
         std::condition_variable_any cv;
@@ -1008,7 +1012,11 @@ private:
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_idle_cv;
     std::deque<std::unique_ptr<RecordChunk>> ordered_queue; ///< guarded by recorder_mutex
-    std::atomic<size_t> ordered_queued{0};
+#if defined(__APPLE__) && defined(__aarch64__)
+    alignas(128) std::atomic<size_t> ordered_queued{0};
+#else
+    alignas(64) std::atomic<size_t> ordered_queued{0};
+#endif
     bool ordered_running = false; ///< a thread runs ordered chunks (guarded by recorder_mutex)
     std::vector<std::unique_ptr<RecordChunk>> free_chunks;
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread

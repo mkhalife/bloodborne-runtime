@@ -1045,8 +1045,10 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
                 return std::chrono::steady_clock::now() >= spin_until;
             };
 #endif
-            for (u32 spins = 1; worker.queued.load(std::memory_order_acquire) == 0 &&
-                                ordered_queued.load(std::memory_order_acquire) == 0;
+            // Relaxed loads avoid acquire barriers (ldapr) inside the tight poll loop; the mutex
+            // acquisition immediately below synchronizes any observed work.
+            for (u32 spins = 1; worker.queued.load(std::memory_order_relaxed) == 0 &&
+                                ordered_queued.load(std::memory_order_relaxed) == 0;
                  ++spins) {
                 __builtin_ia32_pause();
                 // The clock is read every 256 pauses, not per iteration.
@@ -1056,6 +1058,28 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
         }
         std::unique_ptr<RecordChunk> chunk;
+        const auto pop_next_locked = [&] {
+            if (OrderedReady()) {
+                // Every chunk whose commands are recorded, in order.
+                do {
+                    ordered.push_back(std::move(ordered_queue.front()));
+                    ordered_queue.pop_front();
+                } while (OrderedReady());
+                ordered_running = true;
+                ordered_queued.store(ordered_queue.size(), std::memory_order_release);
+                worker.busy = false;
+                return true;
+            }
+            if (!worker.queue.empty()) {
+                chunk = std::move(worker.queue.front());
+                worker.queue.pop_front();
+                worker.queued.store(worker.queue.size(), std::memory_order_release);
+                worker.busy = true;
+                return true;
+            }
+            worker.busy = false;
+            return false;
+        };
         {
             std::unique_lock lk{recorder_mutex};
             if (!has_work()) {
@@ -1066,81 +1090,82 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
                     return; // stop requested
                 }
             }
-            if (OrderedReady()) {
-                // Every chunk whose commands are recorded, in order.
-                do {
-                    ordered.push_back(std::move(ordered_queue.front()));
-                    ordered_queue.pop_front();
-                } while (OrderedReady());
-                ordered_running = true;
-                ordered_queued.store(ordered_queue.size(), std::memory_order_release);
-            } else {
-                chunk = std::move(worker.queue.front());
-                worker.queue.pop_front();
-                worker.queued.store(worker.queue.size(), std::memory_order_release);
-                worker.busy = true;
-            }
+            pop_next_locked();
         }
-        if (!ordered.empty()) {
+        // Drain all immediately available ordered/worker work without releasing and
+        // re-acquiring recorder_mutex between consecutive chunks.
+        u32 drained_chunks = 0;
+        bool idle = false;
+        while (true) {
+            if (!ordered.empty()) {
 #if BB_METAL_BACKEND
+                Metal::WithAutoreleasePool(
+                    [](void* ctx) {
+                        auto& tasks =
+                            *static_cast<std::vector<std::unique_ptr<RecordChunk>>*>(ctx);
+                        for (auto& task : tasks) {
+                            task->Execute({});
+                        }
+                    },
+                    &ordered);
+#else
+                for (auto& task : ordered) {
+                    task->Execute({});
+                }
+#endif
+                bool more = false;
+                {
+                    std::scoped_lock lk{recorder_mutex};
+                    for (auto& task : ordered) {
+                        free_chunks.push_back(std::move(task));
+                    }
+                    ordered.clear();
+                    ordered_running = false;
+                    more = pop_next_locked();
+                    if (!more) {
+                        idle = RecordingIdle();
+                    }
+                }
+                if (!more) {
+                    break;
+                }
+                maybe_rt_tick();
+                continue;
+            }
+            // The segment's command buffer is begun by the first chunk; it is ended at the
+            // submission, after SyncRecording(). Only this thread uses the pool meanwhile.
+            auto& cmdbuf = chunk->batch->segments[chunk->segment];
+            if (!cmdbuf) {
+                cmdbuf = BeginCommandBuffer(*worker.pool);
+            }
+#if BB_METAL_BACKEND
+            struct ExecCtx {
+                RecordChunk* chunk;
+                vk::CommandBuffer cmdbuf;
+            } exec_ctx{chunk.get(), cmdbuf};
             Metal::WithAutoreleasePool(
                 [](void* ctx) {
-                    auto& tasks = *static_cast<std::vector<std::unique_ptr<RecordChunk>>*>(ctx);
-                    for (auto& task : tasks) {
-                        task->Execute({});
-                    }
+                    auto* c = static_cast<ExecCtx*>(ctx);
+                    c->chunk->Execute(c->cmdbuf);
                 },
-                &ordered);
+                &exec_ctx);
 #else
-            for (auto& task : ordered) {
-                task->Execute({});
-            }
+            chunk->Execute(cmdbuf);
 #endif
-            bool idle = false;
+            bool more = false;
             {
                 std::scoped_lock lk{recorder_mutex};
-                for (auto& task : ordered) {
-                    free_chunks.push_back(std::move(task));
+                ++chunk->batch->recorded[chunk->segment];
+                free_chunks.push_back(std::move(chunk));
+                more = pop_next_locked();
+                if (!more) {
+                    idle = RecordingIdle();
                 }
-                ordered.clear();
-                ordered_running = false;
-                idle = RecordingIdle();
             }
-            if (idle) {
-                recorder_idle_cv.notify_all();
+            if (!more) {
+                break;
             }
             maybe_rt_tick();
-            continue;
-        }
-        // The segment's command buffer is begun by the first chunk; it is ended at the
-        // submission, after SyncRecording(). Only this thread uses the pool meanwhile.
-        auto& cmdbuf = chunk->batch->segments[chunk->segment];
-        if (!cmdbuf) {
-            cmdbuf = BeginCommandBuffer(*worker.pool);
-        }
-#if BB_METAL_BACKEND
-        struct ExecCtx {
-            RecordChunk* chunk;
-            vk::CommandBuffer cmdbuf;
-        } exec_ctx{chunk.get(), cmdbuf};
-        Metal::WithAutoreleasePool(
-            [](void* ctx) {
-                auto* c = static_cast<ExecCtx*>(ctx);
-                c->chunk->Execute(c->cmdbuf);
-            },
-            &exec_ctx);
-#else
-        chunk->Execute(cmdbuf);
-#endif
-        bool idle = false;
-        {
-            std::scoped_lock lk{recorder_mutex};
-            ++chunk->batch->recorded[chunk->segment];
-            free_chunks.push_back(std::move(chunk));
-            worker.busy = false;
-            if (worker.queue.empty()) {
-                idle = RecordingIdle();
-            }
         }
         if (idle) {
             recorder_idle_cv.notify_all();

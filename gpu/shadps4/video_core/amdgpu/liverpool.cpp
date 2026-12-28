@@ -181,19 +181,41 @@ void Liverpool::Process(std::stop_token stoken) {
             // bbport: the game submits a frame in ~20 parts: waking from the condition variable for
             // each took tens of microseconds on the way to the GPU. Spins first, with cores to spare
             // (BB_GPU_SPIN_US, default 200 with 12+ hardware threads, else 0).
-            static const auto spin_time = std::chrono::microseconds([] {
+            static const u32 spin_us = [] {
                 if (const char* env = std::getenv("BB_GPU_SPIN_US")) {
-                    return std::max(0, std::atoi(env));
+                    return static_cast<u32>(std::max(0, std::atoi(env)));
                 }
-                return BbThreads::Available() >= 12 ? 200 : 0;
-            }());
-            if (spin_time.count() > 0) {
-                const auto spin_until = idle_start + spin_time;
-                for (u32 spins = 1; !(num_commands || num_submits || submit_done) &&
+                return BbThreads::Available() >= 12 ? 200u : 0u;
+            }();
+            if (spin_us > 0) {
+#if defined(__aarch64__)
+                static const u64 spin_ticks = [] {
+                    u64 freq = 0;
+                    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+                    return (freq * u64{spin_us}) / 1000000ull;
+                }();
+                auto read_ticks = []() noexcept -> u64 {
+                    u64 ticks = 0;
+                    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+                    return ticks;
+                };
+                const u64 spin_until = read_ticks() + spin_ticks;
+                const auto spin_expired = [&] { return read_ticks() >= spin_until; };
+#else
+                const auto spin_until = idle_start + std::chrono::microseconds(spin_us);
+                const auto spin_expired = [&] {
+                    return std::chrono::steady_clock::now() >= spin_until;
+                };
+#endif
+                // Relaxed loads avoid acquire barriers while polling; submit_mutex is locked
+                // immediately below before CondvarWait re-checks the predicate.
+                for (u32 spins = 1; !(num_commands.load(std::memory_order_relaxed) ||
+                                      num_submits.load(std::memory_order_relaxed) ||
+                                      submit_done.load(std::memory_order_relaxed)) &&
                                     !stoken.stop_requested();
                      ++spins) {
                     __builtin_ia32_pause();
-                    if (!(spins & 255) && std::chrono::steady_clock::now() >= spin_until) {
+                    if (!(spins & 255) && spin_expired()) {
                         break;
                     }
                 }
@@ -1011,14 +1033,63 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
                                              RegDirty* dirty, bool track_checksum) {
     const u32 count = header->type3.NumWords();
     const auto* payload = reinterpret_cast<const u32*>(header + 2);
-    const auto mark = [&](u32 word, u32 words) {
-        if (dirty) {
-            dirty->Mark(word, words);
-        }
-    };
     const auto mark_field = [&](const auto& field) {
         if (dirty) {
             dirty->MarkField(regs, field);
+        }
+    };
+    const auto write_reg_range = [&](u32 word_offset, const u32* src, u32 words) {
+        if (words == 0) {
+            return;
+        }
+        u32* dst = &regs.reg_array[word_offset];
+        if (!dirty) {
+            if (words <= 8) {
+                for (u32 i = 0; i < words; ++i) {
+                    dst[i] = src[i];
+                }
+            } else {
+                std::memcpy(dst, src, words * sizeof(u32));
+            }
+            return;
+        }
+        // Only mark 128-byte RegDirty blocks whose register words actually changed: avoids
+        // copying unchanged blocks in PostDraw/RunDrawPacket and shrinks vk_draw_prep deltas.
+        if (words <= 8) {
+            u32 first_changed = words;
+            u32 last_changed = 0;
+            for (u32 i = 0; i < words; ++i) {
+                const u32 v = src[i];
+                if (dst[i] != v) {
+                    dst[i] = v;
+                    if (first_changed == words) {
+                        first_changed = i;
+                    }
+                    last_changed = i;
+                }
+            }
+            if (first_changed < words) {
+                dirty->Mark(word_offset + first_changed, last_changed - first_changed + 1);
+            }
+            return;
+        }
+        constexpr u32 BlockWords = RegDirty::BlockWords;
+        u32 pos = 0;
+        while (pos < words) {
+            const u32 abs_word = word_offset + pos;
+            const u32 room_in_block = BlockWords - (abs_word % BlockWords);
+            const u32 chunk = std::min(words - pos, room_in_block);
+            if (std::memcmp(dst + pos, src + pos, chunk * sizeof(u32)) != 0) {
+                std::memcpy(dst + pos, src + pos, chunk * sizeof(u32));
+                dirty->Mark(abs_word, chunk);
+            }
+            pos += chunk;
+        }
+    };
+    const auto assign_field = [&](auto& field, auto value) {
+        if (field != value) {
+            field = value;
+            mark_field(field);
         }
     };
     switch (header->type3.opcode) {
@@ -1031,16 +1102,12 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         break;
     case PM4ItOpcode::SetConfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::ConfigRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::ConfigRegWordOffset + set_data->reg_offset, count - 1);
+        write_reg_range(Regs::ConfigRegWordOffset + set_data->reg_offset, payload, count - 1);
         break;
     }
     case PM4ItOpcode::SetContextReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::ContextRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::ContextRegWordOffset + set_data->reg_offset, count - 1);
+        write_reg_range(Regs::ContextRegWordOffset + set_data->reg_offset, payload, count - 1);
         break;
     }
     case PM4ItOpcode::SetShReg: {
@@ -1048,69 +1115,70 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         // The compute program range goes to the queue's cs_state, not to regs.
         if (!(set_data->reg_offset >= 0x200 &&
               set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4))) {
-            std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset], payload,
-                        (count - 1) * sizeof(u32));
-            mark(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
+            write_reg_range(Regs::ShRegWordOffset + set_data->reg_offset, payload, count - 1);
         }
         break;
     }
     case PM4ItOpcode::SetUconfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
+        write_reg_range(Regs::UconfigRegWordOffset + set_data->reg_offset, payload, count - 1);
         break;
     }
-    case PM4ItOpcode::IndexType:
-        regs.index_buffer_type.raw = reinterpret_cast<const PM4CmdDrawIndexType*>(header)->raw;
-        mark_field(regs.index_buffer_type);
+    case PM4ItOpcode::IndexType: {
+        const u32 raw = reinterpret_cast<const PM4CmdDrawIndexType*>(header)->raw;
+        if (regs.index_buffer_type.raw != raw) {
+            regs.index_buffer_type.raw = raw;
+            mark_field(regs.index_buffer_type);
+        }
         break;
+    }
     case PM4ItOpcode::DrawIndex2: {
         const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndex2*>(header);
-        regs.max_index_size = draw_index->max_size;
-        regs.index_base_address.base_addr_lo = draw_index->index_base_lo;
-        regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
-        regs.num_indices = draw_index->index_count;
-        mark_field(regs.max_index_size);
-        mark_field(regs.index_base_address);
-        mark_field(regs.num_indices);
-        regs.draw_initiator = draw_index->draw_initiator;
-        mark_field(regs.draw_initiator);
+        assign_field(regs.max_index_size, draw_index->max_size);
+        if (regs.index_base_address.base_addr_lo != draw_index->index_base_lo ||
+            regs.index_base_address.base_addr_hi != draw_index->index_base_hi) {
+            regs.index_base_address.base_addr_lo = draw_index->index_base_lo;
+            regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
+            mark_field(regs.index_base_address);
+        }
+        assign_field(regs.num_indices, draw_index->index_count);
+        assign_field(regs.draw_initiator, draw_index->draw_initiator);
         break;
     }
     case PM4ItOpcode::DrawIndexOffset2: {
         const auto* draw_index_off = reinterpret_cast<const PM4CmdDrawIndexOffset2*>(header);
-        regs.max_index_size = draw_index_off->max_size;
-        regs.num_indices = draw_index_off->index_count;
-        regs.draw_initiator = draw_index_off->draw_initiator;
-        mark_field(regs.max_index_size);
-        mark_field(regs.num_indices);
-        mark_field(regs.draw_initiator);
+        assign_field(regs.max_index_size, draw_index_off->max_size);
+        assign_field(regs.num_indices, draw_index_off->index_count);
+        assign_field(regs.draw_initiator, draw_index_off->draw_initiator);
         break;
     }
     case PM4ItOpcode::DrawIndexAuto: {
         const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndexAuto*>(header);
-        mark_field(regs.num_indices);
-        mark_field(regs.draw_initiator);
-        regs.num_indices = draw_index->index_count;
-        regs.draw_initiator = draw_index->draw_initiator;
+        assign_field(regs.num_indices, draw_index->index_count);
+        assign_field(regs.draw_initiator, draw_index->draw_initiator);
         break;
     }
-    case PM4ItOpcode::NumInstances:
-        regs.num_instances.num_instances =
-            reinterpret_cast<const PM4CmdDrawNumInstances*>(header)->num_instances;
-        mark_field(regs.num_instances);
+    case PM4ItOpcode::NumInstances: {
+        const u32 num = reinterpret_cast<const PM4CmdDrawNumInstances*>(header)->num_instances;
+        if (regs.num_instances.num_instances != num) {
+            regs.num_instances.num_instances = num;
+            mark_field(regs.num_instances);
+        }
         break;
+    }
     case PM4ItOpcode::IndexBase: {
         const auto* index_base = reinterpret_cast<const PM4CmdDrawIndexBase*>(header);
-        regs.index_base_address.base_addr_lo = index_base->addr_lo;
-        regs.index_base_address.base_addr_hi = index_base->addr_hi;
-        mark_field(regs.index_base_address);
+        if (regs.index_base_address.base_addr_lo != index_base->addr_lo ||
+            regs.index_base_address.base_addr_hi != index_base->addr_hi) {
+            regs.index_base_address.base_addr_lo = index_base->addr_lo;
+            regs.index_base_address.base_addr_hi = index_base->addr_hi;
+            mark_field(regs.index_base_address);
+        }
         break;
     }
     case PM4ItOpcode::IndexBufferSize:
-        regs.num_indices = reinterpret_cast<const PM4CmdDrawIndexBufferSize*>(header)->num_indices;
-        mark_field(regs.num_indices);
+        assign_field(regs.num_indices,
+                     reinterpret_cast<const PM4CmdDrawIndexBufferSize*>(header)->num_indices);
         break;
     case PM4ItOpcode::EventWrite: {
         const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
@@ -1118,8 +1186,10 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
             return;
         }
         // TODO: handle proper synchronization, for now signal that update is done immediately
-        regs.cp_strmout_cntl.offset_update_done = 1;
-        mark_field(regs.cp_strmout_cntl);
+        if (regs.cp_strmout_cntl.offset_update_done != 1) {
+            regs.cp_strmout_cntl.offset_update_done = 1;
+            mark_field(regs.cp_strmout_cntl);
+        }
         break;
     }
     default:
@@ -2683,6 +2753,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             } else {
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
+                pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset,
+                                set_size / sizeof(u32));
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
                 if (TrackGfxRegChecksum()) {

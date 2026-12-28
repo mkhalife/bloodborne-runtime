@@ -1027,7 +1027,10 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
         DrainDrawPipe(DrawPipe::ReasonConstRam);
         return;
     }
-    const u64 packet = std::max(untracked_reads_packet, pending_reads.Newest(address, size));
+    const u64 read_packet = pending_reads.NewestAbove(
+        address, size, untracked_reads_packet,
+        [this](u64 p) { return draw_pipe->ReachedPacket(p); });
+    const u64 packet = std::max(untracked_reads_packet, read_packet);
     if (draw_pipe->ReachedPacket(packet)) {
         ++constram_waits_skipped;
         return;
@@ -1071,8 +1074,8 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     if (!draw_pipe || size == 0) {
         return false;
     }
-    const u64 packet = pending_write_table.Newest(address, size);
-    return packet != 0 && !draw_pipe->ReachedPacket(packet);
+    return pending_write_table.AnyUnreached(
+        address, size, [this](u64 p) { return draw_pipe->ReachedPacket(p); });
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
@@ -1336,7 +1339,46 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
     out += sizeof(DrawPacket);
-    std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
+    auto copy_packet_bytes = [](u8* dst, const void* src, size_t bytes) {
+        if (bytes == 0) {
+            return;
+        }
+        if (bytes <= 256) {
+            const auto* s = static_cast<const u8*>(src);
+            while (bytes >= 16) {
+                std::uint64_t lo, hi;
+                std::memcpy(&lo, s, 8);
+                std::memcpy(&hi, s + 8, 8);
+                std::memcpy(dst, &lo, 8);
+                std::memcpy(dst + 8, &hi, 8);
+                s += 16;
+                dst += 16;
+                bytes -= 16;
+            }
+            if (bytes >= 8) {
+                std::uint64_t v;
+                std::memcpy(&v, s, 8);
+                std::memcpy(dst, &v, 8);
+                s += 8;
+                dst += 8;
+                bytes -= 8;
+            }
+            if (bytes >= 4) {
+                std::uint32_t v;
+                std::memcpy(&v, s, 4);
+                std::memcpy(dst, &v, 4);
+                s += 4;
+                dst += 4;
+                bytes -= 4;
+            }
+            while (bytes--) {
+                *dst++ = *s++;
+            }
+            return;
+        }
+        std::memcpy(dst, src, bytes);
+    };
+    copy_packet_bytes(out, blocks.data(), num_blocks * sizeof(u16));
     out += AlignPacket(num_blocks * sizeof(u16));
     for (u32 i = 0; i < num_blocks; ++i) {
         std::memcpy(out,
@@ -1364,11 +1406,11 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                   static_cast<u32>(ring.size()),
                   0};
         out += sizeof(PacketStage);
-        std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
+        copy_packet_bytes(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
-        std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
-        std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
-                    stage->flattened_ud_buf.size() * sizeof(u32));
+        copy_packet_bytes(out, stage->user_data.data(), stage->user_data.size_bytes());
+        copy_packet_bytes(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
+                          stage->flattened_ud_buf.size() * sizeof(u32));
         out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
                            sizeof(u32));
     }
@@ -1380,7 +1422,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         std::memcpy(out, indirect, sizeof(IndirectDraw));
         out += AlignPacket(sizeof(IndirectDraw));
     }
-    std::memcpy(out, vsharps.data(), vsharps.size() * sizeof(AmdGpu::Buffer));
+    copy_packet_bytes(out, vsharps.data(), vsharps.size() * sizeof(AmdGpu::Buffer));
     out += AlignPacket(u32(vsharps.size() * sizeof(AmdGpu::Buffer)));
     if (verify) {
         std::memcpy(out, &liverpool->regs, sizeof(AmdGpu::Regs));

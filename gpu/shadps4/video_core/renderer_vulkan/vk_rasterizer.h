@@ -660,10 +660,16 @@ private:
         std::array<std::vector<u64>, 3> tables{std::vector<u64>(1u << Bits),
                                                std::vector<u64>(1u << Bits),
                                                std::vector<u64>(1u << Bits)};
+        std::array<u64, 3> level_max{};
+        u64 max_packet = 0;
+        mutable u64 known_reached = 0;
         static u64 Slot(u64 granule, u32 level) {
             return ((granule * 4 + level) * 0x9E3779B97F4A7C15ull) >> (64 - Bits);
         }
         void Note(VAddr address, u64 size, u64 packet) {
+            if (size == 0) {
+                return;
+            }
             const u32 level = size <= Limits[0] ? 0 : size <= Limits[1] ? 1 : 2;
             auto& table = tables[level];
             for (u64 g = address >> Shifts[level]; g <= (address + size - 1) >> Shifts[level];
@@ -671,16 +677,77 @@ private:
                 u64& slot = table[Slot(g, level)];
                 slot = std::max(slot, packet);
             }
+            if (packet > level_max[level]) {
+                level_max[level] = packet;
+                if (packet > max_packet) {
+                    max_packet = packet;
+                }
+            }
         }
-        u64 Newest(VAddr address, u64 size) const {
+        template <typename ReachedFn>
+        u64 NewestAbove(VAddr address, u64 size, u64 floor, ReachedFn&& reached) const {
+            if (size == 0 || max_packet <= floor || max_packet <= known_reached) {
+                return 0;
+            }
+            if (reached(max_packet)) {
+                known_reached = max_packet;
+                return 0;
+            }
             u64 newest = 0;
+            const u64 min_needed = std::max(floor, known_reached);
             for (u32 level = 0; level < 3; ++level) {
+                const u64 lmax = level_max[level];
+                if (lmax <= min_needed || lmax <= newest) {
+                    continue;
+                }
+                if (reached(lmax)) {
+                    if (lmax > known_reached) {
+                        known_reached = lmax;
+                    }
+                    continue;
+                }
+                const auto& table = tables[level];
                 for (u64 g = address >> Shifts[level]; g <= (address + size - 1) >> Shifts[level];
                      ++g) {
-                    newest = std::max(newest, tables[level][Slot(g, level)]);
+                    const u64 slot = table[Slot(g, level)];
+                    if (slot > newest && slot > known_reached && slot > floor) {
+                        newest = slot;
+                    }
                 }
             }
             return newest;
+        }
+        template <typename ReachedFn>
+        bool AnyUnreached(VAddr address, u64 size, ReachedFn&& reached) const {
+            if (size == 0 || max_packet <= known_reached) {
+                return false;
+            }
+            if (reached(max_packet)) {
+                known_reached = max_packet;
+                return false;
+            }
+            for (u32 level = 0; level < 3; ++level) {
+                const u64 lmax = level_max[level];
+                if (lmax <= known_reached) {
+                    continue;
+                }
+                if (reached(lmax)) {
+                    known_reached = std::max(known_reached, lmax);
+                    continue;
+                }
+                const auto& table = tables[level];
+                for (u64 g = address >> Shifts[level]; g <= (address + size - 1) >> Shifts[level];
+                     ++g) {
+                    const u64 slot = table[Slot(g, level)];
+                    if (slot > known_reached) {
+                        if (!reached(slot)) {
+                            return true;
+                        }
+                        known_reached = slot;
+                    }
+                }
+            }
+            return false;
         }
     };
     PendingReads pending_reads;
