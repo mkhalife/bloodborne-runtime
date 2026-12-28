@@ -128,6 +128,10 @@ void runtime_memcpy_blocks_load(uint64_t image_base);
 /* Native GNM helpers (runtime_gnm_native.c): prefetchIntoL2 no-op and opt-in drawIndex* emitters. */
 typedef void (*RuntimeGnmDrawHook)(void *cmdbuf, uint64_t ret_addr);
 void runtime_gnm_native_load(uint64_t image_base);
+/* Opt-in native FMOD SFXReverb core (runtime_fmod_native.c, BB_NATIVE_FMOD=1). */
+void runtime_fmod_native_load(uint64_t image_base);
+/* Opt-in native Havok Cloth leaf kernels (runtime_havok_native.c, BB_NATIVE_HAVOK=1). */
+void runtime_havok_native_load(uint64_t image_base);
 #ifdef __APPLE__
 void runtime_flush_pgo_profiles(void);
 #endif
