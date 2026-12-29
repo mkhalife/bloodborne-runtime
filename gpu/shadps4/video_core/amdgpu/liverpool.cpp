@@ -1721,7 +1721,64 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
 
-                if (nop->data_block[0] == BbRenderBoundary::TagPayload) {
+                if (nop->data_block[0] == BbRenderBoundary::TagDirectDraw &&
+                    BbRenderBoundary::DirectMode()) {
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    const auto info = BbRenderBoundary::ApplyDirectDraw(
+                        header, regs, pipe_dirty,
+                        reinterpret_cast<u32*>(last_cb_extent.data()), last_db_extent.raw);
+                    if (!info.valid || !rasterizer || PredicationSkips(header)) {
+                        BbRenderBoundary::ClearGpuDraw();
+                        break;
+                    }
+                    const auto cmd_address = reinterpret_cast<const void*>(header);
+                    if (info.indirect) {
+                        const u64 stride = info.indexed ? sizeof(DrawIndexedIndirectArgs)
+                                                        : sizeof(DrawIndirectArgs);
+                        rasterizer->ScopeMarker(
+                            "gfx:{}:DirectDrawIndirect", fmt::make_format_args(cmd_address), [&] {
+                                rasterizer->DrawIndirect(info.indexed, info.indirect_args_addr,
+                                                         info.indirect_data_offset, stride, 1, 0,
+                                                         info.indirect_base_vtx_loc, 0);
+                            });
+                    } else {
+                        rasterizer->ScopeMarker(
+                            "gfx:{}:DirectDraw", fmt::make_format_args(cmd_address),
+                            [&] { rasterizer->Draw(info.indexed, info.index_offset, nullptr); });
+                    }
+                    BbRenderBoundary::ClearGpuDraw();
+                    break;
+                }
+                if (nop->data_block[0] == BbRenderBoundary::TagDirectDispatch &&
+                    BbRenderBoundary::DirectMode()) {
+                    auto& cs_program = GetCsRegs();
+                    const auto info = BbRenderBoundary::ApplyDirectDispatch(
+                        header, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+                    if (!info.valid || !rasterizer || (cs_program.dispatch_initiator & 1) == 0 ||
+                        PredicationSkips(header)) {
+                        BbRenderBoundary::ClearGpuCompute();
+                        break;
+                    }
+                    const auto cmd_address = reinterpret_cast<const void*>(header);
+                    if (info.indirect) {
+                        const auto size = sizeof(PM4CmdDispatchIndirect::GroupDimensions);
+                        rasterizer->ScopeMarker(
+                            "gfx:{}:DirectDispatchIndirect", fmt::make_format_args(cmd_address),
+                            [&] {
+                                rasterizer->DispatchIndirect(info.indirect_args_addr,
+                                                             info.indirect_data_offset, size);
+                            });
+                    } else {
+                        rasterizer->ScopeMarker(
+                            "gfx:{}:DirectDispatch", fmt::make_format_args(cmd_address),
+                            [&] { rasterizer->DispatchDirect(); });
+                    }
+                    BbRenderBoundary::ClearGpuCompute();
+                    break;
+                }
+                if (nop->data_block[0] == BbRenderBoundary::TagPayload ||
+                    nop->data_block[0] == BbRenderBoundary::TagDirectDraw ||
+                    nop->data_block[0] == BbRenderBoundary::TagDirectDispatch) {
                     BbRenderBoundary::NoteTag(header);
                     break;
                 }
@@ -1895,7 +1952,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDraw(header, regs, true, 0, false, prepared, gfx_reg_checksum);
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    BbRenderBoundary::ObserveDraw(
+                        header, regs, true, 0, false, prepared, gfx_reg_checksum,
+                        reinterpret_cast<const u32*>(last_cb_extent.data()), last_db_extent.raw);
                 }
                 if (PredicationSkips(header)) {
                     break;
@@ -1916,8 +1976,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDraw(header, regs, true, draw_index_off->index_offset,
-                                                  false, prepared, gfx_reg_checksum);
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    BbRenderBoundary::ObserveDraw(
+                        header, regs, true, draw_index_off->index_offset, false, prepared,
+                        gfx_reg_checksum, reinterpret_cast<const u32*>(last_cb_extent.data()),
+                        last_db_extent.raw);
                 }
                 if (PredicationSkips(header)) {
                     break;
@@ -1938,7 +2001,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDraw(header, regs, false, 0, false, prepared, gfx_reg_checksum);
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    BbRenderBoundary::ObserveDraw(
+                        header, regs, false, 0, false, prepared, gfx_reg_checksum,
+                        reinterpret_cast<const u32*>(last_cb_extent.data()), last_db_extent.raw);
                 }
                 if (PredicationSkips(header)) {
                     break;
@@ -1961,7 +2027,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDraw(header, regs, false, 0, true, nullptr, 0);
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    BbRenderBoundary::ObserveDraw(
+                        header, regs, false, 0, true, nullptr, 0,
+                        reinterpret_cast<const u32*>(last_cb_extent.data()), last_db_extent.raw);
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
@@ -2013,7 +2082,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDraw(header, regs, true, 0, true, nullptr, 0);
+                    static_assert(sizeof(CbDbExtent) == sizeof(u32));
+                    BbRenderBoundary::ObserveDraw(
+                        header, regs, true, 0, true, nullptr, 0,
+                        reinterpret_cast<const u32*>(last_cb_extent.data()), last_db_extent.raw);
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(

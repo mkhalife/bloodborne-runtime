@@ -687,6 +687,578 @@ int main() {
         }
     }
 
+    // ---- Stage 5B: DirectDrawRing / DirectDispatchRing, DirectShadowState, CompareDirectDrawRegs ----
+    {
+        namespace DD = BbRenderBoundaryCore::DirectDirty;
+        using BbRenderBoundaryCore::CompareDirectDrawRegs;
+        using BbRenderBoundaryCore::DirectDispatchRecord;
+        using BbRenderBoundaryCore::DirectDispatchRing;
+        using BbRenderBoundaryCore::DirectDispatchSlots;
+        using BbRenderBoundaryCore::DirectDispatchState;
+        using BbRenderBoundaryCore::DirectDrawCompareResult;
+        using BbRenderBoundaryCore::DirectDrawFlagHasBaseVertex;
+        using BbRenderBoundaryCore::DirectDrawFlagHasBlend;
+        using BbRenderBoundaryCore::DirectDrawFlagHasColorControl;
+        using BbRenderBoundaryCore::DirectDrawFlagHasDepthStencil;
+        using BbRenderBoundaryCore::DirectDrawFlagHasPrimRestart;
+        using BbRenderBoundaryCore::DirectDrawFlagHasRast;
+        using BbRenderBoundaryCore::DirectDrawFlagIndexed;
+        using BbRenderBoundaryCore::DirectDrawFlagInstanced;
+        using BbRenderBoundaryCore::DirectDrawFlagScissorEnable;
+        using BbRenderBoundaryCore::DirectDrawRecord;
+        using BbRenderBoundaryCore::DirectDrawRing;
+        using BbRenderBoundaryCore::DirectDrawSlots;
+        using BbRenderBoundaryCore::DirectDrawState;
+        using BbRenderBoundaryCore::DirectField;
+        using BbRenderBoundaryCore::DirectRegView;
+        using BbRenderBoundaryCore::DirectShadowState;
+
+        static_assert(alignof(DirectDrawRecord) == 64u);
+        static_assert(alignof(DirectDispatchRecord) == 64u);
+
+        auto dd_slots = std::make_unique<DirectDrawRecord[]>(DirectDrawSlots);
+        DirectDrawRing dd_ring(dd_slots.get());
+
+        DirectDrawState s1{};
+        s1.key = 123;
+        s1.flags = DirectDrawFlagIndexed | DirectDrawFlagInstanced | DirectDrawFlagHasRast |
+                   DirectDrawFlagScissorEnable | DirectDrawFlagHasBlend |
+                   DirectDrawFlagHasDepthStencil | DirectDrawFlagHasColorControl |
+                   DirectDrawFlagHasPrimRestart | DirectDrawFlagHasBaseVertex;
+        s1.method = 3;
+        s1.rt_valid_mask = 0x3u;
+        s1.dt_valid = 1u;
+        s1.stencil_ref = 0x42u;
+        s1.topology = 4; // triangle list -> GCN prim 4
+        s1.index_format = 0x2au; // Index32 -> 1
+        s1.index_count = 36;
+        s1.instance_count = 4;
+        s1.base_vertex = 7;
+        s1.prim_restart_enable = 1;
+        s1.prim_restart_index = 0xffffffffu;
+        s1.index_base = 0x80010000ull;
+        s1.input_layout = 0x2000ull;
+        s1.rast_ptr = 0x3000ull;
+        s1.blend_ptr = 0x4000ull;
+        s1.ds_ptr = 0x5000ull;
+        s1.clip_control = 0x11223344u;
+        s1.polygon_control = 0x55667788u;
+        s1.viewport[0] = 10.0f;
+        s1.viewport[1] = 20.0f;
+        s1.viewport[2] = 1280.0f;
+        s1.viewport[3] = 720.0f;
+        s1.scissor[0] = -4; // clamps to 0
+        s1.scissor[1] = 20;
+        s1.scissor[2] = 1290;
+        s1.scissor[3] = 740;
+        s1.target_mask = 0xffu;
+        s1.color_control = 0x10u;
+        s1.blend_control[0] = 0x101u;
+        s1.blend_control[1] = 0x202u;
+        s1.depth_control = 0x303u;
+        s1.stencil_control = 0x404u;
+        s1.blend_constants[0] = 0.25f;
+        s1.blend_constants[1] = 0.5f;
+        s1.blend_constants[2] = 0.75f;
+        s1.blend_constants[3] = 1.0f;
+        s1.depth_bounds[0] = 0.1f;
+        s1.depth_bounds[1] = 0.9f;
+        s1.color_base[0] = 0x90000000ull;
+        s1.color_base[1] = 0x90100000ull;
+        s1.cb_extent[0] = (720u << 16) | 1280u;
+        s1.cb_extent[1] = (360u << 16) | 640u;
+        s1.depth_base = 0x90200000ull;
+        s1.db_extent = (720u << 16) | 1280u;
+        s1.vs_code = 0x10001000ull;
+        s1.ps_code = 0x10002000ull;
+        s1.flat.key = s1.key;
+        s1.flat.plan_id[0] = 777;
+
+        // Publish / read / miss / stale-overwrite / odd-sequence seqlock safety
+        assert(dd_ring.Publish(s1));
+        DirectDrawState out{};
+        assert(dd_ring.Read(123, out));
+        assert(out.key == 123 && out.index_count == 36 && out.cb_extent[0] == s1.cb_extent[0]);
+        assert(out.flat.plan_id[0] == 777);
+        assert(!dd_ring.Read(124, out));
+
+        // Stale overwrite at same ring slot
+        DirectDrawState s1_wrap = s1;
+        s1_wrap.key = 123 + DirectDrawSlots;
+        s1_wrap.index_count = 99;
+        assert(dd_ring.Publish(s1_wrap));
+        assert(!dd_ring.Read(123, out));
+        assert(dd_ring.Read(s1_wrap.key, out) && out.index_count == 99);
+
+        // Odd sequence rejects both publish and read
+        dd_slots[123].sequence.fetch_or(1u, std::memory_order_relaxed);
+        assert(!dd_ring.Publish(s1));
+        assert(!dd_ring.Read(s1_wrap.key, out));
+        dd_slots[123].sequence.fetch_and(~1u, std::memory_order_relaxed);
+
+        // DirectDispatchRing publish / read / miss / odd-seq
+        auto disp_slots = std::make_unique<DirectDispatchRecord[]>(DirectDispatchSlots);
+        DirectDispatchRing disp_ring(disp_slots.get());
+        DirectDispatchState disp{};
+        disp.key = 55;
+        disp.cs_code = 0xabc000ull;
+        disp.dim_x = 8; disp.dim_y = 4; disp.dim_z = 2;
+        disp.writable[0] = 0xfeedull;
+        assert(disp_ring.Publish(disp));
+        DirectDispatchState disp_out{};
+        assert(disp_ring.Read(55, disp_out));
+        assert(disp_out.cs_code == 0xabc000ull && disp_out.writable[0] == 0xfeedull);
+        assert(!disp_ring.Read(56, disp_out));
+        disp_slots[55].sequence.fetch_or(1u, std::memory_order_relaxed);
+        assert(!disp_ring.Publish(disp));
+        assert(!disp_ring.Read(55, disp_out));
+        disp_slots[55].sequence.fetch_and(~1u, std::memory_order_relaxed);
+
+        // DirectShadowState delta computation & dirty_shadow restoration invariant
+        DirectShadowState shadow{};
+        assert(shadow.ComputeDirty(s1) == DD::All);
+        shadow.Commit(s1, DD::All);
+        assert(shadow.ComputeDirty(s1) == 0u);
+        assert(shadow.RestoreDirty() == 0u);
+
+        DirectDrawState s2 = s1;
+        s2.stencil_ref = 0x99u;
+        s2.viewport[2] = 640.0f;
+        assert(shadow.ComputeDirty(s2) == (DD::StencilRef | DD::Viewport));
+        shadow.Commit(s2, DD::StencilRef | DD::Viewport);
+        assert(shadow.ComputeDirty(s2) == 0u);
+
+        // RT/DT transition marks dependent output blocks dirty
+        std::uint64_t new_cb[8] = {};
+        std::uint32_t new_cb_ext[8] = {};
+        new_cb[0] = 0xa0000000ull;
+        new_cb_ext[0] = (1080u << 16) | 1920u;
+        assert(!shadow.OnRtDtTransition(s2.rt_valid_mask, s2.color_base, s2.cb_extent,
+                                        s2.dt_valid != 0, s2.depth_base, s2.db_extent));
+        assert(shadow.OnRtDtTransition(0x1u, new_cb, new_cb_ext, true, s2.depth_base, s2.db_extent));
+        const std::uint32_t rt_dirty = shadow.RestoreDirty(DD::Vs);
+        assert((rt_dirty & (DD::RtDt | DD::Blend | DD::DepthStencil | DD::Viewport | DD::Scissor | DD::Vs)) ==
+               (DD::RtDt | DD::Blend | DD::DepthStencil | DD::Viewport | DD::Scissor | DD::Vs));
+
+        // Partial commit preserves remaining dirty_shadow bits until explicitly cleared
+        shadow.Commit(s2, DD::RtDt);
+        assert((shadow.dirty_shadow & DD::Blend) != 0);
+        assert((shadow.dirty_shadow & DD::RtDt) == 0);
+
+        // Mode switch invalidates shadow back to All
+        shadow.OnModeSwitch();
+        assert(!shadow.initialized);
+        assert(shadow.RestoreDirty() == DD::All);
+        assert(shadow.ComputeDirty(s2) == DD::All);
+
+        // CompareDirectDrawRegs: exact match + individual field mismatch detection
+        DirectRegView view{};
+        view.vs_code = s1.vs_code;
+        view.ps_code = s1.ps_code;
+        view.primitive_type = 4;
+        view.enable_primitive_restart = 1;
+        view.primitive_restart_index = 0xffffffffu;
+        view.index_type = 1;
+        view.index_base_addr = s1.index_base - 8u; // draw_index_offset = 2 * 4B
+        view.num_indices = s1.index_count;
+        view.num_instances = s1.instance_count;
+        view.index_offset = s1.base_vertex;
+        view.vp_xscale = 640.0f;
+        view.vp_yscale = -360.0f; // PS4 flipped Y
+        view.vp_xoffset = 650.0f;
+        view.vp_yoffset = 380.0f;
+        view.sc_left = 0; // clamped from -4
+        view.sc_top = 20;
+        view.sc_right = 1290;
+        view.sc_bottom = 740;
+        view.clipper_control = s1.clip_control;
+        view.polygon_control = s1.polygon_control;
+        view.blend_control[0] = s1.blend_control[0];
+        view.blend_control[1] = s1.blend_control[1];
+        view.color_control = s1.color_control;
+        view.color_target_mask = s1.target_mask;
+        std::memcpy(view.blend_constants, s1.blend_constants, sizeof(view.blend_constants));
+        view.depth_control = s1.depth_control;
+        view.depth_bounds_min = s1.depth_bounds[0];
+        view.depth_bounds_max = s1.depth_bounds[1];
+        view.stencil_control = s1.stencil_control;
+        view.stencil_ref_front = s1.stencil_ref;
+        view.color_base[0] = s1.color_base[0];
+        view.color_base[1] = s1.color_base[1];
+        view.cb_extent[0] = s1.cb_extent[0];
+        view.cb_extent[1] = s1.cb_extent[1];
+        view.depth_base = s1.depth_base;
+        view.db_extent = s1.db_extent;
+
+        const DirectDrawCompareResult ok_cmp = CompareDirectDrawRegs(s1, view, true, 2u, false);
+        assert(ok_cmp.Matched() && ok_cmp.detail_count == 0);
+
+        DirectRegView bad = view;
+        bad.cb_extent[1] ^= 1u;
+        bad.db_extent ^= 2u;
+        bad.polygon_control ^= 4u;
+        bad.stencil_ref_front ^= 1u;
+        bad.color_control ^= 8u;
+        const DirectDrawCompareResult bad_cmp = CompareDirectDrawRegs(s1, bad, true, 2u, false);
+        assert(!bad_cmp.Matched());
+        assert(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::ColorExtent)));
+        assert(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::DepthExtent)));
+        assert(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::PolygonControl)));
+        assert(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::StencilRef)));
+        assert(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::ColorControl)));
+        assert(!(bad_cmp.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::VsShader))));
+        assert(bad_cmp.detail_count == 5u);
+
+        // ---- Stage 5C: DirectDraw delta application, RT/DT trigger, VB/base eligibility, backpressure ----
+        using BbRenderBoundaryCore::ApplyDirectDrawToView;
+        using BbRenderBoundaryCore::ComputeDirectViewport;
+        using BbRenderBoundaryCore::DirectDispatchMinFree;
+        using BbRenderBoundaryCore::DirectDrawMinFree;
+        using BbRenderBoundaryCore::DirectIndirectBaseVtxLoc;
+        using BbRenderBoundaryCore::HasDirectRingHeadroom;
+
+        // Exact indirect base_vtx_loc mapping from eboot.elf (0x21699d0 / 0x2169ab0)
+        assert(DirectIndirectBaseVtxLoc(0u) == 2u);
+        assert(DirectIndirectBaseVtxLoc(0x200u) == 2u);
+        assert(DirectIndirectBaseVtxLoc(0x45u) == 6u);
+        assert(DirectIndirectBaseVtxLoc(0xadu) == 6u);
+        assert(DirectIndirectBaseVtxLoc(0x10u) == 4u);
+
+        // Ring backpressure headroom checks (prevents overwriting unconsumed direct draws)
+        static_assert(DirectDrawSlots == 16384u);
+        static_assert(DirectDispatchSlots == 2048u);
+        assert(HasDirectRingHeadroom(100u, 100u, DirectDrawSlots, DirectDrawMinFree));
+        assert(HasDirectRingHeadroom(100u + DirectDrawSlots - DirectDrawMinFree - 1u, 100u,
+                                     DirectDrawSlots, DirectDrawMinFree));
+        assert(!HasDirectRingHeadroom(100u + DirectDrawSlots - DirectDrawMinFree, 100u,
+                                      DirectDrawSlots, DirectDrawMinFree));
+        assert(!HasDirectRingHeadroom(90u, 100u, DirectDrawSlots, DirectDrawMinFree));
+        assert(HasDirectRingHeadroom(50u, 0u, DirectDispatchSlots, DirectDispatchMinFree));
+        assert(!HasDirectRingHeadroom(DirectDispatchSlots - DirectDispatchMinFree, 0u,
+                                      DirectDispatchSlots, DirectDispatchMinFree));
+
+        // Viewport math matches RasterizerState::apply (0x26d3505..0x26d3606)
+        {
+            const float vp[6] = {10.0f, 20.0f, 1280.0f, 720.0f, 0.25f, 0.75f};
+            float xs = 0, xo = 0, ys = 0, yo = 0, zs = 0, zo = 0;
+            std::int16_t sl = 0, st = 0, sr = 0, sb = 0;
+            ComputeDirectViewport(vp, xs, xo, ys, yo, zs, zo, sl, st, sr, sb);
+            assert(xs == 640.0f && xo == 650.0f);
+            assert(ys == -360.0f && yo == 380.0f);
+            assert(zs == 0.5f && zo == 0.25f);
+            assert(sl == 10 && st == 20 && sr == 1290 && sb == 740);
+        }
+
+        // Delta application updates ONLY dirty fields and preserves clean fields
+        DirectRegView applied = view;
+        DirectDrawState delta_rec = s1;
+        delta_rec.dirty = DD::StencilRef | DD::Viewport | DD::Index;
+        delta_rec.stencil_ref = 0x77u;
+        delta_rec.viewport[2] = 640.0f;
+        delta_rec.index_base = 0x80020000ull;
+        delta_rec.index_count = 128u;
+        delta_rec.clip_control = 0xdeadbeefu; // NOT dirty -> must not be applied
+        const std::uint32_t touched = ApplyDirectDrawToView(delta_rec, applied);
+        assert(touched == (DD::StencilRef | DD::Viewport | DD::Index));
+        assert(applied.stencil_ref_front == 0x77u);
+        assert(applied.vp_xscale == 320.0f);
+        assert(applied.index_base_addr == 0x80020000ull);
+        assert(applied.num_indices == 128u);
+        assert(applied.clipper_control == view.clipper_control);
+
+        // MatchesDirectBase + MatchesVertexBuffers + dirty_from_direct RestoreDirty
+        DirectShadowState direct_shadow{};
+        assert(!direct_shadow.MatchesDirectBase(0x1000ull, s1));
+        direct_shadow.Commit(s1, DD::All);
+        direct_shadow.context = 0x1000ull;
+        direct_shadow.synced_from_fallback = true;
+        std::uint64_t vb_ptr[32] = {};
+        std::uint64_t vb_addr[32] = {};
+        std::uint32_t vb_stride[32] = {};
+        std::uint32_t vb_offset[32] = {};
+        vb_ptr[0] = 0x500000ull;
+        vb_addr[0] = 0x90000000ull;
+        vb_stride[0] = 32u;
+        vb_offset[0] = 16u;
+        direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset);
+        assert(direct_shadow.MatchesDirectBase(0x1000ull, s1));
+        assert(!direct_shadow.MatchesDirectBase(0x2000ull, s1)); // different context
+        assert(direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+        vb_addr[0] = 0x91000000ull;
+        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+        vb_addr[0] = 0x90000000ull;
+        vb_offset[0] = 64u;
+        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+
+        // RT/DT change rejects direct fast path so OM::apply fast-clear/HTILE always runs
+        DirectDrawState rt_changed = s1;
+        rt_changed.color_base[0] = 0xa0000000ull;
+        assert(!direct_shadow.MatchesDirectBase(0x1000ull, rt_changed));
+        DirectDrawState vs_changed = s1;
+        vs_changed.vs_code ^= 0x1000ull;
+        assert(!direct_shadow.MatchesDirectBase(0x1000ull, vs_changed));
+        DirectDrawState rast_changed = s1;
+        rast_changed.rast_ptr ^= 0x100ull;
+        assert(!direct_shadow.MatchesDirectBase(0x1000ull, rast_changed));
+
+        // Per-context dirty tracking propagates into RestoreDirty; OnModeSwitch preserves dirty_ctxs
+        // so another context's pending invalidation survives a mode switch on the same thread.
+        assert(direct_shadow.MarkContextDirty(0x1000ull, DD::Viewport | DD::StencilRef));
+        assert((direct_shadow.RestoreDirty() & (DD::Viewport | DD::StencilRef)) ==
+               (DD::Viewport | DD::StencilRef));
+        direct_shadow.OnModeSwitch();
+        assert(!direct_shadow.synced_from_fallback);
+        assert(direct_shadow.PeekContextDirty(0x1000ull) == (DD::Viewport | DD::StencilRef));
+        assert(direct_shadow.TakeContextDirty(0x1000ull) == (DD::Viewport | DD::StencilRef));
+        assert(direct_shadow.RestoreDirty() == DD::All);
+
+        // Predicated-out direct draw: ApplyDirectDrawToView still updates regs/extents
+        DirectRegView pred_view = view;
+        DirectDrawState pred_rec = s1;
+        pred_rec.dirty = DD::BlendColor | DD::RtDt;
+        pred_rec.blend_constants[0] = 0.5f;
+        pred_rec.cb_extent[0] = (1080u << 16) | 1920u;
+        const std::uint32_t pred_touched = ApplyDirectDrawToView(pred_rec, pred_view);
+        assert(pred_touched == (DD::BlendColor | DD::RtDt));
+        assert(pred_view.blend_constants[0] == 0.5f);
+        assert(pred_view.cb_extent[0] == pred_rec.cb_extent[0]);
+    }
+
+    // ---- Stage 5C-Max: DirectStateCache, BuildDirectVbSharp, DirectLearnRing, independent state updates ----
+    {
+        using BbRenderBoundaryCore::BuildDirectVbSharp;
+        using BbRenderBoundaryCore::CompactSlots;
+        using BbRenderBoundaryCore::DirectBlendSnapshot;
+        using BbRenderBoundaryCore::DirectDrawState;
+        using BbRenderBoundaryCore::DirectDsSnapshot;
+        using BbRenderBoundaryCore::DirectLearnMeta;
+        using BbRenderBoundaryCore::DirectLearnSlot;
+        using BbRenderBoundaryCore::DirectProgSnapshot;
+        using BbRenderBoundaryCore::DirectRastSnapshot;
+        using BbRenderBoundaryCore::DirectRejectReason;
+        using BbRenderBoundaryCore::DirectRejectReasonName;
+        using BbRenderBoundaryCore::DirectShadowState;
+        using BbRenderBoundaryCore::DirectStateCache;
+        using BbRenderBoundaryCore::HashStateBytes;
+        using BbRenderBoundaryCore::ReadDirectLearnSlot;
+        using BbRenderBoundaryCore::WriteDirectLearnSlot;
+        namespace DD = BbRenderBoundaryCore::DirectDirty;
+
+        // Verify reject reason names cover every enum entry
+        for (std::size_t i = 0; i < static_cast<std::size_t>(DirectRejectReason::Count); ++i) {
+            const char* name = DirectRejectReasonName(static_cast<DirectRejectReason>(i));
+            assert(name && name[0] != '\0' && name[0] != '?');
+        }
+
+        // DirectStateCache insert / hit / duplicate / miss / capacity limit
+        DirectStateCache<DirectRastSnapshot, 16> rast_cache;
+        DirectRastSnapshot r1{};
+        r1.clipper_control = 0x11112222u;
+        r1.polygon_control = 0x33334444u;
+        r1.poly_offset[0] = 0x55556666u;
+        r1.mode_control = 0x7u;
+        r1.line_control = 0x8u;
+        r1.aa_config = 0x9u;
+        const std::uint8_t raw_a[24] = {1, 2, 3, 4};
+        const std::uint8_t raw_b[24] = {1, 2, 3, 5}; // same address could hold mutated bytes
+        const std::uint64_t k_a = HashStateBytes(raw_a, sizeof(raw_a), 0x5241535400000000ull);
+        const std::uint64_t k_b = HashStateBytes(raw_b, sizeof(raw_b), 0x5241535400000000ull);
+        assert(k_a != 0 && k_b != 0 && k_a != k_b);
+        assert(!rast_cache.Has(k_a));
+        assert(rast_cache.Store(k_a, r1));
+        assert(!rast_cache.Store(k_a, r1)); // duplicate insert returns false
+        assert(rast_cache.Has(k_a));
+        assert(!rast_cache.Has(k_b));
+        DirectRastSnapshot out_r{};
+        assert(rast_cache.Load(k_a, out_r));
+        assert(out_r.clipper_control == r1.clipper_control &&
+               out_r.polygon_control == r1.polygon_control &&
+               out_r.poly_offset[0] == r1.poly_offset[0] &&
+               out_r.mode_control == r1.mode_control &&
+               out_r.line_control == r1.line_control &&
+               out_r.aa_config == r1.aa_config);
+        assert(!rast_cache.Load(k_b, out_r));
+        assert(!rast_cache.Store(0, r1));
+        assert(!rast_cache.Has(0));
+
+        // Capacity safety: Cap=16 caps at 3/4 = 12 entries without infinite probing
+        std::size_t inserted = 1;
+        for (std::uint64_t k = 100; k < 200; ++k) {
+            if (rast_cache.Store(k, r1)) {
+                ++inserted;
+            }
+        }
+        assert(inserted == 12u);
+        assert(rast_cache.count.load() == 12u);
+        assert(rast_cache.Load(k_a, out_r));
+        rast_cache.Clear();
+        assert(!rast_cache.Has(k_a));
+        assert(rast_cache.count.load() == 0u);
+
+        // Verify DirectBlendSnapshot, DirectDsSnapshot, DirectProgSnapshot round-trip
+        DirectStateCache<DirectBlendSnapshot, 16> blend_cache;
+        DirectBlendSnapshot b1{};
+        b1.color_target_mask = 0xfu;
+        b1.color_control = 0x10u;
+        b1.blend_control[0] = 0x12345678u;
+        assert(blend_cache.Store(11u, b1));
+        DirectBlendSnapshot out_b{};
+        assert(blend_cache.Load(11u, out_b) && out_b.blend_control[0] == 0x12345678u);
+
+        DirectStateCache<DirectDsSnapshot, 16> ds_cache;
+        DirectDsSnapshot d1{};
+        d1.depth_control = 0x207u;
+        d1.stencil_ref_front_mask = 0x00ab0000u;
+        assert(ds_cache.Store(22u, d1));
+        DirectDsSnapshot out_d{};
+        assert(ds_cache.Load(22u, out_d) && out_d.stencil_ref_front_mask == 0x00ab0000u);
+
+        DirectStateCache<DirectProgSnapshot, 16> prog_cache;
+        DirectProgSnapshot p1{};
+        p1.num_interp = 7u;
+        p1.vs_program[0] = 0xdeadbeefu;
+        p1.ps_inputs[3] = 0x42u;
+        assert(prog_cache.Store(33u, p1));
+        DirectProgSnapshot out_p{};
+        assert(prog_cache.Load(33u, out_p) && out_p.num_interp == 7u &&
+               out_p.vs_program[0] == 0xdeadbeefu && out_p.ps_inputs[3] == 0x42u);
+
+        // BuildDirectVbSharp: verify exact bit math vs commitVertexBuffers (0x26cfcf0 + 0x10710c0)
+        const std::uint32_t tmpl[4] = {0x00000010u, 0xc0000001u, 0x00000000u, 0x040f0eac};
+        const std::uint64_t tmpl_base = 0x100000010ull;
+        const std::uint64_t buf_base = 0x200000000ull;
+        std::uint32_t vsharp[4] = {};
+        BuildDirectVbSharp(tmpl, tmpl_base, buf_base, 320u, 32u, 64u, false, vsharp);
+        assert(vsharp[0] == 0x00000050u);
+        assert(vsharp[1] == (0xc0000000u | 0x003u | (32u << 16)));
+        assert(vsharp[2] == 10u);
+        assert(vsharp[3] == ((0x040f0eac & 0xc7ffffffu) | (4u << 27)));
+        // Managed flags (0x6e0001): esi = 0x6e -> d1_swiz = 0x8000 | 0x3000 = 0xb000, d3_mtype = 0
+        BuildDirectVbSharp(tmpl, tmpl_base, buf_base, 320u, 32u, 64u, true, vsharp);
+        assert(vsharp[0] == 0x00000050u);
+        assert(vsharp[1] == (0xc0000000u | 0x003u | (32u << 16) | 0xb000u));
+        assert(vsharp[2] == 10u);
+        assert(vsharp[3] == (0x040f0eac & 0xc7ffffffu));
+
+        // DirectLearnRing round-trip & wraparound safety
+        auto learn_slots = std::make_unique<DirectLearnSlot[]>(CompactSlots);
+        DirectLearnMeta meta{};
+        meta.prog_key = 1001u;
+        meta.rast_key = 2002u;
+        meta.blend_key = 3003u;
+        meta.ds_key = 4004u;
+        assert(WriteDirectLearnSlot(learn_slots.get(), 42u, meta));
+        DirectLearnMeta out_meta{};
+        assert(ReadDirectLearnSlot(learn_slots.get(), 42u, out_meta));
+        assert(out_meta.prog_key == 1001u && out_meta.rast_key == 2002u &&
+               out_meta.blend_key == 3003u && out_meta.ds_key == 4004u);
+        assert(!ReadDirectLearnSlot(learn_slots.get(), 42u + CompactSlots, out_meta));
+
+        // DirectShadowState independent updates (prog, rast, blend, ds, vb) + MatchesDirectRtDt + RestoreDirty
+        DirectDrawState base{};
+        base.rt_valid_mask = 0x1u;
+        base.dt_valid = 1u;
+        base.color_base[0] = 0x80000000ull;
+        base.depth_base = 0x90000000ull;
+        base.vs_code = 0x10000ull;
+        base.ps_code = 0x20000ull;
+        base.input_layout = 0x30000ull;
+        base.prog_key = 111u;
+        base.rast_key = 222u;
+        base.blend_key = 333u;
+        base.ds_key = 444u;
+        base.rast_ptr = 0x1100ull;
+        base.blend_ptr = 0x2200ull;
+        base.ds_ptr = 0x3300ull;
+
+        DirectShadowState sh{};
+        sh.Commit(base, DD::All);
+        sh.context = 0x5555ull;
+        sh.synced_from_fallback = true;
+        assert(sh.MatchesDirectRtDt(0x5555ull, base));
+        assert(!sh.MatchesDirectRtDt(0x6666ull, base));
+
+        // Changing rast_key (even with same rast_ptr!) marks ONLY Rast dirty
+        DirectDrawState next = base;
+        next.rast_key = 223u;
+        assert(sh.MatchesDirectRtDt(0x5555ull, next));
+        std::uint32_t d = sh.ComputeDirty(next);
+        assert(d == DD::Rast);
+        sh.Commit(next, d);
+        assert(sh.MarkContextDirty(0x5555ull, d));
+
+        // Changing blend_key marks ONLY Blend dirty
+        next.blend_key = 334u;
+        d = sh.ComputeDirty(next);
+        assert(d == DD::Blend);
+        sh.Commit(next, d);
+        assert(sh.MarkContextDirty(0x5555ull, d));
+
+        // Changing ds_key marks ONLY DepthStencil dirty
+        next.ds_key = 445u;
+        d = sh.ComputeDirty(next);
+        assert(d == DD::DepthStencil);
+        sh.Commit(next, d);
+        assert(sh.MarkContextDirty(0x5555ull, d));
+
+        // Changing prog_key marks Prog | Vb dirty (still MatchesDirectRtDt!)
+        next.prog_key = 112u;
+        assert(sh.MatchesDirectRtDt(0x5555ull, next));
+        d = sh.ComputeDirty(next);
+        assert(d == (DD::Prog | DD::Vb));
+        sh.Commit(next, d);
+        assert(sh.MarkContextDirty(0x5555ull, d));
+
+        // RestoreDirty carries EVERY block touched by direct draws back for fallback invalidation
+        assert((sh.RestoreDirty() & (DD::Rast | DD::Blend | DD::DepthStencil | DD::Prog | DD::Vb)) ==
+               (DD::Rast | DD::Blend | DD::DepthStencil | DD::Prog | DD::Vb));
+
+        // RT/DT change still fails MatchesDirectRtDt
+        next.depth_base = 0x91000000ull;
+        assert(!sh.MatchesDirectRtDt(0x5555ull, next));
+
+        // Fallback -> direct: forcing Index dirty guarantees Index update even with same index_base
+        DirectDrawState fb = base;
+        fb.index_base = 0x80020000ull;
+        sh.Commit(fb, DD::All & ~DD::Index);
+        sh.MarkDirty(DD::Index);
+        sh.context = 0x5555ull;
+        sh.synced_from_fallback = true;
+        sh.NoteCmdbuf(0x400000ull, 0x401000ull);
+        assert((sh.ComputeDirty(fb) & DD::Index) != 0u);
+        assert(sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x401000ull));
+        assert(sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x40100cu));
+        // Command-buffer reset or rollover rejects direct fast path
+        assert(!sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x400ffcu));
+        assert(!sh.MatchesDirectRtDt(0x5555ull, fb, 0x410000ull, 0x410000ull));
+
+        // Multi-context dirty isolation: A direct -> B tessellated OnModeSwitch -> A fallback
+        DirectShadowState mc{};
+        assert(mc.MarkContextDirty(0xA000ull, DD::Blend | DD::Prog));
+        mc.context = 0xA000ull;
+        assert(mc.MarkContextDirty(0xB000ull, DD::Rast));
+        assert(mc.TakeContextDirty(0xB000ull) == DD::Rast);
+        mc.OnModeSwitch();
+        assert(mc.TakeContextDirty(0xB000ull) == 0u);
+        assert(mc.TakeContextDirty(0xA000ull) == (DD::Blend | DD::Prog));
+        assert(mc.TakeContextDirty(0xA000ull) == 0u);
+        // Target view/slice pointer mismatch rejects direct fast path even at same base address
+        std::uint64_t rt_a[8] = {0x9001000ull};
+        std::uint64_t rt_b[8] = {0x9002000ull};
+        sh.NoteTargets(rt_a, 0x9100000ull);
+        assert(sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x401000ull, rt_a, 0x9100000ull));
+        assert(!sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x401000ull, rt_b, 0x9100000ull));
+        assert(!sh.MatchesDirectRtDt(0x5555ull, fb, 0x400000ull, 0x401000ull, rt_a, 0x9200000ull));
+        // 5th simultaneous dirty context is rejected cleanly
+        assert(mc.MarkContextDirty(0x1ull, DD::Ia));
+        assert(mc.MarkContextDirty(0x2ull, DD::Ia));
+        assert(mc.MarkContextDirty(0x3ull, DD::Ia));
+        assert(mc.MarkContextDirty(0x4ull, DD::Ia));
+        assert(!mc.CanTrackContext(0x5ull));
+        assert(!mc.MarkContextDirty(0x5ull, DD::Ia));
+        assert(mc.CanTrackContext(0x3ull));
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

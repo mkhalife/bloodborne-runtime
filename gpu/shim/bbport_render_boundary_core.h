@@ -991,4 +991,1351 @@ struct CaptureTable {
     }
 };
 
+// ---- Stage 5B/5C: DirectDrawRecord / DirectDispatchRecord & shadow state ----
+
+constexpr std::size_t DirectDrawSlots = 1u << 14;    // 16384
+constexpr std::size_t DirectDispatchSlots = 1u << 11; // 2048
+constexpr std::uint64_t DirectDrawMinFree = 512u;
+constexpr std::uint64_t DirectDispatchMinFree = 64u;
+
+inline bool HasDirectRingHeadroom(std::uint64_t next_key, std::uint64_t consumed_key,
+                                  std::size_t slots = DirectDrawSlots,
+                                  std::uint64_t min_free = DirectDrawMinFree) {
+    if (min_free >= slots) {
+        return false;
+    }
+    if (next_key < consumed_key) {
+        return false;
+    }
+    return (next_key - consumed_key) < (slots - min_free);
+}
+
+/// Exact table from CG::GraphicsContext::drawIndirect / drawIndexedIndirect (0x21699d0/0x2169ab0):
+/// maps binder+0x00 mode dword to libGnm's base_vtx_loc SGPR offset.
+inline std::uint32_t DirectIndirectBaseVtxLoc(std::uint32_t binder_mode) {
+    if (binder_mode == 0u || binder_mode == 0x200u) {
+        return 2u;
+    }
+    if (binder_mode == 0x45u || binder_mode == 0xadu) {
+        return 6u;
+    }
+    return 4u;
+}
+
+namespace DirectDirty {
+constexpr std::uint32_t Ia = 1u << 0;
+constexpr std::uint32_t Rast = 1u << 1;
+constexpr std::uint32_t Viewport = 1u << 2;
+constexpr std::uint32_t Scissor = 1u << 3;
+constexpr std::uint32_t Blend = 1u << 4;
+constexpr std::uint32_t DepthStencil = 1u << 5;
+constexpr std::uint32_t RtDt = 1u << 6;
+constexpr std::uint32_t BlendColor = 1u << 7;
+constexpr std::uint32_t DepthBounds = 1u << 8;
+constexpr std::uint32_t StencilRef = 1u << 9;
+constexpr std::uint32_t Vs = 1u << 10;
+constexpr std::uint32_t Ps = 1u << 11;
+constexpr std::uint32_t Vb = 1u << 12;
+constexpr std::uint32_t Index = 1u << 13;
+constexpr std::uint32_t Prog = 1u << 14;
+constexpr std::uint32_t All = (1u << 15) - 1u;
+} // namespace DirectDirty
+
+// ---- Stage 5C-Max: per-reason reject counters, learned state caches, and direct VB V# update ----
+
+enum class DirectRejectReason : std::uint8_t {
+    TessOrGs = 0,
+    EmbeddedCb = 1,
+    NoPlan = 2,
+    UnseenSig = 3,
+    RingFull = 4,
+    NoCmdRoom = 5,
+    RtDtChanged = 6,
+    VsPsCache = 7,
+    RastCache = 8,
+    BlendCache = 9,
+    DsCache = 10,
+    Vb = 11,
+    ManagedIdx = 12,
+    ManagedVb = 13,
+    Count = 14,
+};
+
+inline const char* DirectRejectReasonName(DirectRejectReason r) {
+    static constexpr const char* kNames[static_cast<std::size_t>(DirectRejectReason::Count)] = {
+        "tess", "emb", "plan", "sig", "ring", "cmd", "rt_dt",
+        "prog", "rast", "blend", "ds", "vb", "midx", "mvb",
+    };
+    const auto idx = static_cast<std::size_t>(r);
+    return idx < static_cast<std::size_t>(DirectRejectReason::Count) ? kNames[idx] : "?";
+}
+
+constexpr std::uint32_t MaxDirectVbDescs = 16u;
+constexpr std::uint32_t MaxDirectVbDirect = 4u;
+constexpr std::uint32_t MaxGpuVbTableSlots = 64u;
+constexpr std::uint32_t DirectProgWords = 20u; // sizeof(AmdGpu::ShaderProgram) / 4
+
+struct DirectRastSnapshot {
+    std::uint32_t clipper_control = 0;
+    std::uint32_t polygon_control = 0;
+    std::uint32_t poly_offset[5] = {};
+    std::uint32_t mode_control = 0;
+    std::uint32_t line_control = 0;
+    std::uint32_t aa_config = 0;
+};
+
+struct DirectBlendSnapshot {
+    std::uint32_t blend_control[8] = {};
+    std::uint32_t color_control = 0;
+    std::uint32_t color_target_mask = 0;
+};
+
+struct DirectDsSnapshot {
+    std::uint32_t depth_control = 0;
+    std::uint32_t depth_render_control = 0;
+    std::uint32_t depth_render_override = 0;
+    std::uint32_t stencil_control = 0;
+    std::uint32_t stencil_ref_front_mask = 0; // bits [23:8] only; ref merged into [7:0] & [31:24]
+    std::uint32_t stencil_ref_back_mask = 0;
+};
+
+struct DirectProgSnapshot {
+    std::uint32_t vs_program[DirectProgWords] = {};
+    std::uint32_t ps_program[DirectProgWords] = {};
+    std::uint32_t stage_enable = 0;
+    std::uint32_t ps_input_addr = 0;
+    std::uint32_t ps_input_ena = 0;
+    std::uint32_t ps_inputs[32] = {};
+    std::uint32_t vs_output_config = 0;
+    std::uint32_t vs_output_control = 0;
+    std::uint32_t barycentric_control = 0;
+    std::uint32_t num_interp = 0;
+    std::uint32_t shader_pos_format = 0;
+    std::uint32_t z_export_format = 0;
+    std::uint32_t color_export_format = 0;
+    std::uint32_t color_shader_mask = 0;
+    std::uint32_t depth_shader_control = 0;
+    std::uint32_t vgt_instance_step_rate_0 = 0;
+    std::uint32_t vgt_instance_step_rate_1 = 0;
+    std::uint32_t enable_primitive_restart = 0;
+    std::uint32_t primitive_restart_index = 0;
+};
+
+struct DirectVbDescEntry {
+    std::uint8_t desc_idx = 0;  // table descriptor index (absolute, >= vb_table_start)
+    std::uint8_t reg_info = 0;  // direct user_data SGPR index (0..12) when is_direct == 1
+    std::uint8_t is_direct = 0; // 1 = binder+0x25b0, 0 = binder+0x25b4
+    std::uint8_t pad = 0;
+    std::uint32_t tmpl[4] = {};
+    std::uint64_t tmpl_base = 0;
+};
+
+struct DirectVbSlotRange {
+    std::uint8_t slot = 0;        // CgDrawState VB slot (0..31)
+    std::uint8_t first_entry = 0; // index into DirectProgVbMap::entries
+    std::uint8_t entry_count = 0;
+    std::uint8_t pad = 0;
+};
+
+struct DirectProgVbMap {
+    std::uint32_t direct_mask = 0;
+    std::uint32_t table_mask = 0;
+    std::uint8_t vb_table_start = 0;
+    std::uint8_t vb_table_count = 0;
+    std::uint8_t vb_table_reg = 0xffu;
+    std::uint8_t slot_count = 0;
+    std::uint8_t entry_count = 0;
+    std::uint8_t supported = 0;
+    std::uint8_t vs_has_emb_cb = 0;
+    std::uint8_t ps_has_emb_cb = 0;
+    std::uint32_t init_table[MaxDirectVbDescs][4] = {};
+    DirectVbSlotRange slots[MaxDirectVbDescs] = {};
+    DirectVbDescEntry entries[MaxDirectVbDescs] = {};
+};
+
+/// Exact V# builder matching CG::ResourceBinder::commitVertexBuffers (0x26cfeaa..0x26cff2a)
+/// and libGnm's setBase (0x1070710), setStride (0x1070730), setNumRecords (0x10707b0),
+/// setResourceMemoryType (0x10710c0).
+inline void BuildDirectVbSharp(const std::uint32_t tmpl[4], std::uint64_t tmpl_base,
+                               std::uint64_t buf_base, std::uint32_t buf_size,
+                               std::uint32_t stride, std::uint32_t offset,
+                               bool managed, std::uint32_t out[4]) {
+    const std::uint64_t addr = buf_base + tmpl_base + offset;
+    const std::uint32_t num_records = stride ? (buf_size / stride) : 0u;
+    const std::uint32_t fmt_flags = managed ? 0x6e0001u : 0x100000u;
+    const std::uint32_t esi = fmt_flags >> 16;
+    const std::uint32_t ecx = fmt_flags & 1u;
+    const std::uint32_t d3_mtype = ((esi >> 2) & 4u) << 27;
+    const std::uint32_t d1_swiz = ((esi & 3u) << 14) | (ecx ? 0x3000u : 0u);
+    out[0] = static_cast<std::uint32_t>(addr);
+    out[1] = (tmpl[1] & 0xc0000000u) |
+             static_cast<std::uint32_t>((addr >> 32) & 0xfffu) |
+             ((stride << 16) & 0x3fff0000u) |
+             d1_swiz;
+    out[2] = num_records;
+    out[3] = (tmpl[3] & 0xc7ffffffu) | d3_mtype;
+}
+
+inline std::uint64_t HashStateBytes(const void* data, std::size_t size,
+                                    std::uint64_t seed = 0xcbf29ce484222325ull) {
+    std::uint64_t h = seed;
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (; i < size; ++i) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+    return h | 1ull;
+}
+
+/// Fixed-capacity open-addressed snapshot cache.
+/// - Cold miss Store() is single-writer (or externally serialized by caller mutex).
+/// - Hot path Has() / Load() is 100% lock-free using acquire/release + per-slot seqlock.
+template <typename T, std::size_t Cap>
+struct DirectStateCache {
+    static_assert((Cap & (Cap - 1u)) == 0u && Cap >= 16u, "Cap must be a power of 2 >= 16");
+    static constexpr std::size_t Mask = Cap - 1u;
+
+    struct Slot {
+        std::atomic<std::uint64_t> key{0};
+        std::atomic<std::uint32_t> seq{0}; // odd while writing
+        T val{};
+    };
+
+    std::vector<Slot> slots;
+    std::atomic<std::size_t> count{0};
+
+    DirectStateCache() : slots(Cap) {}
+
+    static std::size_t SlotIndex(std::uint64_t key) {
+        std::uint64_t h = key * 0x9e3779b97f4a7c15ull;
+        return static_cast<std::size_t>(h ^ (h >> 32)) & Mask;
+    }
+
+    bool Has(std::uint64_t key) const {
+        if (!key) {
+            return false;
+        }
+        std::size_t idx = SlotIndex(key);
+        for (std::size_t step = 0; step < Cap; ++step) {
+            const std::uint64_t k = slots[idx].key.load(std::memory_order_acquire);
+            if (k == key) {
+                return true;
+            }
+            if (k == 0) {
+                return false;
+            }
+            idx = (idx + 1u) & Mask;
+        }
+        return false;
+    }
+
+    bool Load(std::uint64_t key, T& out) const {
+        if (!key) {
+            return false;
+        }
+        std::size_t idx = SlotIndex(key);
+        for (std::size_t step = 0; step < Cap; ++step) {
+            const Slot& slot = slots[idx];
+            const std::uint64_t k = slot.key.load(std::memory_order_acquire);
+            if (k == key) {
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    const std::uint32_t s = slot.seq.load(std::memory_order_acquire);
+                    if (s & 1u) {
+                        continue;
+                    }
+                    out = slot.val;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (slot.seq.load(std::memory_order_relaxed) == s) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (k == 0) {
+                return false;
+            }
+            idx = (idx + 1u) & Mask;
+        }
+        return false;
+    }
+
+    /// Returns true if inserted, false if already present or cache at load limit.
+    /// Caller must serialize concurrent Store() calls (single writer or external mutex).
+    bool Store(std::uint64_t key, const T& val) {
+        if (!key) {
+            return false;
+        }
+        std::size_t idx = SlotIndex(key);
+        for (std::size_t step = 0; step < Cap; ++step) {
+            Slot& slot = slots[idx];
+            const std::uint64_t k = slot.key.load(std::memory_order_relaxed);
+            if (k == key) {
+                return false;
+            }
+            if (k == 0) {
+                if (count.load(std::memory_order_relaxed) >= (Cap * 3u) / 4u) {
+                    return false;
+                }
+                const std::uint32_t s = slot.seq.load(std::memory_order_relaxed);
+                slot.seq.store(s + 1u, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_release);
+                slot.val = val;
+                slot.seq.store(s + 2u, std::memory_order_release);
+                slot.key.store(key, std::memory_order_release);
+                count.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            idx = (idx + 1u) & Mask;
+        }
+        return false;
+    }
+
+    void Clear() {
+        for (auto& slot : slots) {
+            slot.key.store(0, std::memory_order_release);
+            slot.seq.store(0, std::memory_order_release);
+        }
+        count.store(0, std::memory_order_release);
+    }
+};
+
+struct DirectLearnMeta {
+    std::uint64_t key = 0;
+    std::uint64_t prog_key = 0;
+    std::uint64_t rast_key = 0;
+    std::uint64_t blend_key = 0;
+    std::uint64_t ds_key = 0;
+    std::uint32_t valid = 0;
+    std::uint32_t pad = 0;
+};
+
+struct alignas(64) DirectLearnSlot {
+    std::atomic<std::uint32_t> sequence{0};
+    std::uint32_t pad = 0;
+    DirectLearnMeta meta{};
+};
+static_assert(sizeof(DirectLearnSlot) == 64u, "DirectLearnSlot must be one cache line");
+
+inline bool WriteDirectLearnSlot(DirectLearnSlot* ring, std::uint64_t key,
+                                 const DirectLearnMeta& meta) {
+    if (!ring || !key) {
+        return false;
+    }
+    DirectLearnSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
+    std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
+    if ((s & 1u) ||
+        !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.meta = meta;
+    slot.meta.key = key;
+    slot.meta.valid = 1u;
+    slot.sequence.store(s + 2u, std::memory_order_release);
+    return true;
+}
+
+inline bool ReadDirectLearnSlot(const DirectLearnSlot* ring, std::uint64_t key,
+                                DirectLearnMeta& out) {
+    if (!ring || !key) {
+        return false;
+    }
+    const DirectLearnSlot& slot = ring[std::size_t(key) & (CompactSlots - 1u)];
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const std::uint32_t s = slot.sequence.load(std::memory_order_acquire);
+        if (s & 1u) {
+            continue;
+        }
+        const std::uint64_t seen_key = slot.meta.key;
+        if (seen_key == key) {
+            out = slot.meta;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.sequence.load(std::memory_order_relaxed) == s) {
+            return seen_key == key && out.valid != 0u;
+        }
+    }
+    return false;
+}
+
+constexpr std::uint32_t DirectDrawFlagIndexed = 1u << 0;
+constexpr std::uint32_t DirectDrawFlagIndirect = 1u << 1;
+constexpr std::uint32_t DirectDrawFlagInstanced = 1u << 2;
+constexpr std::uint32_t DirectDrawFlagHasRast = 1u << 3;
+constexpr std::uint32_t DirectDrawFlagScissorEnable = 1u << 4;
+constexpr std::uint32_t DirectDrawFlagHasBlend = 1u << 5;
+constexpr std::uint32_t DirectDrawFlagHasDepthStencil = 1u << 6;
+constexpr std::uint32_t DirectDrawFlagHasCompact = 1u << 7;
+constexpr std::uint32_t DirectDrawFlagHasColorControl = 1u << 8;
+constexpr std::uint32_t DirectDrawFlagHasPrimRestart = 1u << 9;
+constexpr std::uint32_t DirectDrawFlagHasBaseVertex = 1u << 10;
+constexpr std::uint32_t DirectDrawFlagHasVbDirect = 1u << 11;
+constexpr std::uint32_t DirectDrawFlagHasVbTable = 1u << 12;
+
+constexpr std::uint32_t DirectDispatchFlagIndirect = 1u << 0;
+constexpr std::uint32_t DirectDispatchFlagHasCompact = 1u << 1;
+
+struct DirectDrawState {
+    std::uint32_t flags = 0;
+    std::uint32_t dirty = 0;
+    std::uint64_t key = 0;
+    std::uint8_t method = 0;
+    std::uint8_t rt_valid_mask = 0;
+    std::uint8_t dt_valid = 0;
+    std::uint8_t stencil_ref = 0;
+    // IA
+    std::uint32_t topology = 0;
+    std::uint32_t index_format = 0;
+    std::uint32_t index_count = 0;
+    std::uint32_t instance_count = 0;
+    std::uint32_t base_vertex = 0;
+    std::uint32_t index_offset = 0;
+    std::uint32_t prim_restart_enable = 0;
+    std::uint32_t prim_restart_index = 0;
+    std::uint64_t index_base = 0;
+    std::uint64_t input_layout = 0;
+    // State block pointers (used for delta-encoded shadow comparisons)
+    std::uint64_t rast_ptr = 0;
+    std::uint64_t blend_ptr = 0;
+    std::uint64_t ds_ptr = 0;
+    // Rasterizer
+    std::uint32_t clip_control = 0;
+    std::uint32_t polygon_control = 0;
+    // Dynamic viewport/scissor 0
+    float viewport[6] = {};
+    std::int32_t scissor[4] = {};
+    // Output merger: blend & depth-stencil
+    std::uint32_t target_mask = 0;
+    std::uint32_t color_control = 0;
+    std::uint32_t blend_control[8] = {};
+    std::uint32_t depth_control = 0;
+    std::uint32_t stencil_control = 0;
+    float blend_constants[4] = {};
+    float depth_bounds[2] = {};
+    // Render/depth targets (base addr + CbDbExtent raw hint)
+    std::uint64_t color_base[8] = {};
+    std::uint32_t cb_extent[8] = {};
+    std::uint64_t depth_base = 0;
+    std::uint32_t db_extent = 0;
+    // Indirect draw args (Stage 5C)
+    std::uint64_t indirect_args_addr = 0;
+    std::uint32_t indirect_data_offset = 0;
+    std::uint32_t indirect_base_vtx_loc = 0;
+    // Shaders
+    std::uint64_t vs_code = 0;
+    std::uint64_t ps_code = 0;
+    // Stage 5C-Max: content-hashed state-block keys & active vertex buffer descriptors
+    std::uint64_t prog_key = 0;
+    std::uint64_t rast_key = 0;
+    std::uint64_t blend_key = 0;
+    std::uint64_t ds_key = 0;
+    std::uint8_t vb_table_start = 0;
+    std::uint8_t vb_table_count = 0;
+    std::uint8_t vb_table_reg = 0xffu;
+    std::uint8_t vb_direct_count = 0;
+    std::uint8_t vb_direct_reg[MaxDirectVbDirect] = {};
+    std::uint32_t vb_direct[MaxDirectVbDirect][4] = {};
+    std::uint32_t vb_table[MaxDirectVbDescs][4] = {};
+    // Embedded compact flat resource snapshot
+    CompactFlatSnapshot flat{};
+};
+
+struct alignas(64) DirectDrawRecord {
+    std::atomic<std::uint32_t> sequence{0}; // odd while writing
+    DirectDrawState state{};
+};
+static_assert(alignof(DirectDrawRecord) == 64u, "DirectDrawRecord must be cache-line aligned");
+static_assert((DirectDrawSlots & (DirectDrawSlots - 1u)) == 0u, "DirectDrawSlots must be power of 2");
+
+struct DirectDispatchState {
+    std::uint32_t flags = 0;
+    std::uint32_t pad = 0;
+    std::uint64_t key = 0;
+    std::uint64_t cs_code = 0;
+    std::uint64_t indirect_args_addr = 0;
+    std::uint32_t dim_x = 0;
+    std::uint32_t dim_y = 0;
+    std::uint32_t dim_z = 0;
+    std::uint32_t indirect_offset = 0;
+    std::uint64_t writable[MaxFlatWritable] = {};
+    CompactFlatSnapshot flat{};
+};
+
+struct alignas(64) DirectDispatchRecord {
+    std::atomic<std::uint32_t> sequence{0}; // odd while writing
+    DirectDispatchState state{};
+};
+static_assert(alignof(DirectDispatchRecord) == 64u, "DirectDispatchRecord must be cache-line aligned");
+static_assert((DirectDispatchSlots & (DirectDispatchSlots - 1u)) == 0u,
+              "DirectDispatchSlots must be power of 2");
+
+struct DirectDrawRing {
+    DirectDrawRecord* slots = nullptr;
+
+    explicit DirectDrawRing(DirectDrawRecord* s = nullptr) : slots(s) {}
+
+    bool Publish(const DirectDrawState& src) {
+        if (!slots) {
+            return false;
+        }
+        DirectDrawRecord& slot = slots[std::size_t(src.key) & (DirectDrawSlots - 1u)];
+        std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
+        if ((s & 1u) ||
+            !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+            return false;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.state = src;
+        slot.sequence.store(s + 2u, std::memory_order_release);
+        return true;
+    }
+
+    bool Read(std::uint64_t key, DirectDrawState& out) const {
+        if (!slots) {
+            return false;
+        }
+        const DirectDrawRecord& slot = slots[std::size_t(key) & (DirectDrawSlots - 1u)];
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const std::uint32_t s = slot.sequence.load(std::memory_order_acquire);
+            if (s & 1u) {
+                continue;
+            }
+            const std::uint64_t seen_key = slot.state.key;
+            if (seen_key == key) {
+                out = slot.state;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.sequence.load(std::memory_order_relaxed) == s) {
+                return seen_key == key;
+            }
+        }
+        return false;
+    }
+};
+
+struct DirectDispatchRing {
+    DirectDispatchRecord* slots = nullptr;
+
+    explicit DirectDispatchRing(DirectDispatchRecord* s = nullptr) : slots(s) {}
+
+    bool Publish(const DirectDispatchState& src) {
+        if (!slots) {
+            return false;
+        }
+        DirectDispatchRecord& slot = slots[std::size_t(src.key) & (DirectDispatchSlots - 1u)];
+        std::uint32_t s = slot.sequence.load(std::memory_order_relaxed);
+        if ((s & 1u) ||
+            !slot.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+            return false;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.state = src;
+        slot.sequence.store(s + 2u, std::memory_order_release);
+        return true;
+    }
+
+    bool Read(std::uint64_t key, DirectDispatchState& out) const {
+        if (!slots) {
+            return false;
+        }
+        const DirectDispatchRecord& slot = slots[std::size_t(key) & (DirectDispatchSlots - 1u)];
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const std::uint32_t s = slot.sequence.load(std::memory_order_acquire);
+            if (s & 1u) {
+                continue;
+            }
+            const std::uint64_t seen_key = slot.state.key;
+            if (seen_key == key) {
+                out = slot.state;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.sequence.load(std::memory_order_relaxed) == s) {
+                return seen_key == key;
+            }
+        }
+        return false;
+    }
+};
+
+/// Pure per-context shadow state shared between `direct-check` (Stage 5B) and `direct` (Stage 5C).
+/// Tracks last committed state pointers and dynamic values plus `dirty_shadow` so any fallback,
+/// RT/DT transition, or mode switch restores every mutated register block deterministically.
+struct DirectShadowState {
+    static constexpr std::size_t MaxDirtyCtx = 4;
+    struct DirtyCtx {
+        std::uint64_t ctx = 0;
+        std::uint32_t dirty = 0;
+    };
+
+    bool initialized = false;
+    bool synced_from_fallback = false;
+    std::uint32_t dirty_shadow = DirectDirty::All;
+    DirtyCtx dirty_ctxs[MaxDirtyCtx] = {};
+    std::uint64_t context = 0;
+    std::uint64_t cmdbuf_begin = 0;
+    std::uint64_t last_cmdbuf_ptr = 0;
+    std::uint64_t rt_ptr[8] = {};
+    std::uint64_t dt_ptr = 0;
+
+    bool CanTrackContext(std::uint64_t ctx) const {
+        for (const auto& entry : dirty_ctxs) {
+            if (entry.ctx == ctx || entry.ctx == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool MarkContextDirty(std::uint64_t ctx, std::uint32_t mask) {
+        if (!ctx || !mask) {
+            return true;
+        }
+        DirtyCtx* free_slot = nullptr;
+        for (auto& entry : dirty_ctxs) {
+            if (entry.ctx == ctx) {
+                entry.dirty |= mask;
+                return true;
+            }
+            if (!free_slot && entry.ctx == 0) {
+                free_slot = &entry;
+            }
+        }
+        if (!free_slot) {
+            return false;
+        }
+        free_slot->ctx = ctx;
+        free_slot->dirty = mask;
+        return true;
+    }
+
+    std::uint32_t PeekContextDirty(std::uint64_t ctx) const {
+        for (const auto& entry : dirty_ctxs) {
+            if (entry.ctx == ctx) {
+                return entry.dirty;
+            }
+        }
+        return 0u;
+    }
+
+    std::uint32_t TakeContextDirty(std::uint64_t ctx) {
+        for (auto& entry : dirty_ctxs) {
+            if (entry.ctx == ctx) {
+                const std::uint32_t d = entry.dirty;
+                entry.ctx = 0;
+                entry.dirty = 0;
+                return d;
+            }
+        }
+        return 0u;
+    }
+
+    void ClearContextDirty(std::uint64_t ctx) {
+        (void)TakeContextDirty(ctx);
+    }
+
+    void NoteTargets(const std::uint64_t next_rt[8], std::uint64_t next_dt) {
+        std::memcpy(rt_ptr, next_rt, sizeof(rt_ptr));
+        dt_ptr = next_dt;
+    }
+
+    void NoteCmdbuf(std::uint64_t begin, std::uint64_t ptr) {
+        cmdbuf_begin = begin;
+        last_cmdbuf_ptr = ptr;
+    }
+
+    std::uint64_t rast_ptr = 0;
+    std::uint64_t blend_ptr = 0;
+    std::uint64_t ds_ptr = 0;
+    std::uint64_t input_layout = 0;
+    std::uint64_t vs_code = 0;
+    std::uint64_t ps_code = 0;
+    // Stage 5C-Max: content-hashed state-block keys
+    std::uint64_t prog_key = 0;
+    std::uint64_t rast_key = 0;
+    std::uint64_t blend_key = 0;
+    std::uint64_t ds_key = 0;
+    // Active vertex buffer bindings (compared directly on guest side before direct draw fast path)
+    std::uint64_t vb_ptr[32] = {};
+    std::uint64_t vb_addr[32] = {};
+    std::uint32_t vb_stride[32] = {};
+    std::uint32_t vb_offset[32] = {};
+
+    std::uint32_t topology = 0;
+    std::uint32_t index_format = 0;
+    std::uint32_t flags = 0;
+    std::uint64_t index_base = 0;
+
+    std::uint32_t clip_control = 0;
+    std::uint32_t polygon_control = 0;
+    std::uint32_t target_mask = 0;
+    std::uint32_t color_control = 0;
+    std::uint32_t blend_control[8] = {};
+    std::uint32_t depth_control = 0;
+    std::uint32_t stencil_control = 0;
+
+    float viewport[6] = {};
+    std::int32_t scissor[4] = {};
+    float blend_constants[4] = {};
+    float depth_bounds[2] = {};
+    std::uint8_t stencil_ref = 0;
+
+    std::uint8_t rt_valid_mask = 0;
+    std::uint8_t dt_valid = 0;
+    std::uint64_t color_base[8] = {};
+    std::uint32_t cb_extent[8] = {};
+    std::uint64_t depth_base = 0;
+    std::uint32_t db_extent = 0;
+
+    std::uint32_t ComputeDirty(const DirectDrawState& next) const {
+        if (!initialized) {
+            return DirectDirty::All;
+        }
+        std::uint32_t d = dirty_shadow;
+        if (next.topology != topology || next.index_format != index_format ||
+            next.input_layout != input_layout ||
+            (next.flags & (DirectDrawFlagIndexed | DirectDrawFlagHasPrimRestart)) !=
+                (flags & (DirectDrawFlagIndexed | DirectDrawFlagHasPrimRestart))) {
+            d |= DirectDirty::Ia;
+        }
+        if (next.input_layout != input_layout) {
+            d |= DirectDirty::Vb;
+        }
+        if (next.index_base != index_base || next.index_format != index_format) {
+            d |= DirectDirty::Index;
+        }
+        if (next.rast_ptr != rast_ptr || next.rast_key != rast_key ||
+            next.clip_control != clip_control || next.polygon_control != polygon_control ||
+            (next.flags & (DirectDrawFlagHasRast | DirectDrawFlagScissorEnable)) !=
+                (flags & (DirectDrawFlagHasRast | DirectDrawFlagScissorEnable))) {
+            d |= DirectDirty::Rast;
+        }
+        if (std::memcmp(next.viewport, viewport, sizeof(viewport)) != 0) {
+            d |= DirectDirty::Viewport;
+        }
+        if (std::memcmp(next.scissor, scissor, sizeof(scissor)) != 0 ||
+            (next.flags & DirectDrawFlagScissorEnable) != (flags & DirectDrawFlagScissorEnable)) {
+            d |= DirectDirty::Scissor;
+        }
+        if (next.blend_ptr != blend_ptr || next.blend_key != blend_key ||
+            next.target_mask != target_mask ||
+            next.color_control != color_control ||
+            (next.flags & DirectDrawFlagHasBlend) != (flags & DirectDrawFlagHasBlend) ||
+            std::memcmp(next.blend_control, blend_control, sizeof(blend_control)) != 0) {
+            d |= DirectDirty::Blend;
+        }
+        if (next.ds_ptr != ds_ptr || next.ds_key != ds_key ||
+            next.depth_control != depth_control ||
+            next.stencil_control != stencil_control ||
+            (next.flags & DirectDrawFlagHasDepthStencil) != (flags & DirectDrawFlagHasDepthStencil)) {
+            d |= DirectDirty::DepthStencil;
+        }
+        if (next.rt_valid_mask != rt_valid_mask || next.dt_valid != dt_valid ||
+            next.depth_base != depth_base || next.db_extent != db_extent ||
+            std::memcmp(next.color_base, color_base, sizeof(color_base)) != 0 ||
+            std::memcmp(next.cb_extent, cb_extent, sizeof(cb_extent)) != 0) {
+            d |= DirectDirty::RtDt;
+        }
+        if (std::memcmp(next.blend_constants, blend_constants, sizeof(blend_constants)) != 0) {
+            d |= DirectDirty::BlendColor;
+        }
+        if (std::memcmp(next.depth_bounds, depth_bounds, sizeof(depth_bounds)) != 0) {
+            d |= DirectDirty::DepthBounds;
+        }
+        if (next.stencil_ref != stencil_ref) {
+            d |= DirectDirty::StencilRef;
+        }
+        if (next.vs_code != vs_code) {
+            d |= DirectDirty::Vs | DirectDirty::Prog;
+        }
+        if (next.ps_code != ps_code) {
+            d |= DirectDirty::Ps | DirectDirty::Prog;
+        }
+        if (next.input_layout != input_layout || next.prog_key != prog_key) {
+            d |= DirectDirty::Prog | DirectDirty::Vb;
+        }
+        return d;
+    }
+
+    void Commit(const DirectDrawState& next, std::uint32_t dirty_mask) {
+        if (dirty_mask & DirectDirty::Ia) {
+            topology = next.topology;
+            index_format = next.index_format;
+            input_layout = next.input_layout;
+            flags = (flags & ~(DirectDrawFlagIndexed | DirectDrawFlagHasPrimRestart)) |
+                    (next.flags & (DirectDrawFlagIndexed | DirectDrawFlagHasPrimRestart));
+        }
+        if (dirty_mask & DirectDirty::Vb) {
+            input_layout = next.input_layout;
+        }
+        if (dirty_mask & DirectDirty::Index) {
+            index_base = next.index_base;
+            index_format = next.index_format;
+        }
+        if (dirty_mask & DirectDirty::Rast) {
+            rast_ptr = next.rast_ptr;
+            rast_key = next.rast_key;
+            clip_control = next.clip_control;
+            polygon_control = next.polygon_control;
+            flags = (flags & ~(DirectDrawFlagHasRast | DirectDrawFlagScissorEnable)) |
+                    (next.flags & (DirectDrawFlagHasRast | DirectDrawFlagScissorEnable));
+        }
+        if (dirty_mask & DirectDirty::Viewport) {
+            std::memcpy(viewport, next.viewport, sizeof(viewport));
+        }
+        if (dirty_mask & DirectDirty::Scissor) {
+            std::memcpy(scissor, next.scissor, sizeof(scissor));
+            flags = (flags & ~DirectDrawFlagScissorEnable) |
+                    (next.flags & DirectDrawFlagScissorEnable);
+        }
+        if (dirty_mask & DirectDirty::Blend) {
+            blend_ptr = next.blend_ptr;
+            blend_key = next.blend_key;
+            target_mask = next.target_mask;
+            color_control = next.color_control;
+            std::memcpy(blend_control, next.blend_control, sizeof(blend_control));
+            flags = (flags & ~DirectDrawFlagHasBlend) | (next.flags & DirectDrawFlagHasBlend);
+        }
+        if (dirty_mask & DirectDirty::DepthStencil) {
+            ds_ptr = next.ds_ptr;
+            ds_key = next.ds_key;
+            depth_control = next.depth_control;
+            stencil_control = next.stencil_control;
+            flags = (flags & ~DirectDrawFlagHasDepthStencil) |
+                    (next.flags & DirectDrawFlagHasDepthStencil);
+        }
+        if (dirty_mask & DirectDirty::RtDt) {
+            rt_valid_mask = next.rt_valid_mask;
+            dt_valid = next.dt_valid;
+            std::memcpy(color_base, next.color_base, sizeof(color_base));
+            std::memcpy(cb_extent, next.cb_extent, sizeof(cb_extent));
+            depth_base = next.depth_base;
+            db_extent = next.db_extent;
+        }
+        if (dirty_mask & DirectDirty::BlendColor) {
+            std::memcpy(blend_constants, next.blend_constants, sizeof(blend_constants));
+        }
+        if (dirty_mask & DirectDirty::DepthBounds) {
+            std::memcpy(depth_bounds, next.depth_bounds, sizeof(depth_bounds));
+        }
+        if (dirty_mask & DirectDirty::StencilRef) {
+            stencil_ref = next.stencil_ref;
+        }
+        if (dirty_mask & DirectDirty::Vs) {
+            vs_code = next.vs_code;
+        }
+        if (dirty_mask & DirectDirty::Ps) {
+            ps_code = next.ps_code;
+        }
+        if (dirty_mask & DirectDirty::Prog) {
+            prog_key = next.prog_key;
+            vs_code = next.vs_code;
+            ps_code = next.ps_code;
+            input_layout = next.input_layout;
+        }
+        dirty_shadow &= ~dirty_mask;
+        initialized = true;
+    }
+
+    void MarkDirty(std::uint32_t bits) {
+        dirty_shadow |= bits;
+    }
+
+    /// Detects RT/DT transitions and forces dependent output state blocks dirty in the shadow.
+    bool OnRtDtTransition(std::uint8_t new_rt_mask, const std::uint64_t new_cb[8],
+                          const std::uint32_t new_cb_ext[8], bool new_dt_valid,
+                          std::uint64_t new_db, std::uint32_t new_db_ext) {
+        const std::uint8_t dt_u8 = new_dt_valid ? 1u : 0u;
+        const bool changed = !initialized || new_rt_mask != rt_valid_mask || dt_u8 != dt_valid ||
+                             new_db != depth_base || new_db_ext != db_extent ||
+                             std::memcmp(new_cb, color_base, sizeof(color_base)) != 0 ||
+                             std::memcmp(new_cb_ext, cb_extent, sizeof(cb_extent)) != 0;
+        if (changed) {
+            dirty_shadow |= DirectDirty::RtDt | DirectDirty::Blend | DirectDirty::DepthStencil |
+                            DirectDirty::Viewport | DirectDirty::Scissor;
+        }
+        return changed;
+    }
+
+    /// Mode switch (e.g. direct -> fallback PM4 or graphics -> compute): invalidate shadow.
+    void OnModeSwitch() {
+        // Do not clear dirty_ctxs: fallback already took its own context's bits, and another
+        // context's pending invalidation must survive a mode switch on this thread.
+        initialized = false;
+        synced_from_fallback = false;
+        dirty_shadow = DirectDirty::All;
+        context = 0;
+        cmdbuf_begin = 0;
+        last_cmdbuf_ptr = 0;
+        std::memset(rt_ptr, 0, sizeof(rt_ptr));
+        dt_ptr = 0;
+    }
+
+    /// Stage 5C-Max: checks whether context, command buffer, and RT/DT (including target view
+    /// pointers so different array slices never alias) match the last committed state.
+    bool MatchesDirectRtDt(std::uint64_t next_context, const DirectDrawState& next,
+                           std::uint64_t next_cmdbuf_begin = 0,
+                           std::uint64_t next_cmdbuf_ptr = 0,
+                           const std::uint64_t next_rt_ptr[8] = nullptr,
+                           std::uint64_t next_dt_ptr = 0) const {
+        if (!initialized || !synced_from_fallback || context != next_context) {
+            return false;
+        }
+        if ((next_cmdbuf_begin != 0 || cmdbuf_begin != 0) &&
+            (next_cmdbuf_begin != cmdbuf_begin || next_cmdbuf_ptr < last_cmdbuf_ptr)) {
+            return false;
+        }
+        if (next_rt_ptr &&
+            (std::memcmp(next_rt_ptr, rt_ptr, sizeof(rt_ptr)) != 0 || next_dt_ptr != dt_ptr)) {
+            return false;
+        }
+        if (next.rt_valid_mask != rt_valid_mask || next.dt_valid != dt_valid ||
+            next.depth_base != depth_base || next.db_extent != db_extent ||
+            std::memcmp(next.color_base, color_base, sizeof(color_base)) != 0 ||
+            std::memcmp(next.cb_extent, cb_extent, sizeof(cb_extent)) != 0) {
+            return false;
+        }
+        return true;
+    }
+
+    /// Pure helper: checks whether all non-delta state blocks required for a Stage 5C direct draw
+    /// match the last committed fallback/direct state (same context, RT/DT, VS/PS, input layout,
+    /// rast/blend/ds pointers).
+    bool MatchesDirectBase(std::uint64_t next_context, const DirectDrawState& next) const {
+        if (!initialized || !synced_from_fallback || context != next_context) {
+            return false;
+        }
+        if (next.vs_code != vs_code || next.ps_code != ps_code ||
+            next.input_layout != input_layout ||
+            next.rast_ptr != rast_ptr || next.blend_ptr != blend_ptr || next.ds_ptr != ds_ptr) {
+            return false;
+        }
+        if ((next.flags & (DirectDrawFlagHasRast | DirectDrawFlagScissorEnable |
+                           DirectDrawFlagHasBlend | DirectDrawFlagHasDepthStencil)) !=
+            (flags & (DirectDrawFlagHasRast | DirectDrawFlagScissorEnable |
+                      DirectDrawFlagHasBlend | DirectDrawFlagHasDepthStencil))) {
+            return false;
+        }
+        if (next.rt_valid_mask != rt_valid_mask || next.dt_valid != dt_valid ||
+            next.depth_base != depth_base || next.db_extent != db_extent ||
+            std::memcmp(next.color_base, color_base, sizeof(color_base)) != 0 ||
+            std::memcmp(next.cb_extent, cb_extent, sizeof(cb_extent)) != 0) {
+            return false;
+        }
+        return true;
+    }
+
+    /// Exact comparison of all 32 vertex buffer slots (ptr, base addr, stride, offset).
+    bool MatchesVertexBuffers(const std::uint64_t next_ptr[32], const std::uint64_t next_addr[32],
+                              const std::uint32_t next_stride[32],
+                              const std::uint32_t next_offset[32]) const {
+        return std::memcmp(next_ptr, vb_ptr, sizeof(vb_ptr)) == 0 &&
+               std::memcmp(next_addr, vb_addr, sizeof(vb_addr)) == 0 &&
+               std::memcmp(next_stride, vb_stride, sizeof(vb_stride)) == 0 &&
+               std::memcmp(next_offset, vb_offset, sizeof(vb_offset)) == 0;
+    }
+
+    void SaveVertexBuffers(const std::uint64_t next_ptr[32], const std::uint64_t next_addr[32],
+                           const std::uint32_t next_stride[32],
+                           const std::uint32_t next_offset[32]) {
+        std::memcpy(vb_ptr, next_ptr, sizeof(vb_ptr));
+        std::memcpy(vb_addr, next_addr, sizeof(vb_addr));
+        std::memcpy(vb_stride, next_stride, sizeof(vb_stride));
+        std::memcpy(vb_offset, next_offset, sizeof(vb_offset));
+    }
+
+    /// Pure helper: returns the combined dirty mask that must be restored before fallback PM4 runs.
+    std::uint32_t RestoreDirty(std::uint32_t external_dirty = 0) const {
+        std::uint32_t ctx_dirty = 0;
+        for (const auto& entry : dirty_ctxs) {
+            if (entry.ctx == context) {
+                ctx_dirty = entry.dirty;
+                break;
+            }
+        }
+        return dirty_shadow | ctx_dirty | external_dirty;
+    }
+};
+
+enum class DirectField : std::uint8_t {
+    VsShader = 0,
+    PsShader = 1,
+    Topology = 2,
+    PrimRestart = 3,
+    IndexFormat = 4,
+    IndexBase = 5,
+    Count = 6,
+    Instances = 7,
+    BaseVertex = 8,
+    Viewport = 9,
+    Scissor = 10,
+    ClipControl = 11,
+    PolygonControl = 12,
+    BlendControl = 13,
+    ColorControl = 14,
+    TargetMask = 15,
+    BlendConstants = 16,
+    DepthControl = 17,
+    DepthBounds = 18,
+    StencilControl = 19,
+    StencilRef = 20,
+    ColorBase = 21,
+    ColorExtent = 22,
+    DepthBase = 23,
+    DepthExtent = 24,
+    FieldCount = 25,
+};
+
+inline const char* DirectFieldName(DirectField f) {
+    static constexpr const char* kNames[static_cast<std::size_t>(DirectField::FieldCount)] = {
+        "vs_shader",   "ps_shader",      "topology",     "prim_restart",    "index_format",
+        "index_base",  "count",          "instances",    "base_vertex",     "viewport",
+        "scissor",     "clip_control",   "polygon_ctrl", "blend_control",   "color_control",
+        "target_mask", "blend_consts",   "depth_ctrl",   "depth_bounds",    "stencil_ctrl",
+        "stencil_ref", "color_base",     "color_extent", "depth_base",      "depth_extent",
+    };
+    const auto idx = static_cast<std::size_t>(f);
+    return idx < static_cast<std::size_t>(DirectField::FieldCount) ? kNames[idx] : "unknown";
+}
+
+/// Decoupled view of AmdGpu::Regs + Liverpool extents so CompareDirectDrawRegs is unit-testable
+/// without pulling in shadPS4's full register headers.
+struct DirectRegView {
+    std::uint64_t vs_code = 0;
+    std::uint64_t ps_code = 0;
+    std::uint32_t primitive_type = 0;
+    std::uint32_t enable_primitive_restart = 0;
+    std::uint32_t primitive_restart_index = 0;
+    std::uint32_t index_type = 0; // 0 = Index16, 1 = Index32
+    std::uint64_t index_base_addr = 0;
+    std::uint32_t num_indices = 0;
+    std::uint32_t num_instances = 0;
+    std::uint32_t index_offset = 0; // regs.index_offset (base_vertex)
+    float vp_xscale = 0.0f;
+    float vp_yscale = 0.0f;
+    float vp_xoffset = 0.0f;
+    float vp_yoffset = 0.0f;
+    std::uint16_t sc_left = 0;
+    std::uint16_t sc_top = 0;
+    std::uint16_t sc_right = 0;
+    std::uint16_t sc_bottom = 0;
+    std::uint32_t clipper_control = 0;
+    std::uint32_t polygon_control = 0;
+    std::uint32_t blend_control[8] = {};
+    std::uint32_t color_control = 0;
+    std::uint32_t color_target_mask = 0;
+    float blend_constants[4] = {};
+    std::uint32_t depth_control = 0;
+    float depth_bounds_min = 0.0f;
+    float depth_bounds_max = 0.0f;
+    std::uint32_t stencil_control = 0;
+    std::uint8_t stencil_ref_front = 0;
+    std::uint64_t color_base[8] = {};
+    std::uint32_t cb_extent[8] = {};
+    std::uint64_t depth_base = 0;
+    std::uint32_t db_extent = 0;
+};
+
+struct DirectFieldMismatch {
+    DirectField field = DirectField::VsShader;
+    std::uint64_t expected = 0;
+    std::uint64_t actual = 0;
+};
+
+struct DirectDrawCompareResult {
+    static constexpr std::size_t MaxDetails = 8u;
+    std::uint32_t checked_mask = 0;
+    std::uint32_t mismatch_mask = 0;
+    std::uint32_t detail_count = 0;
+    DirectFieldMismatch details[MaxDetails] = {};
+
+    bool Matched() const { return mismatch_mask == 0u; }
+
+    void Record(DirectField f, bool ok, std::uint64_t expected, std::uint64_t actual) {
+        const std::uint32_t bit = 1u << static_cast<std::uint32_t>(f);
+        checked_mask |= bit;
+        if (!ok) {
+            if (!(mismatch_mask & bit) && detail_count < MaxDetails) {
+                details[detail_count++] = DirectFieldMismatch{f, expected, actual};
+            }
+            mismatch_mask |= bit;
+        }
+    }
+};
+
+inline std::uint32_t DirectExpectedPrimitive(std::uint32_t d3d_topology) {
+    static constexpr std::uint32_t kMap[10] = {0u, 1u, 2u, 3u, 4u, 6u, 10u, 11u, 12u, 13u};
+    return d3d_topology < 10u ? kMap[d3d_topology] : 9u; // 9 == PatchPrimitive
+}
+
+inline bool DirectNear(float a, float b) {
+    return (a - b) < 1e-3f && (b - a) < 1e-3f;
+}
+
+inline DirectDrawCompareResult CompareDirectDrawRegs(const DirectDrawState& rec,
+                                                     const DirectRegView& regs,
+                                                     bool indexed,
+                                                     std::uint32_t draw_index_offset,
+                                                     bool indirect) {
+    DirectDrawCompareResult res{};
+
+    if (rec.vs_code) {
+        res.Record(DirectField::VsShader, rec.vs_code == regs.vs_code, rec.vs_code, regs.vs_code);
+    }
+    if (rec.ps_code) {
+        res.Record(DirectField::PsShader, rec.ps_code == regs.ps_code, rec.ps_code, regs.ps_code);
+    }
+
+    const std::uint32_t exp_prim = DirectExpectedPrimitive(rec.topology);
+    res.Record(DirectField::Topology, exp_prim == regs.primitive_type, exp_prim, regs.primitive_type);
+
+    if (rec.flags & DirectDrawFlagHasPrimRestart) {
+        const bool ok = rec.prim_restart_enable == regs.enable_primitive_restart &&
+                        (!rec.prim_restart_enable ||
+                         rec.prim_restart_index == regs.primitive_restart_index);
+        res.Record(DirectField::PrimRestart, ok,
+                   (std::uint64_t(rec.prim_restart_enable) << 32) | rec.prim_restart_index,
+                   (std::uint64_t(regs.enable_primitive_restart) << 32) |
+                       regs.primitive_restart_index);
+    }
+
+    if (indexed) {
+        const std::uint32_t exp_type = rec.index_format == 0x2au ? 1u : 0u;
+        res.Record(DirectField::IndexFormat, exp_type == regs.index_type, exp_type, regs.index_type);
+        if (!indirect && rec.index_base != 0) {
+            const std::uint64_t elem_size = regs.index_type == 1u ? 4u : 2u;
+            const std::uint64_t actual_base =
+                regs.index_base_addr + std::uint64_t(draw_index_offset) * elem_size;
+            res.Record(DirectField::IndexBase, rec.index_base == actual_base, rec.index_base,
+                       actual_base);
+        }
+    }
+
+    if (!indirect) {
+        res.Record(DirectField::Count, rec.index_count == regs.num_indices, rec.index_count,
+                   regs.num_indices);
+        if (rec.flags & DirectDrawFlagInstanced) {
+            res.Record(DirectField::Instances, rec.instance_count == regs.num_instances,
+                       rec.instance_count, regs.num_instances);
+        }
+        if (rec.flags & DirectDrawFlagHasBaseVertex) {
+            res.Record(DirectField::BaseVertex, rec.base_vertex == regs.index_offset,
+                       rec.base_vertex, regs.index_offset);
+        }
+    }
+
+    const float abs_yscale = regs.vp_yscale < 0.0f ? -regs.vp_yscale : regs.vp_yscale;
+    const bool vp_ok = DirectNear(regs.vp_xscale, rec.viewport[2] * 0.5f) &&
+                       DirectNear(abs_yscale, rec.viewport[3] * 0.5f) &&
+                       DirectNear(regs.vp_xoffset, rec.viewport[0] + rec.viewport[2] * 0.5f) &&
+                       DirectNear(regs.vp_yoffset, rec.viewport[1] + rec.viewport[3] * 0.5f);
+    res.Record(DirectField::Viewport, vp_ok,
+               static_cast<std::uint64_t>(rec.viewport[2] * 100.0f),
+               static_cast<std::uint64_t>(regs.vp_xscale * 200.0f));
+
+    if (rec.flags & DirectDrawFlagScissorEnable) {
+        const auto clamp_u16 = [](std::int32_t v) -> std::uint32_t {
+            return v < 0 ? 0u : static_cast<std::uint32_t>(v);
+        };
+        const std::uint32_t el = clamp_u16(rec.scissor[0]);
+        const std::uint32_t et = clamp_u16(rec.scissor[1]);
+        const std::uint32_t er = clamp_u16(rec.scissor[2]);
+        const std::uint32_t eb = clamp_u16(rec.scissor[3]);
+        const bool sc_ok = regs.sc_left == el && regs.sc_top == et &&
+                           regs.sc_right == er && regs.sc_bottom == eb;
+        res.Record(DirectField::Scissor, sc_ok,
+                   (std::uint64_t(el) << 48) | (std::uint64_t(et) << 32) |
+                       (std::uint64_t(er) << 16) | eb,
+                   (std::uint64_t(regs.sc_left) << 48) | (std::uint64_t(regs.sc_top) << 32) |
+                       (std::uint64_t(regs.sc_right) << 16) | regs.sc_bottom);
+    }
+
+    if (rec.flags & DirectDrawFlagHasRast) {
+        res.Record(DirectField::ClipControl, rec.clip_control == regs.clipper_control,
+                   rec.clip_control, regs.clipper_control);
+        res.Record(DirectField::PolygonControl, rec.polygon_control == regs.polygon_control,
+                   rec.polygon_control, regs.polygon_control);
+    }
+
+    if (rec.flags & DirectDrawFlagHasBlend) {
+        res.Record(DirectField::TargetMask, rec.target_mask == regs.color_target_mask,
+                   rec.target_mask, regs.color_target_mask);
+        for (int i = 0; i < 8; ++i) {
+            if (rec.rt_valid_mask & (1u << i)) {
+                res.Record(DirectField::BlendControl, rec.blend_control[i] == regs.blend_control[i],
+                           rec.blend_control[i], regs.blend_control[i]);
+            }
+        }
+    }
+
+    if (rec.flags & DirectDrawFlagHasColorControl) {
+        res.Record(DirectField::ColorControl, rec.color_control == regs.color_control,
+                   rec.color_control, regs.color_control);
+    }
+
+    bool bc_ok = true;
+    for (int i = 0; i < 4; ++i) {
+        bc_ok = bc_ok && (rec.blend_constants[i] == regs.blend_constants[i]);
+    }
+    res.Record(DirectField::BlendConstants, bc_ok,
+               static_cast<std::uint64_t>(rec.blend_constants[0] * 1000.0f),
+               static_cast<std::uint64_t>(regs.blend_constants[0] * 1000.0f));
+
+    if (rec.flags & DirectDrawFlagHasDepthStencil) {
+        res.Record(DirectField::DepthControl, rec.depth_control == regs.depth_control,
+                   rec.depth_control, regs.depth_control);
+        res.Record(DirectField::StencilControl, rec.stencil_control == regs.stencil_control,
+                   rec.stencil_control, regs.stencil_control);
+    }
+
+    const bool db_ok = rec.depth_bounds[0] == regs.depth_bounds_min &&
+                       rec.depth_bounds[1] == regs.depth_bounds_max;
+    res.Record(DirectField::DepthBounds, db_ok,
+               static_cast<std::uint64_t>(rec.depth_bounds[1] * 1000.0f),
+               static_cast<std::uint64_t>(regs.depth_bounds_max * 1000.0f));
+
+    res.Record(DirectField::StencilRef, rec.stencil_ref == regs.stencil_ref_front,
+               rec.stencil_ref, regs.stencil_ref_front);
+
+    for (int i = 0; i < 8; ++i) {
+        if (rec.rt_valid_mask & (1u << i)) {
+            res.Record(DirectField::ColorBase, rec.color_base[i] == regs.color_base[i],
+                       rec.color_base[i], regs.color_base[i]);
+            res.Record(DirectField::ColorExtent, rec.cb_extent[i] == regs.cb_extent[i],
+                       rec.cb_extent[i], regs.cb_extent[i]);
+        }
+    }
+
+    if (rec.dt_valid) {
+        res.Record(DirectField::DepthBase, rec.depth_base == regs.depth_base, rec.depth_base,
+                   regs.depth_base);
+        res.Record(DirectField::DepthExtent, rec.db_extent == regs.db_extent, rec.db_extent,
+                   regs.db_extent);
+    }
+
+    return res;
+}
+
+/// Pure helper matching RasterizerState::apply (0x26d3505..0x26d3606) viewport & screen scissor math.
+inline void ComputeDirectViewport(const float vp[6], float& xscale, float& xoffset, float& yscale,
+                                  float& yoffset, float& zscale, float& zoffset,
+                                  std::int16_t& sc_left, std::int16_t& sc_top,
+                                  std::int16_t& sc_right, std::int16_t& sc_bottom) {
+    const float x = vp[0];
+    const float y = vp[1];
+    const float w = vp[2];
+    const float h = vp[3];
+    const float min_d = vp[4];
+    const float max_d = vp[5];
+    xscale = w * 0.5f;
+    yscale = h * -0.5f;
+    zscale = max_d - min_d;
+    xoffset = x + xscale;
+    yoffset = y + w * 0.0f + h * 0.5f;
+    zoffset = min_d;
+    sc_left = static_cast<std::int16_t>(x);
+    sc_top = static_cast<std::int16_t>(y);
+    sc_right = static_cast<std::int16_t>(x + w);
+    sc_bottom = static_cast<std::int16_t>(y + h);
+}
+
+/// Pure delta application helper mirroring Liverpool ApplyDirectDraw (used by unit tests to verify
+/// every dirty bit updates only its corresponding fields).
+inline std::uint32_t ApplyDirectDrawToView(const DirectDrawState& rec, DirectRegView& view) {
+    const std::uint32_t dirty = rec.dirty;
+    std::uint32_t touched = 0u;
+    if (dirty & DirectDirty::Ia) {
+        view.primitive_type = DirectExpectedPrimitive(rec.topology);
+        view.index_type = rec.index_format == 0x2au ? 1u : 0u;
+        if (rec.flags & DirectDrawFlagHasPrimRestart) {
+            view.enable_primitive_restart = rec.prim_restart_enable;
+            view.primitive_restart_index = rec.prim_restart_index;
+        }
+        touched |= DirectDirty::Ia;
+    }
+    if ((dirty & DirectDirty::Index) && (rec.flags & DirectDrawFlagIndexed) &&
+        !(rec.flags & DirectDrawFlagIndirect)) {
+        view.index_base_addr = rec.index_base;
+        view.index_type = rec.index_format == 0x2au ? 1u : 0u;
+        touched |= DirectDirty::Index;
+    }
+    if (!(rec.flags & DirectDrawFlagIndirect)) {
+        view.num_indices = rec.index_count;
+        if (rec.flags & DirectDrawFlagInstanced) {
+            view.num_instances = rec.instance_count;
+        } else {
+            view.num_instances = 1u;
+        }
+        if (rec.flags & DirectDrawFlagHasBaseVertex) {
+            view.index_offset = rec.base_vertex;
+        }
+    }
+    if ((dirty & DirectDirty::Rast) && (rec.flags & DirectDrawFlagHasRast)) {
+        view.clipper_control = rec.clip_control;
+        view.polygon_control = rec.polygon_control;
+        touched |= DirectDirty::Rast;
+    }
+    if (dirty & DirectDirty::Viewport) {
+        float zscale = 0.0f, zoffset = 0.0f;
+        std::int16_t sl = 0, st = 0, sr = 0, sb = 0;
+        ComputeDirectViewport(rec.viewport, view.vp_xscale, view.vp_xoffset, view.vp_yscale,
+                              view.vp_yoffset, zscale, zoffset, sl, st, sr, sb);
+        touched |= DirectDirty::Viewport;
+    }
+    if ((dirty & DirectDirty::Scissor) && (rec.flags & DirectDrawFlagScissorEnable)) {
+        const auto clamp_u16 = [](std::int32_t v) -> std::uint16_t {
+            return v < 0 ? 0u : static_cast<std::uint16_t>(v);
+        };
+        view.sc_left = clamp_u16(rec.scissor[0]);
+        view.sc_top = clamp_u16(rec.scissor[1]);
+        view.sc_right = clamp_u16(rec.scissor[2]);
+        view.sc_bottom = clamp_u16(rec.scissor[3]);
+        touched |= DirectDirty::Scissor;
+    }
+    if ((dirty & DirectDirty::Blend) && (rec.flags & DirectDrawFlagHasBlend)) {
+        view.color_target_mask = rec.target_mask;
+        std::memcpy(view.blend_control, rec.blend_control, sizeof(view.blend_control));
+        if (rec.flags & DirectDrawFlagHasColorControl) {
+            view.color_control = rec.color_control;
+        }
+        touched |= DirectDirty::Blend;
+    }
+    if ((dirty & DirectDirty::DepthStencil) && (rec.flags & DirectDrawFlagHasDepthStencil)) {
+        view.depth_control = rec.depth_control;
+        view.stencil_control = rec.stencil_control;
+        touched |= DirectDirty::DepthStencil;
+    }
+    if (dirty & DirectDirty::BlendColor) {
+        std::memcpy(view.blend_constants, rec.blend_constants, sizeof(view.blend_constants));
+        touched |= DirectDirty::BlendColor;
+    }
+    if (dirty & DirectDirty::DepthBounds) {
+        view.depth_bounds_min = rec.depth_bounds[0];
+        view.depth_bounds_max = rec.depth_bounds[1];
+        touched |= DirectDirty::DepthBounds;
+    }
+    if (dirty & DirectDirty::StencilRef) {
+        view.stencil_ref_front = rec.stencil_ref;
+        touched |= DirectDirty::StencilRef;
+    }
+    if (dirty & DirectDirty::RtDt) {
+        for (int i = 0; i < 8; ++i) {
+            view.color_base[i] = (rec.rt_valid_mask & (1u << i)) ? rec.color_base[i] : 0ull;
+            view.cb_extent[i] = (rec.rt_valid_mask & (1u << i)) ? rec.cb_extent[i] : 0u;
+        }
+        view.depth_base = rec.dt_valid ? rec.depth_base : 0ull;
+        view.db_extent = rec.dt_valid ? rec.db_extent : 0u;
+        touched |= DirectDirty::RtDt;
+    }
+    return touched;
+}
+
 } // namespace BbRenderBoundaryCore

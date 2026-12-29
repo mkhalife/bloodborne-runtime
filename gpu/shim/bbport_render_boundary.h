@@ -9,6 +9,7 @@
 
 namespace AmdGpu {
 union Regs;
+struct RegDirty;
 }
 namespace Vulkan {
 struct PreparedDraw;
@@ -27,19 +28,65 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 /// Whether draws are observed (the packet reader's test before ObserveDraw).
 bool Observing();
 
+/// Stage 5B (BB_RENDER_BOUNDARY=direct-check): whether direct-draw equivalence checking is active.
+bool DirectCheck();
+
+/// Stage 5C (BB_RENDER_BOUNDARY=direct): whether direct draw/dispatch submission is active.
+bool DirectMode();
+
+/// Result of applying a TagDirectDraw record directly into AmdGpu::Regs.
+struct DirectDrawApplyInfo {
+    bool valid = false;
+    bool indexed = false;
+    bool indirect = false;
+    std::uint32_t index_offset = 0;
+    std::uint64_t indirect_args_addr = 0;
+    std::uint32_t indirect_data_offset = 0;
+    std::uint32_t indirect_base_vtx_loc = 0;
+};
+
+/// Result of applying a TagDirectDispatch record directly into ComputeProgram dims.
+struct DirectDispatchApplyInfo {
+    bool valid = false;
+    bool indirect = false;
+    std::uint64_t indirect_args_addr = 0;
+    std::uint32_t indirect_data_offset = 0;
+};
+
+/// Stage 5C (GPU thread): read DirectDrawRecord for `nop`, apply its dirty blocks directly to
+/// `regs` and `pipe_dirty` (and extents), and bind its embedded CompactFlatSnapshot for GpuStageFlat.
+/// Applies register updates even when the draw is later skipped by predication (matching GCN).
+DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
+                                    AmdGpu::RegDirty& pipe_dirty, std::uint32_t* cb_extents,
+                                    std::uint32_t& db_extent_raw);
+
+/// Stage 5C (GPU thread): read DirectDispatchRecord for `nop`, apply direct dimensions (if not
+/// indirect), and return dispatch invocation info.
+DirectDispatchApplyInfo ApplyDirectDispatch(const void* nop, std::uint32_t& dim_x,
+                                            std::uint32_t& dim_y, std::uint32_t& dim_z);
+
+/// Stage 5C (draw-prep worker): clear any pending tag when encountering TagDirectDraw/Dispatch.
+void WorkerClearTag();
+
 /// The first payload dword of the NOP that tags a draw (a value libGnm's own NOPs do not use).
 constexpr std::uint32_t TagPayload = 0x424e3600;
+/// Stage 5B/5C: NOP tags for DirectDrawRecord and DirectDispatchRecord.
+constexpr std::uint32_t TagDirectDraw = 0x424e3601;
+constexpr std::uint32_t TagDirectDispatch = 0x424e3602;
 
-/// The packet reader, at a NOP whose payload starts with TagPayload: the draw after it is tagged.
+/// The packet reader, at a NOP whose payload starts with TagPayload/TagDirectDraw/TagDirectDispatch:
+/// the draw or dispatch after it is tagged.
 void NoteTag(const void* nop);
 
 /// The packet reader, at a draw packet in the game's own command buffer, with the registers it
 /// draws with. `indexed`: DrawIndex2 or DrawIndexOffset2; `index_offset`: DrawIndexOffset2's first
 /// index (0 otherwise); `indirect`: the counts are in memory. `prepared`: the draw-preparation
 /// worker's resources for the draw (null if none), valid when ready and its register checksum is
-/// `reg_checksum`.
+/// `reg_checksum`. `cb_extents` / `db_extent_raw`: optional Liverpool last_cb_extent[8].raw /
+/// last_db_extent.raw (used by Stage 5B direct-check).
 void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, std::uint32_t index_offset,
-                 bool indirect, const Vulkan::PreparedDraw* prepared, std::uint64_t reg_checksum);
+                 bool indirect, const Vulkan::PreparedDraw* prepared, std::uint64_t reg_checksum,
+                 const std::uint32_t* cb_extents = nullptr, std::uint32_t db_extent_raw = 0);
 /// Clears the GPU thread's current draw record (for draw packets not tagged by ObserveDraw).
 void ClearGpuDraw();
 

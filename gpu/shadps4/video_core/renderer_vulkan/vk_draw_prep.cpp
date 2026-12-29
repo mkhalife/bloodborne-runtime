@@ -443,9 +443,15 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
             // N2.3: the render boundary's tag before a draw names the engine's record of it.
             if (boundary && header->type3.opcode == AmdGpu::PM4ItOpcode::Nop &&
-                header->type3.NumWords() >= 2 &&
-                reinterpret_cast<const u32*>(header)[1] == BbRenderBoundary::TagPayload) {
-                BbRenderBoundary::WorkerNoteTag(header);
+                header->type3.NumWords() >= 2) {
+                const u32 tag = reinterpret_cast<const u32*>(header)[1];
+                if (tag == BbRenderBoundary::TagPayload) {
+                    BbRenderBoundary::WorkerNoteTag(header);
+                } else if (tag == BbRenderBoundary::TagDirectDraw ||
+                           tag == BbRenderBoundary::TagDirectDispatch) {
+                    BbRenderBoundary::WorkerClearTag();
+                    return;
+                }
             }
             if (!IsDirectDraw(header->type3.opcode)) {
                 return;

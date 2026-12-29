@@ -38,7 +38,7 @@ result into a buffer the shader reads.
   indexing (`SlotMap::code_addresses`) lets material copies sharing a shader binary reuse the
   same `CompiledPlan`. Hash-verified native emitters for
   `Gnm::DrawCommandBuffer::{drawIndexAuto, drawIndex, drawIndexOffset}` (`0x10741b0`, `0x1074360`,
-  `0x1074420`; `BB_NATIVE_GNM_DRAW=1` or auto-on under `bypass`) emit the tag NOP and draw packet
+  `0x1074420`; `BB_NATIVE_GNM_DRAW=1` or auto-on under `bypass`/`direct`) emit the tag NOP and draw packet
   directly without guest execution or the PA NOP.
 
 With `BB_RENDER_BOUNDARY=flat` and `BB_PREP_WORKERS=0` (1024×720, 40 FPS target, Apple M6),
@@ -52,8 +52,8 @@ stages (including register-only ones) was 92% of draw and 79% of dispatch stages
 
 ## Where it stands
 
-0% for players: the walker runs for everyone, because `flat` and `bypass` are opt-in developer
-switches. In `bypass`, planned VS/PS stages skip both the engine's resource-binding PM4 loops and
+0% on macOS by default: the walker runs unless `BB_RENDER_BOUNDARY` is set (`flat`, `bypass`, or
+`direct`; the iOS app shell defaults to `direct`). In `bypass`, planned VS/PS stages skip both the engine's resource-binding PM4 loops and
 the renderer's SRT walker, while `applyPipelineState`, `OutputMergerState`, `bindVertexPixelShaders`,
 `commitVertexBuffers`, and all non-planned/unmatched stages stay intact on the fallback path.
 Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
@@ -76,6 +76,7 @@ Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
 
 ## What is left
 
-Removing the remaining PM4 command decoding so draws come straight from the engine (avoiding the
-dual cost of PM4 state submission + `CompactFlatSlot` transfer), then enabling the mode by
-default after unified multi-zone review.
+`BB_RENDER_BOUNDARY=direct` now skips both the SRT walk and PM4 draw encoding/decoding for
+51.3%–70.4% of draws across the four benchmark zones (see [PS4 GPU commands](gpu-commands.md)).
+Remaining work: covering the un-planned vertex shaders, managed VBs, and tessellation/GS draws,
+then enabling `direct` on macOS by default after extended play testing.
