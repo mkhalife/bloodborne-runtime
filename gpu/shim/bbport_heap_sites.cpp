@@ -7,6 +7,7 @@
 #include "bbport_heap_sites.h"
 #include "platform.h"
 #include "bbport_guest_call.h"
+#include "cpu/bbcpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -252,6 +253,25 @@ void InstallWrappers(bool counters) {
     orig_realloc = reinterpret_cast<ReallocFn>(targets[3]);
     orig_memalign = reinterpret_cast<MemalignFn>(targets[4]);
     orig_posix_memalign = reinterpret_cast<PosixMemalignFn>(targets[5]);
+#ifdef BB_HAVE_BBCPU
+    // Register the host wrappers so recompiled indirect calls through libc's malloc table take
+    // bbcpu's direct native path instead of bouncing through run_translated on every alloc/free.
+    // Runs single-threaded during boot initialization (BbGuestHooks::Install) before guest threads start.
+    if (bbcpu_enabled()) {
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapMalloc),
+                         reinterpret_cast<const void*>(&WrapMalloc));
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapFree),
+                         reinterpret_cast<const void*>(&WrapFree));
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapCalloc),
+                         reinterpret_cast<const void*>(&WrapCalloc));
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapRealloc),
+                         reinterpret_cast<const void*>(&WrapRealloc));
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapMemalign),
+                         reinterpret_cast<const void*>(&WrapMemalign));
+        bbcpu_set_native(reinterpret_cast<u64>(&WrapPosixMemalign),
+                         reinterpret_cast<const void*>(&WrapPosixMemalign));
+    }
+#endif
     __atomic_store_n(&slots[SlotMalloc / 8], reinterpret_cast<u64>(&WrapMalloc), __ATOMIC_SEQ_CST);
     __atomic_store_n(&slots[SlotFree / 8], reinterpret_cast<u64>(&WrapFree), __ATOMIC_SEQ_CST);
     __atomic_store_n(&slots[SlotCalloc / 8], reinterpret_cast<u64>(&WrapCalloc), __ATOMIC_SEQ_CST);
