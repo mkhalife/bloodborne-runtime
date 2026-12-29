@@ -7,15 +7,17 @@
  *   0x7464d0 (0x19f B,  415 B): "TtSolve Bend Links"      (bend/stretch range link constraint solver)
  *   0x76b150 (0x9f3 B, 2547 B): "TtMesh Mesh Deform"      (cloth mesh deform + triangle frames)
  *   0x76f040 (0xb42 B, 2882 B): "TtUpdate Sim Normals"    (accumulate triangle normals + normalize)
- *   0x2575d60 (0x289 B, 649 B): "TtBuild Triangle Transforms" (mode 0, safe rsqrt normalize)
- *   0x2575ff0 (0x280 B, 640 B): "TtBuild Triangle Transforms" (mode 2, rcp normalize)
- *   0x2576270 (0x262 B, 610 B): "TtBuild Triangle Transforms" (default mode, unnormalized)
+ *   0x254d030 (0x684 B, 1668 B): hkaSplineCompressedAnimation::sampleVector (float4 spline)
+ *   0x254f070 (0x4c3 B, 1219 B): hkaSplineCompressedAnimation::sampleRotation (quat40 spline)
+ *   0x2575d60 (0x289 B,  649 B): "TtBuild Triangle Transforms" (mode 0, safe rsqrt normalize)
+ *   0x2575ff0 (0x280 B,  640 B): "TtBuild Triangle Transforms" (mode 2, rcp normalize)
+ *   0x2576270 (0x262 B,  610 B): "TtBuild Triangle Transforms" (default mode, unnormalized)
  *
- * All ten are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
- * its local frame-buffer allocation and triangle-frame builders) dominated by tight SSE vector
- * math across bb:GameMain and HavokWorker threads. Replacing them with native NEON C removes
- * recompiled flag/dispatch overhead and registers both bbcpu_set_native and bbcpu_set_native_rc +
- * bbcpu_recomp_exclude.
+ * All twelve are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
+ * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
+ * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
+ * registers both bbcpu_set_native and bbcpu_set_native_rc + bbcpu_recomp_exclude.
  *
  * Floating-point semantics match bbcpu exactly:
  *   - vdpps(..., 0x7f): ((x*x + y*y) + (z*z + 0.0f)) broadcast to all 4 lanes.
@@ -23,6 +25,8 @@
  *     (matching bbcpu's interpreter and ARM64 JIT, which compute exact 1/sqrt rather than an
  *     estimate). NaN is unordered so vcmple_osps is false and propagates NaN.
  *   - vrcpps: exact 1.0f / x (matching bbcpu's interpreter and ARM64 JIT).
+ *   - B-spline Cox-de Boor denominators apply vrcpps + one Newton-Raphson step:
+ *     r0 = 1.0f / x; r = r0 * (2.0f - x * r0).
  *   - vmaxps(0.0f, x): (0.0f > x) ? 0.0f : x (matches SSE vmaxps on -0.0f and NaN).
  *   - TtUpdate Sim Normals flip factor reproduces the binary's exact 1.0f - (float)flip * 4.0f
  *     (constant 0x47b3120 = 4.0f).
@@ -73,6 +77,12 @@ enum {
     UPDATE_SIM_NORMALS_OFFSET = 0x76f040u,
     UPDATE_SIM_NORMALS_SIZE = 0xb42u,
 
+    SPLINE_SAMPLE_VEC_OFFSET = 0x254d030u,
+    SPLINE_SAMPLE_VEC_SIZE = 0x684u,
+
+    SPLINE_SAMPLE_ROT_OFFSET = 0x254f070u,
+    SPLINE_SAMPLE_ROT_SIZE = 0x4c3u,
+
     BUILD_TRI_XFORM_NORM_OFFSET = 0x2575d60u,
     BUILD_TRI_XFORM_NORM_SIZE = 0x289u,
 
@@ -97,6 +107,7 @@ enum {
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). Kept local so src/ does not
      * require Zydis headers. */
     BBCPU_OFF_V0_F0 = 0x90u,
+    BBCPU_OFF_V1_F0 = 0xb0u,
     BBCPU_OFF_FS_BASE = 0x298u,
 };
 
@@ -113,6 +124,10 @@ static const uint64_t MESH_DEFORM_FNV1A_RAW = 0xf06b1057ea8f1fbdull;
 static const uint64_t MESH_DEFORM_FNV1A_PATCHED = 0xbea45a03af0b6a5full;
 static const uint64_t UPDATE_SIM_NORMALS_FNV1A_RAW = 0x476e651362ef78c8ull;
 static const uint64_t UPDATE_SIM_NORMALS_FNV1A_PATCHED = 0x0c55f1ae28be25d4ull;
+static const uint64_t SPLINE_SAMPLE_VEC_FNV1A_RAW = 0x1dcbb72b616a34f9ull;
+static const uint64_t SPLINE_SAMPLE_VEC_FNV1A_PATCHED = 0x1dcbb72b616a34f9ull;
+static const uint64_t SPLINE_SAMPLE_ROT_FNV1A_RAW = 0xb473bb42d06beadcull;
+static const uint64_t SPLINE_SAMPLE_ROT_FNV1A_PATCHED = 0xb473bb42d06beadcull;
 static const uint64_t BUILD_TRI_XFORM_NORM_FNV1A_RAW = 0x4ee5f940664c4608ull;
 static const uint64_t BUILD_TRI_XFORM_NORM_FNV1A_PATCHED = 0xba2e9b3f41bbada8ull;
 static const uint64_t BUILD_TRI_XFORM_RCP_FNV1A_RAW = 0x862df24e19284b5aull;
@@ -140,6 +155,12 @@ static inline uint64_t pop_ret_rc(BbGuestRegs *regs) {
 static inline float cpu_read_xmm0_f32(const BbCpu *cpu) {
     float v = 0.0f;
     memcpy(&v, (const uint8_t *)cpu + BBCPU_OFF_V0_F0, sizeof(v));
+    return v;
+}
+
+static inline float cpu_read_xmm1_f32(const BbCpu *cpu) {
+    float v = 0.0f;
+    memcpy(&v, (const uint8_t *)cpu + BBCPU_OFF_V1_F0, sizeof(v));
     return v;
 }
 
@@ -224,6 +245,11 @@ static inline float sse_safe_rsqrt(float dot) {
 
 static inline float sse_maxss(float a, float b) {
     return (a > b) ? a : b;
+}
+
+static inline float sse_rcp_nr(float x) {
+    const float r0 = 1.0f / x;
+    return r0 * (2.0f - (x * r0));
 }
 
 #if BB_HAVOK_NEON
@@ -745,7 +771,9 @@ static void quat_unpack40_core(const uint8_t *packed, uint8_t *out) {
      *   0x47a9ee0 =  0x40 (sign bit of missing component at bit 38)
      *   0x3000000000 (index of missing component at bits 36..37)
      * Lane 3 before scatter is (2047 + (-2047.0f)) * scale = 0.0f. */
-    const uint64_t raw = load_u64(packed);
+    const uint64_t raw = (uint64_t)packed[0] | ((uint64_t)packed[1] << 8) |
+                         ((uint64_t)packed[2] << 16) | ((uint64_t)packed[3] << 24) |
+                         ((uint64_t)packed[4] << 32);
     const uint32_t u0 = (uint32_t)(raw & 0xfffu);
     const uint32_t u1 = (uint32_t)((raw >> 12) & 0xfffu);
     const uint32_t u2 = (uint32_t)((raw >> 24) & 0xfffu);
@@ -804,6 +832,307 @@ static void quat_unpack40_core(const uint8_t *packed, uint8_t *out) {
     }
     memcpy(out, res, sizeof(res));
 #endif
+}
+
+static uint32_t hk_spline_find_span(uint32_t num_ctrl, uint32_t degree, uint8_t knot_u,
+                                    const uint8_t *knots_raw) {
+    if (knots_raw[num_ctrl + 1u] <= knot_u) return num_ctrl;
+    if (knots_raw[0] >= knot_u) return degree;
+    int32_t lo = (int32_t)degree;
+    int32_t hi = (int32_t)(num_ctrl + 1u);
+    int32_t mid = (lo + hi) / 2;
+    while (knots_raw[mid] > knot_u || knots_raw[mid + 1] <= knot_u) {
+        if (knots_raw[mid] > knot_u) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+        mid = (lo + hi) / 2;
+    }
+    return (uint32_t)mid;
+}
+
+static void hk_bspline_eval(uint32_t degree, const float knots[6], float t,
+                            const uint8_t cp[4][16], uint8_t *out) {
+    if (degree < 1u || degree > 3u) {
+        memset(out, 0, 16);
+        return;
+    }
+#if BB_HAVOK_NEON
+    if (degree == 3u) {
+        const float l1 = t - knots[2];
+        const float r1 = knots[3] - t;
+        const float q1 = sse_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1;
+        const float b1 = l1 * q1;
+
+        const float l2 = t - knots[1];
+        const float r2 = knots[4] - t;
+        const float s2a = b0 * sse_rcp_nr(r1 + l2);
+        const float c0 = r1 * s2a;
+        const float s2b = b1 * sse_rcp_nr(r2 + l1);
+        const float c1 = (l2 * s2a) + (r2 * s2b);
+        const float c2 = l1 * s2b;
+
+        const float l3 = t - knots[0];
+        const float r3 = knots[5] - t;
+        const float s3a = c0 * sse_rcp_nr(r1 + l3);
+        const float w0 = r1 * s3a;
+        const float s3b = c1 * sse_rcp_nr(r2 + l2);
+        const float w1 = (l3 * s3a) + (r2 * s3b);
+        const float s3c = c2 * sse_rcp_nr(r3 + l1);
+        const float w2 = (r3 * s3c) + (l2 * s3b);
+        const float w3 = l1 * s3c;
+
+        const float32x4_t p0 = vmulq_f32(vdupq_n_f32(w0), load_f32x4(cp[0]));
+        const float32x4_t p1 = vmulq_f32(vdupq_n_f32(w1), load_f32x4(cp[1]));
+        const float32x4_t p2 = vmulq_f32(vdupq_n_f32(w2), load_f32x4(cp[2]));
+        const float32x4_t p3 = vmulq_f32(vdupq_n_f32(w3), load_f32x4(cp[3]));
+        store_f32x4(out, vaddq_f32(p3, vaddq_f32(p2, vaddq_f32(p0, p1))));
+    } else if (degree == 2u) {
+        const float l1 = t - knots[1];
+        const float r1 = knots[2] - t;
+        const float q1 = sse_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1;
+        const float b1 = l1 * q1;
+
+        const float l2 = t - knots[0];
+        const float r2 = knots[3] - t;
+        const float s2a = b0 * sse_rcp_nr(r1 + l2);
+        const float w0 = r1 * s2a;
+        const float s2b = b1 * sse_rcp_nr(r2 + l1);
+        const float w1 = (l2 * s2a) + (r2 * s2b);
+        const float w2 = l1 * s2b;
+
+        const float32x4_t p0 = vmulq_f32(vdupq_n_f32(w0), load_f32x4(cp[0]));
+        const float32x4_t p1 = vmulq_f32(vdupq_n_f32(w1), load_f32x4(cp[1]));
+        const float32x4_t p2 = vmulq_f32(vdupq_n_f32(w2), load_f32x4(cp[2]));
+        store_f32x4(out, vaddq_f32(p2, vaddq_f32(p0, p1)));
+    } else if (degree == 1u) {
+        const float l1 = t - knots[0];
+        const float r1 = knots[1] - t;
+        const float w = l1 * sse_rcp_nr(r1 + l1);
+        const float32x4_t p0 = load_f32x4(cp[0]);
+        const float32x4_t p1 = load_f32x4(cp[1]);
+        store_f32x4(out, vaddq_f32(p0, vmulq_f32(vsubq_f32(p1, p0), vdupq_n_f32(w))));
+    }
+#else
+    float p[4][4];
+    memcpy(p, cp, sizeof(p));
+    float res[4];
+    if (degree == 3u) {
+        const float l1 = t - knots[2];
+        const float r1 = knots[3] - t;
+        const float q1 = sse_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1;
+        const float b1 = l1 * q1;
+
+        const float l2 = t - knots[1];
+        const float r2 = knots[4] - t;
+        const float s2a = b0 * sse_rcp_nr(r1 + l2);
+        const float c0 = r1 * s2a;
+        const float s2b = b1 * sse_rcp_nr(r2 + l1);
+        const float c1 = (l2 * s2a) + (r2 * s2b);
+        const float c2 = l1 * s2b;
+
+        const float l3 = t - knots[0];
+        const float r3 = knots[5] - t;
+        const float s3a = c0 * sse_rcp_nr(r1 + l3);
+        const float w0 = r1 * s3a;
+        const float s3b = c1 * sse_rcp_nr(r2 + l2);
+        const float w1 = (l3 * s3a) + (r2 * s3b);
+        const float s3c = c2 * sse_rcp_nr(r3 + l1);
+        const float w2 = (r3 * s3c) + (l2 * s3b);
+        const float w3 = l1 * s3c;
+
+        for (int k = 0; k < 4; ++k) {
+            res[k] = ((w3 * p[3][k]) + ((w2 * p[2][k]) + ((w0 * p[0][k]) + (w1 * p[1][k]))));
+        }
+        memcpy(out, res, sizeof(res));
+    } else if (degree == 2u) {
+        const float l1 = t - knots[1];
+        const float r1 = knots[2] - t;
+        const float q1 = sse_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1;
+        const float b1 = l1 * q1;
+
+        const float l2 = t - knots[0];
+        const float r2 = knots[3] - t;
+        const float s2a = b0 * sse_rcp_nr(r1 + l2);
+        const float w0 = r1 * s2a;
+        const float s2b = b1 * sse_rcp_nr(r2 + l1);
+        const float w1 = (l2 * s2a) + (r2 * s2b);
+        const float w2 = l1 * s2b;
+
+        for (int k = 0; k < 4; ++k) {
+            res[k] = (w2 * p[2][k]) + ((w0 * p[0][k]) + (w1 * p[1][k]));
+        }
+        memcpy(out, res, sizeof(res));
+    } else if (degree == 1u) {
+        const float l1 = t - knots[0];
+        const float r1 = knots[1] - t;
+        const float w = l1 * sse_rcp_nr(r1 + l1);
+        for (int k = 0; k < 4; ++k) {
+            res[k] = p[0][k] + ((p[1][k] - p[0][k]) * w);
+        }
+        memcpy(out, res, sizeof(res));
+    }
+#endif
+}
+
+static void spline_sample_vec_core(uint8_t **cursor_ptr, uint8_t knot_u, uint8_t flags,
+                                   const uint8_t *default_vec, uint8_t *out_vec,
+                                   float inv_quant, float t) {
+    static const uint32_t POPCOUNT3[8] = {0u, 1u, 1u, 2u, 1u, 2u, 2u, 3u};
+    const uint8_t *p = *cursor_ptr;
+    uint32_t num_ctrl = 0u;
+    uint32_t degree = 0u;
+    uint32_t span = 0u;
+    float knots[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if ((flags & 0xf0u) != 0u) {
+        const uint8_t *base = p;
+        num_ctrl = load_u16(base);
+        degree = base[2];
+        const uint8_t *knots_raw = base + 3;
+        span = hk_spline_find_span(num_ctrl, degree, knot_u, knots_raw);
+        if (degree >= 1u && degree <= 3u) {
+            const int32_t kbase = (int32_t)span + 1 - (int32_t)degree;
+            for (uint32_t i = 0; i < 2u * degree; ++i) {
+                knots[i] = (float)knots_raw[kbase + (int32_t)i] * inv_quant;
+            }
+        }
+        p = base + (int32_t)(num_ctrl + degree + 5u);
+    }
+
+    p = (const uint8_t *)(((uintptr_t)p + 3u) & ~(uintptr_t)3u);
+
+    float static_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float min_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float max_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (flags & 0x01u) {
+        static_val[0] = load_f32(p);
+        p += 4;
+    } else if (flags & 0x10u) {
+        min_val[0] = load_f32(p);
+        max_val[0] = load_f32(p + 4);
+        p += 8;
+    }
+    if (flags & 0x02u) {
+        static_val[1] = load_f32(p);
+        p += 4;
+    } else if (flags & 0x20u) {
+        min_val[1] = load_f32(p);
+        max_val[1] = load_f32(p + 4);
+        p += 8;
+    }
+    if (flags & 0x04u) {
+        static_val[2] = load_f32(p);
+        p += 4;
+    } else if (flags & 0x40u) {
+        min_val[2] = load_f32(p);
+        max_val[2] = load_f32(p + 4);
+        p += 8;
+    }
+
+    const uint32_t static_mask = (uint32_t)flags & 0x0fu;
+    const uint32_t default_mask = (~(uint32_t)flags) & ((~(uint32_t)flags) >> 4) & 0x0fu;
+    float def_val[4];
+    memcpy(def_val, default_vec, sizeof(def_val));
+
+    if ((flags & 0xf0u) == 0u) {
+        *cursor_ptr = (uint8_t *)p;
+        float res[4];
+        memcpy(res, out_vec, sizeof(res));
+        for (int k = 0; k < 4; ++k) {
+            if (static_mask & (1u << k)) res[k] = static_val[k];
+            if (default_mask & (1u << k)) res[k] = def_val[k];
+        }
+        memcpy(out_vec, res, sizeof(res));
+        return;
+    }
+
+    p = (const uint8_t *)(((uintptr_t)p + 1u) & ~(uintptr_t)1u);
+    const uint32_t stride_u16 = POPCOUNT3[((uint32_t)flags >> 4) & 7u];
+    const uint8_t *ctrl_ptr =
+        p + (ptrdiff_t)((int32_t)(span - degree) * (int32_t)stride_u16) * 2;
+    *cursor_ptr = (uint8_t *)(p + (ptrdiff_t)(int32_t)((num_ctrl * 2u + 2u) * stride_u16));
+
+    /* Exact eboot constant (0x47a8810): 0x37800080 = 1.0f / 65535.0f. */
+    const float inv_u16 = 0x1.0001p-16f;
+    uint16_t raw_u16[4] = {0u, 0u, 0u, 0u};
+    float range[4];
+    for (int k = 0; k < 4; ++k) range[k] = max_val[k] - min_val[k];
+
+    _Alignas(16) uint8_t cp[4][16];
+    memset(cp, 0, sizeof(cp));
+    if (degree <= 3u) {
+        for (uint32_t i = 0; i <= degree; ++i) {
+            if (flags & 0x10u) {
+                raw_u16[0] = load_u16(ctrl_ptr);
+                ctrl_ptr += 2;
+            }
+            if (flags & 0x20u) {
+                raw_u16[1] = load_u16(ctrl_ptr);
+                ctrl_ptr += 2;
+            }
+            if (flags & 0x40u) {
+                raw_u16[2] = load_u16(ctrl_ptr);
+                ctrl_ptr += 2;
+            }
+            float v[4];
+            for (int k = 0; k < 4; ++k) {
+                v[k] = min_val[k] + (range[k] * ((float)raw_u16[k] * inv_u16));
+                if (static_mask & (1u << k)) v[k] = static_val[k];
+                if (default_mask & (1u << k)) v[k] = def_val[k];
+            }
+            memcpy(cp[i], v, sizeof(v));
+        }
+    }
+
+    hk_bspline_eval(degree, knots, t, cp, out_vec);
+}
+
+static void spline_sample_rot_core(uint8_t **cursor_ptr, uint8_t knot_u, uint8_t flags,
+                                   uint8_t *out_quat, float inv_quant, float t) {
+    if ((flags & 0xf0u) == 0u) {
+        if ((flags & 0x0fu) == 0u) {
+            static const float identity[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            memcpy(out_quat, identity, sizeof(identity));
+        } else {
+            quat_unpack40_core(*cursor_ptr, out_quat);
+            *cursor_ptr += 5;
+        }
+        return;
+    }
+
+    const uint8_t *base = *cursor_ptr;
+    const uint32_t num_ctrl = load_u16(base);
+    const uint32_t degree = base[2];
+    const uint8_t *knots_raw = base + 3;
+    const uint32_t span = hk_spline_find_span(num_ctrl, degree, knot_u, knots_raw);
+
+    float knots[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (degree >= 1u && degree <= 3u) {
+        const int32_t kbase = (int32_t)span + 1 - (int32_t)degree;
+        for (uint32_t i = 0; i < 2u * degree; ++i) {
+            knots[i] = (float)knots_raw[kbase + (int32_t)i] * inv_quant;
+        }
+    }
+
+    const uint8_t *ctrl_base = base + (int32_t)(num_ctrl + degree + 5u);
+    _Alignas(16) uint8_t cp[4][16];
+    memset(cp, 0, sizeof(cp));
+    if (degree <= 3u) {
+        const int32_t first_ctrl = (int32_t)span - (int32_t)degree;
+        for (uint32_t i = 0; i <= degree; ++i) {
+            quat_unpack40_core(ctrl_base + (ptrdiff_t)(first_ctrl + (int32_t)i) * 5, cp[i]);
+        }
+    }
+    *cursor_ptr = (uint8_t *)(ctrl_base + (int32_t)(num_ctrl * 5u + 5u));
+
+    hk_bspline_eval(degree, knots, t, cp, out_quat);
 }
 
 static void build_tri_xform_core(const uint8_t *deform_data, const uint8_t *sim_mesh,
@@ -896,7 +1225,10 @@ static void mesh_deform_core(const uint8_t *deform_data, const uint8_t *sim_mesh
     havok_monitor_push(stream, STR_MESH_DEFORM_BEGIN);
 
     const uint32_t num_tris = load_u32(sim_mesh + 0x30);
-    if (num_tris == 0u) return;
+    if (num_tris == 0u) {
+        havok_monitor_push(stream, STR_MESH_DEFORM_END);
+        return;
+    }
 
     const uint32_t num_sel = load_u32(deform_data + 0x28);
     const uint32_t count = num_sel ? num_sel : num_tris;
@@ -1297,6 +1629,45 @@ static void native_update_sim_normals_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+static ABI void native_spline_sample_vec(void *unused_rdi, uint8_t **cursor_ptr,
+                                         uint32_t knot_u, uint32_t flags,
+                                         const void *default_vec, void *out_vec,
+                                         float inv_quant, float t) {
+    (void)unused_rdi;
+    spline_sample_vec_core(cursor_ptr, (uint8_t)knot_u, (uint8_t)flags,
+                           (const uint8_t *)default_vec, (uint8_t *)out_vec, inv_quant, t);
+}
+
+static void native_spline_sample_vec_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const float inv_quant = cpu_read_xmm0_f32(cpu);
+    const float t = cpu_read_xmm1_f32(cpu);
+    spline_sample_vec_core((uint8_t **)(uintptr_t)regs->r[6], (uint8_t)regs->r[2],
+                           (uint8_t)regs->r[1], (const uint8_t *)(uintptr_t)regs->r[8],
+                           (uint8_t *)(uintptr_t)regs->r[9], inv_quant, t);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_spline_sample_rot(void *unused_rdi, uint8_t **cursor_ptr,
+                                         uint32_t knot_u, uint32_t flags,
+                                         void *out_quat, float inv_quant, float t) {
+    (void)unused_rdi;
+    spline_sample_rot_core(cursor_ptr, (uint8_t)knot_u, (uint8_t)flags,
+                           (uint8_t *)out_quat, inv_quant, t);
+}
+
+static void native_spline_sample_rot_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const float inv_quant = cpu_read_xmm0_f32(cpu);
+    const float t = cpu_read_xmm1_f32(cpu);
+    spline_sample_rot_core((uint8_t **)(uintptr_t)regs->r[6], (uint8_t)regs->r[2],
+                           (uint8_t)regs->r[1], (uint8_t *)(uintptr_t)regs->r[8],
+                           inv_quant, t);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -1349,6 +1720,14 @@ void runtime_havok_native_load(uint64_t image_base) {
                                UPDATE_SIM_NORMALS_FNV1A_PATCHED, UPDATE_SIM_NORMALS_FNV1A_RAW,
                                (const void *)native_update_sim_normals,
                                native_update_sim_normals_rc);
+    const int sv = install_one(image_base, SPLINE_SAMPLE_VEC_OFFSET, SPLINE_SAMPLE_VEC_SIZE,
+                               SPLINE_SAMPLE_VEC_FNV1A_PATCHED, SPLINE_SAMPLE_VEC_FNV1A_RAW,
+                               (const void *)native_spline_sample_vec,
+                               native_spline_sample_vec_rc);
+    const int sr = install_one(image_base, SPLINE_SAMPLE_ROT_OFFSET, SPLINE_SAMPLE_ROT_SIZE,
+                               SPLINE_SAMPLE_ROT_FNV1A_PATCHED, SPLINE_SAMPLE_ROT_FNV1A_RAW,
+                               (const void *)native_spline_sample_rot,
+                               native_spline_sample_rot_rc);
     const int tf0 = install_one(image_base, BUILD_TRI_XFORM_NORM_OFFSET,
                                 BUILD_TRI_XFORM_NORM_SIZE,
                                 BUILD_TRI_XFORM_NORM_FNV1A_PATCHED,
@@ -1374,20 +1753,23 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!sb) printf("Havok native: unexpected solveBend (0x7464d0), left to the game\n");
     if (!md) printf("Havok native: unexpected meshDeform (0x76b150), left to the game\n");
     if (!un) printf("Havok native: unexpected updateNormals (0x76f040), left to the game\n");
+    if (!sv) printf("Havok native: unexpected splineSampleVec (0x254d030), left to the game\n");
+    if (!sr) printf("Havok native: unexpected splineSampleRot (0x254f070), left to the game\n");
     if (!tf0) printf("Havok native: unexpected buildTriXformNorm (0x2575d60), left to the game\n");
     if (!tf2) printf("Havok native: unexpected buildTriXformRcp (0x2575ff0), left to the game\n");
     if (!tf1) printf("Havok native: unexpected buildTriXformRaw (0x2576270), left to the game\n");
-    const int total = qs + qu + bs + sl + sb + md + un + tf0 + tf2 + tf1;
+    const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1;
     if (total > 0) {
-        printf("Havok native: %d of 10 kernels enabled "
+        printf("Havok native: %d of 12 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
-               "meshDeform=%d, updateNormals=%d, triXform=%d/%d/%d)\n",
-               total, qs, qu, bs, sl, sb, md, un, tf0, tf2, tf1);
+               "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
+               "triXform=%d/%d/%d)\n",
+               total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1);
     }
 }
 
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-/* Test-only accessors for the 5 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the 7 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -1397,11 +1779,15 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[5] = {
+    const struct Entry entries[7] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
          (const void *)native_mesh_deform, native_mesh_deform_rc},
+        {SPLINE_SAMPLE_VEC_OFFSET, SPLINE_SAMPLE_VEC_SIZE,
+         (const void *)native_spline_sample_vec, native_spline_sample_vec_rc},
+        {SPLINE_SAMPLE_ROT_OFFSET, SPLINE_SAMPLE_ROT_SIZE,
+         (const void *)native_spline_sample_rot, native_spline_sample_rot_rc},
         {BUILD_TRI_XFORM_NORM_OFFSET, BUILD_TRI_XFORM_NORM_SIZE,
          (const void *)native_build_tri_xform_norm, native_build_tri_xform_norm_rc},
         {BUILD_TRI_XFORM_RCP_OFFSET, BUILD_TRI_XFORM_RCP_SIZE,
@@ -1409,7 +1795,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         {BUILD_TRI_XFORM_RAW_OFFSET, BUILD_TRI_XFORM_RAW_SIZE,
          (const void *)native_build_tri_xform_raw, native_build_tri_xform_raw_rc},
     };
-    const int n = max_count < 5 ? max_count : 5;
+    const int n = max_count < 7 ? max_count : 7;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

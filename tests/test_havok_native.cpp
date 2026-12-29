@@ -1,6 +1,8 @@
 /* Standalone unit tests for the Havok ARM64/NEON kernels in runtime_havok_native.c:
  *   - 0x6db9e0  (262 B):  hk::Quaternion::unpack40
  *   - 0x76b150  (2547 B): "TtMesh Mesh Deform" (all 4 store/normal paths, stack & heap frames)
+ *   - 0x254d030 (1668 B): hkaSplineCompressedAnimation::sampleVector (degrees 1/2/3, static/default/spline)
+ *   - 0x254f070 (1219 B): hkaSplineCompressedAnimation::sampleRotation (degrees 1/2/3, static/identity/spline)
  *   - 0x2575d60 (649 B):  "TtBuild Triangle Transforms" (mode 0: safe rsqrt)
  *   - 0x2575ff0 (640 B):  "TtBuild Triangle Transforms" (mode 2: rcp)
  *   - 0x2576270 (610 B):  "TtBuild Triangle Transforms" (mode 1/default: raw)
@@ -92,6 +94,12 @@ enum : uint64_t {
 
     OFF_MESH_DEFORM = 0x76b150u,
     SIZE_MESH_DEFORM = 0x9f3u,
+
+    OFF_SPLINE_VEC = 0x254d030u,
+    SIZE_SPLINE_VEC = 0x684u,
+
+    OFF_SPLINE_ROT = 0x254f070u,
+    SIZE_SPLINE_ROT = 0x4c3u,
 
     OFF_TRI_NORM = 0x2575d60u,
     SIZE_TRI_NORM = 0x289u,
@@ -362,6 +370,179 @@ const char *find_eboot_elf() {
     return nullptr;
 }
 
+void set_cpu_xmm_f32(BbCpu &cpu, int idx, float val) {
+    const size_t off = 0x90u + static_cast<size_t>(idx) * 0x20u;
+    std::memcpy(reinterpret_cast<uint8_t *>(&cpu) + off, &val, sizeof(val));
+}
+
+float ref_rcp_nr(float x) {
+    const float r0 = 1.0f / x;
+    return r0 * (2.0f - (x * r0));
+}
+
+uint32_t ref_find_span(uint32_t num_ctrl, uint32_t degree, uint8_t u, const uint8_t *k) {
+    if (k[num_ctrl + 1u] <= u) return num_ctrl;
+    if (k[0] >= u) return degree;
+    int32_t lo = static_cast<int32_t>(degree);
+    int32_t hi = static_cast<int32_t>(num_ctrl + 1u);
+    int32_t mid = (lo + hi) / 2;
+    while (k[mid] > u || k[mid + 1] <= u) {
+        if (k[mid] > u) hi = mid;
+        else lo = mid;
+        mid = (lo + hi) / 2;
+    }
+    return static_cast<uint32_t>(mid);
+}
+
+void ref_bspline_eval(uint32_t degree, const float knots[6], float t,
+                      const float cp[4][4], float out[4]) {
+    if (degree == 1u) {
+        const float l1 = t - knots[0];
+        const float r1 = knots[1] - t;
+        const float w = l1 * ref_rcp_nr(r1 + l1);
+        for (int k = 0; k < 4; ++k) out[k] = cp[0][k] + ((cp[1][k] - cp[0][k]) * w);
+    } else if (degree == 2u) {
+        const float l1 = t - knots[1], r1 = knots[2] - t;
+        const float q1 = ref_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1, b1 = l1 * q1;
+        const float l2 = t - knots[0], r2 = knots[3] - t;
+        const float s2a = b0 * ref_rcp_nr(r1 + l2);
+        const float w0 = r1 * s2a;
+        const float s2b = b1 * ref_rcp_nr(r2 + l1);
+        const float w1 = (l2 * s2a) + (r2 * s2b);
+        const float w2 = l1 * s2b;
+        for (int k = 0; k < 4; ++k) {
+            out[k] = (w2 * cp[2][k]) + ((w0 * cp[0][k]) + (w1 * cp[1][k]));
+        }
+    } else if (degree == 3u) {
+        const float l1 = t - knots[2], r1 = knots[3] - t;
+        const float q1 = ref_rcp_nr(r1 + l1);
+        const float b0 = r1 * q1, b1 = l1 * q1;
+        const float l2 = t - knots[1], r2 = knots[4] - t;
+        const float s2a = b0 * ref_rcp_nr(r1 + l2);
+        const float c0 = r1 * s2a;
+        const float s2b = b1 * ref_rcp_nr(r2 + l1);
+        const float c1 = (l2 * s2a) + (r2 * s2b);
+        const float c2 = l1 * s2b;
+        const float l3 = t - knots[0], r3 = knots[5] - t;
+        const float s3a = c0 * ref_rcp_nr(r1 + l3);
+        const float w0 = r1 * s3a;
+        const float s3b = c1 * ref_rcp_nr(r2 + l2);
+        const float w1 = (l3 * s3a) + (r2 * s3b);
+        const float s3c = c2 * ref_rcp_nr(r3 + l1);
+        const float w2 = (r3 * s3c) + (l2 * s3b);
+        const float w3 = l1 * s3c;
+        for (int k = 0; k < 4; ++k) {
+            out[k] = (w3 * cp[3][k]) + ((w2 * cp[2][k]) + ((w0 * cp[0][k]) + (w1 * cp[1][k])));
+        }
+    }
+}
+
+void ref_spline_sample_rot(const uint8_t **cursor, uint8_t knot_u, uint8_t flags,
+                           float out[4], float inv_quant, float t) {
+    if ((flags & 0xf0u) == 0u) {
+        if ((flags & 0x0fu) == 0u) {
+            out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+        } else {
+            uint64_t raw = 0;
+            std::memcpy(&raw, *cursor, 8);
+            ref_quat_unpack40(raw, out);
+            *cursor += 5;
+        }
+        return;
+    }
+    const uint8_t *base = *cursor;
+    uint16_t num_ctrl = 0;
+    std::memcpy(&num_ctrl, base, 2);
+    const uint32_t degree = base[2];
+    const uint8_t *knots_raw = base + 3;
+    const uint32_t span = ref_find_span(num_ctrl, degree, knot_u, knots_raw);
+    float knots[6] = {};
+    if (degree >= 1u && degree <= 3u) {
+        for (uint32_t i = 0; i < 2u * degree; ++i) {
+            knots[i] = static_cast<float>(knots_raw[span + 1u - degree + i]) * inv_quant;
+        }
+    }
+    const uint8_t *ctrl = base + num_ctrl + degree + 5u;
+    float cp[4][4] = {};
+    if (degree <= 3u) {
+        for (uint32_t i = 0; i <= degree; ++i) {
+            uint64_t raw = 0;
+            std::memcpy(&raw, ctrl + static_cast<ptrdiff_t>(static_cast<int32_t>(span - degree + i)) * 5, 8);
+            ref_quat_unpack40(raw, cp[i]);
+        }
+    }
+    *cursor = ctrl + (num_ctrl * 5u + 5u);
+    ref_bspline_eval(degree, knots, t, cp, out);
+}
+
+void ref_spline_sample_vec(const uint8_t **cursor, uint8_t knot_u, uint8_t flags,
+                           const float def_vec[4], float out[4], float inv_quant, float t) {
+    static const uint32_t kPop[8] = {0u, 1u, 1u, 2u, 1u, 2u, 2u, 3u};
+    const uint8_t *p = *cursor;
+    uint16_t num_ctrl = 0;
+    uint32_t degree = 0, span = 0;
+    float knots[6] = {};
+    if ((flags & 0xf0u) != 0u) {
+        const uint8_t *base = p;
+        std::memcpy(&num_ctrl, base, 2);
+        degree = base[2];
+        const uint8_t *knots_raw = base + 3;
+        span = ref_find_span(num_ctrl, degree, knot_u, knots_raw);
+        if (degree >= 1u && degree <= 3u) {
+            for (uint32_t i = 0; i < 2u * degree; ++i) {
+                knots[i] = static_cast<float>(knots_raw[span + 1u - degree + i]) * inv_quant;
+            }
+        }
+        p = base + num_ctrl + degree + 5u;
+    }
+    p = reinterpret_cast<const uint8_t *>((reinterpret_cast<uintptr_t>(p) + 3u) & ~uintptr_t(3u));
+    float sval[4] = {}, mn[4] = {}, mx[4] = {};
+    for (int a = 0; a < 3; ++a) {
+        if (flags & (1u << a)) {
+            std::memcpy(&sval[a], p, 4);
+            p += 4;
+        } else if (flags & (0x10u << a)) {
+            std::memcpy(&mn[a], p, 4);
+            std::memcpy(&mx[a], p + 4, 4);
+            p += 8;
+        }
+    }
+    const uint32_t smask = flags & 0x0fu;
+    const uint32_t dmask = (~static_cast<uint32_t>(flags)) & ((~static_cast<uint32_t>(flags)) >> 4) & 0x0fu;
+    if ((flags & 0xf0u) == 0u) {
+        *cursor = p;
+        for (int k = 0; k < 4; ++k) {
+            if (smask & (1u << k)) out[k] = sval[k];
+            if (dmask & (1u << k)) out[k] = def_vec[k];
+        }
+        return;
+    }
+    const uint32_t stride = kPop[(flags >> 4) & 7u];
+    const uint8_t *ctrl = p + static_cast<ptrdiff_t>(static_cast<int32_t>((span - degree) * stride)) * 2;
+    *cursor = p + (num_ctrl * 2u + 2u) * stride;
+    const float inv_u16 = bits_f32(0x37800080u);
+    uint16_t raw[4] = {};
+    float cp[4][4] = {};
+    if (degree <= 3u) {
+        for (uint32_t i = 0; i <= degree; ++i) {
+            for (int a = 0; a < 3; ++a) {
+                if (flags & (0x10u << a)) {
+                    std::memcpy(&raw[a], ctrl, 2);
+                    ctrl += 2;
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                float v = mn[k] + ((mx[k] - mn[k]) * (static_cast<float>(raw[k]) * inv_u16));
+                if (smask & (1u << k)) v = sval[k];
+                if (dmask & (1u << k)) v = def_vec[k];
+                cp[i][k] = v;
+            }
+        }
+    }
+    ref_bspline_eval(degree, knots, t, cp, out);
+}
+
 void test_eboot_hashes(const char *path) {
     if (!path) {
         std::printf("  [skip] eboot.elf not found (set BB_EBOOT_ELF to verify hashes)\n");
@@ -405,17 +586,23 @@ void test_eboot_hashes(const char *path) {
         std::memcpy(img.data() + s.vaddr, elf.data() + s.offset, n);
     }
 
-    // 1) Raw eboot.elf bytes must verify & register all 5 tested kernels.
+    // 1) Raw eboot.elf bytes must verify & register all 7 tested kernels.
     setenv("BB_NATIVE_HAVOK", "1", 1);
     g_hooks.clear();
     uint64_t base = reinterpret_cast<uint64_t>(img.data());
     runtime_havok_native_load(base);
-    for (uint64_t off : {OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW}) {
+    const uint64_t kTested[] = {
+        OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_SPLINE_VEC, OFF_SPLINE_ROT,
+        OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW,
+    };
+    for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
         assert(it != g_hooks.end() && it->second.native_fn && it->second.rc_fn);
     }
     assert(g_hooks[base + OFF_QUAT_UNPACK40].excl_size == SIZE_QUAT_UNPACK40);
     assert(g_hooks[base + OFF_MESH_DEFORM].excl_size == SIZE_MESH_DEFORM);
+    assert(g_hooks[base + OFF_SPLINE_VEC].excl_size == SIZE_SPLINE_VEC);
+    assert(g_hooks[base + OFF_SPLINE_ROT].excl_size == SIZE_SPLINE_ROT);
     assert(g_hooks[base + OFF_TRI_NORM].excl_size == SIZE_TRI_NORM);
     assert(g_hooks[base + OFF_TRI_RCP].excl_size == SIZE_TRI_RCP);
     assert(g_hooks[base + OFF_TRI_RAW].excl_size == SIZE_TRI_RAW);
@@ -432,22 +619,22 @@ void test_eboot_hashes(const char *path) {
     assert(fs_patches >= 10);
     g_hooks.clear();
     runtime_havok_native_load(base);
-    for (uint64_t off : {OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW}) {
+    for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
         assert(it != g_hooks.end() && it->second.native_fn && it->second.rc_fn);
     }
 
     // 3) Negative test: flip 1 byte in each kernel and confirm rejection.
-    for (uint64_t off : {OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW}) {
+    for (uint64_t off : kTested) {
         img[off + 4] ^= 0xff;
     }
     g_hooks.clear();
     runtime_havok_native_load(base);
-    for (uint64_t off : {OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW}) {
+    for (uint64_t off : kTested) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf raw + patch_fs_loads + negative hash tests (5/5 tested kernels)\n");
+    std::printf("  PASS eboot.elf raw + patch_fs_loads + negative hash tests (7/7 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -734,6 +921,183 @@ void test_mesh_deform() {
                 "empty range, zero tri, ABI & _rc)\n");
 }
 
+void test_spline_sample_rot() {
+    auto hook = g_hooks.at(OFF_SPLINE_ROT);
+    using Fn = void (*)(void *, uint8_t **, uint32_t, uint32_t, void *, float, float);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    std::mt19937_64 rng(0x254f0701ull);
+    alignas(16) float got[4], ref[4];
+
+    // 1) Identity (flags == 0) and static single quat (flags == 0x0f).
+    std::vector<uint8_t> static_buf(32, 0);
+    uint64_t q0 = rng();
+    std::memcpy(static_buf.data(), &q0, 8);
+    {
+        uint8_t *cur = static_buf.data();
+        const uint8_t *rcur = static_buf.data();
+        ref_spline_sample_rot(&rcur, 0, 0x00, ref, 1.0f / 255.0f, 0.0f);
+        fn(nullptr, &cur, 0, 0x00, got, 1.0f / 255.0f, 0.0f);
+        assert(cur == rcur);
+        for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_rot_id", k);
+
+        rcur = static_buf.data();
+        cur = static_buf.data();
+        ref_spline_sample_rot(&rcur, 0, 0x0f, ref, 1.0f / 255.0f, 0.0f);
+        fn(nullptr, &cur, 0, 0x0f, got, 1.0f / 255.0f, 0.0f);
+        assert(cur == rcur);
+        for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_rot_static", k);
+
+        // _rc check for static path.
+        cur = static_buf.data();
+        BbCpu cpu{};
+        uint64_t fake_stack[2] = {0xfeedface12345678ull, 0};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&fake_stack[0]);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(&cur);
+        cpu.regs.r[2] = 0;
+        cpu.regs.r[1] = 0x0f;
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(got);
+        set_cpu_xmm_f32(cpu, 0, 1.0f / 255.0f);
+        set_cpu_xmm_f32(cpu, 1, 0.0f);
+        hook.rc_fn(&cpu);
+        assert(cur == rcur && cpu.regs.rip == 0xfeedface12345678ull);
+        for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_rot_static_rc", k);
+    }
+
+    // 2) Spline degrees 1, 2, 3 across boundary and interior knots (ABI & _rc).
+    for (uint32_t degree : {1u, 2u, 3u}) {
+        const uint16_t num_ctrl = static_cast<uint16_t>(degree + 4u);
+        const uint32_t num_knots = num_ctrl + degree + 2u;
+        std::vector<uint8_t> buf(3u + num_knots + (num_ctrl + 1u) * 5u + 16u, 0);
+        std::memcpy(buf.data(), &num_ctrl, 2);
+        buf[2] = static_cast<uint8_t>(degree);
+        for (uint32_t i = 0; i < num_knots; ++i) {
+            if (i <= degree) buf[3 + i] = 0;
+            else if (i > num_ctrl) buf[3 + i] = 255;
+            else buf[3 + i] = static_cast<uint8_t>(((i - degree) * 255u) / (num_ctrl - degree + 1u));
+        }
+        uint8_t *ctrl = buf.data() + num_ctrl + degree + 5u;
+        for (uint32_t i = 0; i <= num_ctrl; ++i) {
+            uint64_t q = rng();
+            std::memcpy(ctrl + i * 5u, &q, 5);
+        }
+        const float inv_q = 1.0f / 255.0f;
+        for (uint8_t u : {uint8_t(0), uint8_t(1), uint8_t(37), uint8_t(128), uint8_t(210), uint8_t(254), uint8_t(255)}) {
+            const float t = static_cast<float>(u) * inv_q;
+            uint8_t *cur = buf.data();
+            const uint8_t *rcur = buf.data();
+            ref_spline_sample_rot(&rcur, u, 0xf0, ref, inv_q, t);
+            fn(nullptr, &cur, u, 0xf0, got, inv_q, t);
+            assert(cur == rcur);
+            for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_rot_abi", k);
+
+            cur = buf.data();
+            BbCpu cpu{};
+            uint64_t fake_stack[2] = {0x1122334455667788ull, 0};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&fake_stack[0]);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(&cur);
+            cpu.regs.r[2] = u;
+            cpu.regs.r[1] = 0xf0;
+            cpu.regs.r[8] = reinterpret_cast<uint64_t>(got);
+            set_cpu_xmm_f32(cpu, 0, inv_q);
+            set_cpu_xmm_f32(cpu, 1, t);
+            hook.rc_fn(&cpu);
+            assert(cur == rcur && cpu.regs.rip == 0x1122334455667788ull);
+            for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_rot_rc", k);
+        }
+    }
+    std::printf("  PASS spline_sample_rot (0x254f070: identity/static/deg1..3, ABI & _rc bit-exact)\n");
+}
+
+void test_spline_sample_vec() {
+    auto hook = g_hooks.at(OFF_SPLINE_VEC);
+    using Fn = void (*)(void *, uint8_t **, uint32_t, uint32_t, const void *, void *, float, float);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    std::mt19937 rng(0x254d0301u);
+    std::uniform_real_distribution<float> fdist(-10.0f, 10.0f);
+    alignas(16) float def_vec[4] = {1.5f, -2.5f, 3.5f, 1.0f};
+    alignas(16) float got[4], ref[4];
+
+    // 1) Non-spline combinations (default + static channels).
+    for (uint8_t flags = 0; flags <= 0x0fu; ++flags) {
+        alignas(16) uint8_t buf[64] = {};
+        for (int i = 0; i < 4; ++i) {
+            float v = fdist(rng);
+            std::memcpy(buf + i * 4, &v, 4);
+        }
+        for (int k = 0; k < 4; ++k) { got[k] = ref[k] = -77.0f; }
+        uint8_t *cur = buf;
+        const uint8_t *rcur = buf;
+        ref_spline_sample_vec(&rcur, 0, flags, def_vec, ref, 1.0f / 255.0f, 0.0f);
+        fn(nullptr, &cur, 0, flags, def_vec, got, 1.0f / 255.0f, 0.0f);
+        assert(cur == rcur);
+        for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_vec_static", k);
+    }
+
+    // 2) Spline degrees 1, 2, 3 with mixed static/default/spline flags (ABI & _rc).
+    static const uint8_t kFlags[] = {0x70u, 0x34u, 0x52u, 0x61u, 0x10u, 0x78u};
+    for (uint32_t degree : {1u, 2u, 3u}) {
+        const uint16_t num_ctrl = static_cast<uint16_t>(degree + 3u);
+        const uint32_t num_knots = num_ctrl + degree + 2u;
+        for (uint8_t flags : kFlags) {
+            alignas(16) uint8_t buf[256] = {};
+            std::memcpy(buf, &num_ctrl, 2);
+            buf[2] = static_cast<uint8_t>(degree);
+            for (uint32_t i = 0; i < num_knots; ++i) {
+                if (i <= degree) buf[3 + i] = 0;
+                else if (i > num_ctrl) buf[3 + i] = 255;
+                else buf[3 + i] = static_cast<uint8_t>(((i - degree) * 255u) / (num_ctrl - degree + 1u));
+            }
+            size_t off = (static_cast<size_t>(num_ctrl + degree + 5u) + 3u) & ~size_t(3u);
+            for (int a = 0; a < 3; ++a) {
+                if (flags & (1u << a)) {
+                    float v = fdist(rng);
+                    std::memcpy(buf + off, &v, 4);
+                    off += 4;
+                } else if (flags & (0x10u << a)) {
+                    float mn = fdist(rng);
+                    float mx = mn + std::fabs(fdist(rng)) + 0.25f;
+                    std::memcpy(buf + off, &mn, 4);
+                    std::memcpy(buf + off + 4, &mx, 4);
+                    off += 8;
+                }
+            }
+            const uint32_t stride = ((flags >> 4) & 1u) + ((flags >> 5) & 1u) + ((flags >> 6) & 1u);
+            for (uint32_t i = 0; i < (num_ctrl + 1u) * stride; ++i) {
+                uint16_t q = static_cast<uint16_t>(rng() & 0xffffu);
+                std::memcpy(buf + off + i * 2u, &q, 2);
+            }
+            const float inv_q = 1.0f / 255.0f;
+            for (uint8_t u : {uint8_t(0), uint8_t(64), uint8_t(128), uint8_t(200), uint8_t(255)}) {
+                const float t = static_cast<float>(u) * inv_q;
+                uint8_t *cur = buf;
+                const uint8_t *rcur = buf;
+                ref_spline_sample_vec(&rcur, u, flags, def_vec, ref, inv_q, t);
+                fn(nullptr, &cur, u, flags, def_vec, got, inv_q, t);
+                assert(cur == rcur);
+                for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_vec_abi", k);
+
+                cur = buf;
+                BbCpu cpu{};
+                uint64_t fake_stack[2] = {0x99aabbccddeeff00ull, 0};
+                cpu.regs.r[4] = reinterpret_cast<uint64_t>(&fake_stack[0]);
+                cpu.regs.r[6] = reinterpret_cast<uint64_t>(&cur);
+                cpu.regs.r[2] = u;
+                cpu.regs.r[1] = flags;
+                cpu.regs.r[8] = reinterpret_cast<uint64_t>(def_vec);
+                cpu.regs.r[9] = reinterpret_cast<uint64_t>(got);
+                set_cpu_xmm_f32(cpu, 0, inv_q);
+                set_cpu_xmm_f32(cpu, 1, t);
+                hook.rc_fn(&cpu);
+                assert(cur == rcur && cpu.regs.rip == 0x99aabbccddeeff00ull);
+                for (int k = 0; k < 4; ++k) assert_f32_exact(got[k], ref[k], "spline_vec_rc", k);
+            }
+        }
+    }
+    std::printf("  PASS spline_sample_vec (0x254d030: static/default/deg1..3, ABI & _rc bit-exact)\n");
+}
+
 void test_monitor_stream() {
     // Verify that _rc cleanly skips monitor writes when fs_base is 0.
     alignas(16) uint8_t deform[0x80] = {};
@@ -792,13 +1156,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[5] = {};
-        BbNativeRc rc_fns[5] = {};
-        uint64_t offsets[5] = {};
-        size_t sizes[5] = {};
+        const void *native_fns[7] = {};
+        BbNativeRc rc_fns[7] = {};
+        uint64_t offsets[7] = {};
+        size_t sizes[7] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 5, &count);
-        assert(count == 5);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 7, &count);
+        assert(count == 7);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -812,6 +1176,8 @@ int main() {
     test_quat_unpack40();
     test_build_tri_xform();
     test_mesh_deform();
+    test_spline_sample_rot();
+    test_spline_sample_vec();
     test_monitor_stream();
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);
