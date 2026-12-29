@@ -1468,6 +1468,308 @@ int main() {
         assert(flat[0] == 0x12345678u && flat[4] == 0x80005000u && flat[6] == (256u + 15u) / 16u);
     }
 
+    // CompactStageReady checked BEFORE HasKnownSig in CheckStageBypass
+    {
+        using BbRenderBoundaryCore::BypassRejectReason;
+        using BbRenderBoundaryCore::CheckStageBypass;
+        using BbRenderBoundaryCore::StageNotReadyReason;
+        CompiledPlan plan{};
+        plan.capture_id = 9001u;
+        plan.fits_compact = true;
+        plan.safe_to_bypass = true;
+        plan.all_single_cand = true;
+        plan.cap_tex_count = 1u;
+        CompactFlatSnapshot snap{};
+        snap.plan_id[0] = 9001u;
+        snap.tex_count[0] = 1u;
+        snap.values_total = 1u;
+        snap.values[0] = 0ull; // null texture!
+        StageNotReadyReason why = StageNotReadyReason::Ready;
+        // Even with spec_sig == 0 (unseen sig), StageNotReady must be reported first.
+        assert(CheckStageBypass(&plan, snap, 0, 0ull, 100u, 90u, 4096u, &why) ==
+               BypassRejectReason::StageNotReady);
+        assert(why == StageNotReadyReason::TexNull);
+        // Once texture is non-null, UnseenSig is reported.
+        alignas(16) std::uint32_t fake_tex[12] = {};
+        snap.values[0] = reinterpret_cast<std::uint64_t>(fake_tex);
+        assert(CheckStageBypass(&plan, snap, 0, 0x12345ull, 100u, 90u, 4096u, &why) ==
+               BypassRejectReason::UnseenSig);
+        assert(why == StageNotReadyReason::Ready);
+        plan.AddKnownSig(0x12345ull);
+        assert(CheckStageBypass(&plan, snap, 0, 0x12345ull, 100u, 90u, 4096u, &why) ==
+               BypassRejectReason::Eligible);
+    }
+
+    // Failure-triggered multi-candidate narrowing (MatchCompactOpCandidates)
+    {
+        using BbRenderBoundaryCore::MatchCompactOpCandidates;
+        alignas(16) std::uint32_t tex_a[12] = {};
+        alignas(16) std::uint32_t tex_b[12] = {};
+        for (int i = 0; i < 8; ++i) {
+            tex_a[4 + i] = 0xa000u + std::uint32_t(i);
+            tex_b[4 + i] = 0xb000u + std::uint32_t(i);
+        }
+        alignas(16) std::uint32_t samp_a[4] = {1u, 2u, 3u, 4u};
+        alignas(16) std::uint32_t samp_b[4] = {5u, 6u, 7u, 8u};
+
+        CompiledPlan plan{};
+        plan.capture_id = 9002u;
+        plan.fits_compact = true;
+        plan.cap_tex_count = 2u;
+        plan.cap_samp_count = 2u;
+        plan.cap_cb_count = 2u;
+        // Image op with 2 candidates: slots 3 (idx 0) and 7 (idx 1)
+        PlanOp img_op{};
+        img_op.kind = PlanOpKind::Image;
+        img_op.cand_offset = 0u;
+        img_op.cand_count = 2u;
+        img_op.res_idx = 0u;
+        plan.candidates = {3u, 7u, 1u, 4u, 0u, 2u, 5u};
+        plan.compact_cands = {0u, 1u, 0u, 1u, 0u, 1u, 0u};
+        // Sampler op with 2 candidates: slots 1 (idx 0) and 4 (idx 1)
+        PlanOp samp_op{};
+        samp_op.kind = PlanOpKind::Sampler;
+        samp_op.cand_offset = 2u;
+        samp_op.cand_count = 2u;
+        samp_op.res_idx = 0u;
+        // ConstBuffer op with 2 candidates: slots 0 (idx 0) and 2 (idx 1)
+        PlanOp cb_op{};
+        cb_op.kind = PlanOpKind::ConstBuffer;
+        cb_op.cand_offset = 4u;
+        cb_op.cand_count = 2u;
+        cb_op.res_idx = 0u;
+        // Single-candidate op must NEVER narrow
+        PlanOp single_op{};
+        single_op.kind = PlanOpKind::Image;
+        single_op.cand_offset = 6u;
+        single_op.cand_count = 1u;
+        single_op.res_idx = 1u;
+
+        CompactFlatSnapshot snap{};
+        snap.plan_id[0] = 9002u;
+        snap.tex_base[0] = 0u;
+        snap.tex_count[0] = 2u;
+        snap.samp_base[0] = 2u;
+        snap.samp_count[0] = 2u;
+        snap.cb_base[0] = 4u;
+        snap.cb_size_base[0] = 0u;
+        snap.cb_count[0] = 2u;
+        snap.values_total = 6u;
+        snap.cb_size_total = 2u;
+        snap.values[0] = reinterpret_cast<std::uint64_t>(tex_a);
+        snap.values[1] = reinterpret_cast<std::uint64_t>(tex_b);
+        snap.values[2] = 0ull; // null sampler in first candidate!
+        snap.values[3] = reinterpret_cast<std::uint64_t>(samp_b);
+        snap.values[4] = 0x10000000ull;
+        snap.values[5] = 0x20000000ull;
+        snap.cb_sizes[0] = 64u;
+        snap.cb_sizes[1] = 128u;
+
+        std::vector<std::uint8_t> got;
+        assert(MatchCompactOpCandidates(plan, img_op, snap, 0, &tex_b[4], 0, 0,
+                                        [&](std::uint8_t s) { got.push_back(s); }) == 1u);
+        assert(got.size() == 1u && got[0] == 7u);
+        got.clear();
+        assert(MatchCompactOpCandidates(plan, samp_op, snap, 0, samp_b, 0, 0,
+                                        [&](std::uint8_t s) { got.push_back(s); }) == 1u);
+        assert(got.size() == 1u && got[0] == 4u);
+        got.clear();
+        assert(MatchCompactOpCandidates(plan, samp_op, snap, 0, samp_a, 0, 0,
+                                        [&](std::uint8_t s) { got.push_back(s); }) == 0u);
+        assert(got.empty());
+        assert(MatchCompactOpCandidates(plan, cb_op, snap, 0, nullptr, 0x20000000ull, 8u,
+                                        [&](std::uint8_t s) { got.push_back(s); }) == 1u);
+        assert(got.size() == 1u && got[0] == 2u);
+        got.clear();
+        assert(MatchCompactOpCandidates(plan, single_op, snap, 0, &tex_a[4], 0, 0,
+                                        [&](std::uint8_t s) { got.push_back(s); }) == 0u);
+        assert(got.empty());
+    }
+
+    // Field-selective DirectDrawRing::Publish / Read + sequence wrap
+    {
+        namespace DD = BbRenderBoundaryCore::DirectDirty;
+        using BbRenderBoundaryCore::DirectDrawFlagHasCompact;
+        using BbRenderBoundaryCore::DirectDrawFlagHasVbTable;
+        using BbRenderBoundaryCore::DirectDrawRecord;
+        using BbRenderBoundaryCore::DirectDrawRing;
+        using BbRenderBoundaryCore::DirectDrawSlots;
+        using BbRenderBoundaryCore::DirectDrawState;
+        auto dd_slots = std::make_unique<DirectDrawRecord[]>(DirectDrawSlots);
+        DirectDrawRing dd_ring(dd_slots.get());
+
+        // Case A: Prog|Vb dirty copies vb_table[0..vb_table_count] and active flat slice only
+        DirectDrawState src{};
+        src.key = 17u;
+        src.flags = DirectDrawFlagHasVbTable | DirectDrawFlagHasCompact;
+        src.dirty = DD::Prog;
+        src.vb_table_count = 2u;
+        src.vb_table[0][0] = 0x1111u;
+        src.vb_table[1][0] = 0x2222u;
+        src.vb_table[2][0] = 0xdeadbeefu; // beyond vb_table_count
+        src.flat.key = 17u;
+        src.flat.values_total = 2u;
+        src.flat.cb_size_total = 1u;
+        src.flat.values[0] = 0xaaaaull;
+        src.flat.values[1] = 0xbbbbull;
+        src.flat.values[2] = 0xccccccccccccccccull; // beyond values_total
+        src.flat.cb_sizes[0] = 48u;
+        src.flat.cb_sizes[1] = 999u; // beyond cb_size_total
+        assert(dd_ring.Publish(src));
+
+        DirectDrawState out{};
+        std::memset(out.vb_table, 0x55, sizeof(out.vb_table));
+        std::memset(out.flat.values, 0x77, sizeof(out.flat.values));
+        assert(dd_ring.Read(17u, out));
+        assert(out.dirty == DD::Prog);
+        assert(out.vb_table[0][0] == 0x1111u && out.vb_table[1][0] == 0x2222u);
+        assert(out.vb_table[2][0] == 0x55555555u); // untouched!
+        assert(out.flat.values[0] == 0xaaaaull && out.flat.values[1] == 0xbbbbull);
+        assert(out.flat.values[2] == 0x7777777777777777ull); // untouched!
+        assert(out.flat.cb_sizes[0] == 48u);
+
+        // Case B: Clean Prog|Vb skips vb_table copy; 3-arg Read avoids inline out.flat copy
+        DirectDrawState src_clean = src;
+        src_clean.key = 17u + DirectDrawSlots; // wraps to same slot
+        src_clean.dirty = DD::Viewport;
+        src_clean.vb_table[0][0] = 0x9999u;
+        src_clean.flat.key = src_clean.key;
+        src_clean.flat.values[0] = 0x1234ull;
+        assert(dd_ring.Publish(src_clean));
+        assert(!dd_ring.Read(17u, out)); // overwritten by wrap!
+
+        DirectDrawState out2{};
+        out2.vb_table[0][0] = 0x3333u;
+        out2.flat.values[0] = 0x4444ull;
+        CompactFlatSnapshot flat_out{};
+        assert(dd_ring.Read(src_clean.key, out2, &flat_out));
+        assert(out2.dirty == DD::Viewport);
+        assert(out2.vb_table[0][0] == 0x3333u); // vb_table skipped!
+        assert(out2.flat.values[0] == 0x4444ull); // inline flat skipped!
+        assert(flat_out.key == src_clean.key && flat_out.values[0] == 0x1234ull);
+    }
+
+    // DirectRtDtCache safety checks, CmdbufReset rollover, and RT/DT compare
+    {
+        using BbRenderBoundaryCore::ColorTargetNeedsFastClearElim;
+        using BbRenderBoundaryCore::CompareDirectRtDtRegs;
+        using BbRenderBoundaryCore::ComputeDirectRtDtSamples;
+        using BbRenderBoundaryCore::DepthTargetNeedsHtileDecompress;
+        using BbRenderBoundaryCore::DirectDrawCompareResult;
+        using BbRenderBoundaryCore::DirectDrawState;
+        using BbRenderBoundaryCore::DirectField;
+        using BbRenderBoundaryCore::DirectRtDtHasPendingResolve;
+        using BbRenderBoundaryCore::DirectRtDtRejectSub;
+        using BbRenderBoundaryCore::DirectRtDtSnapshot;
+        using BbRenderBoundaryCore::DirectShadowState;
+        using BbRenderBoundaryCore::DirectStateCache;
+        using BbRenderBoundaryCore::HashDirectRtDt;
+        namespace DD = BbRenderBoundaryCore::DirectDirty;
+
+        DirectRtDtSnapshot rts{};
+        rts.rt_valid_mask = 1u;
+        rts.dt_valid = 1u;
+        rts.cb_regs[0][0] = 0x80000u;
+        rts.cb_regs[0][4] = (1u << 13) | (1u << 28); // fast_clear + dcc_enable
+        rts.cb_regs[0][5] = (2u << 12);              // num_samples_log2 = 2
+        rts.cb_regs[0][7] = 0x90000u;                // cmask_base
+        rts.cb_regs[0][9] = 0xa0000u;                // fmask_base
+        rts.cb_extent[0] = 0x04380780u;
+        rts.db_regs[0] = (3u << 0) | (1u << 29);     // Z32Float + tile_surface_enable
+        rts.db_regs[1] = 1u;                         // Stencil8
+        rts.db_htile_base = 0xb0000u;
+        rts.db_htile_surface = 0x3u;
+        rts.db_depth_info = 0x1u;
+        rts.db_view = 0x0u;
+        rts.db_extent = 0x04380780u;
+        rts.aa_samples = ComputeDirectRtDtSamples(rts);
+        assert(rts.aa_samples == 2u);
+
+        // ColorTargetNeedsFastClearElim: exact OM::apply (0x26d22b1) + 0x26b5ab0..0x26b5b60 gate
+        assert(ColorTargetNeedsFastClearElim(0x01u, 0x00u, 1u, 1u << 5));
+        assert(ColorTargetNeedsFastClearElim(0x80u, 0x00u, 8u, 1u << 5));
+        assert(!ColorTargetNeedsFastClearElim(0x00u, 0x00u, 1u, 1u << 5)); // meta_3b & 0x8b == 0
+        assert(!ColorTargetNeedsFastClearElim(0x04u, 0x00u, 1u, 1u << 5)); // non-0x8b bit
+        assert(!ColorTargetNeedsFastClearElim(0x01u, 0x20u, 1u, 1u << 5)); // already eliminated
+        assert(!ColorTargetNeedsFastClearElim(0x01u, 0x00u, 0u, 1u << 5)); // rt_40 == 0
+        assert(!ColorTargetNeedsFastClearElim(0x01u, 0x00u, 9u, 1u << 5)); // rt_40 > 8
+        assert(!ColorTargetNeedsFastClearElim(0x01u, 0x00u, 1u, 0u));      // cmask_fc == 0
+        assert(!ColorTargetNeedsFastClearElim(0x01u, 0x00u, 1u, (1u << 5) | (1u << 6))); // fmask_comp
+
+        // DepthTargetNeedsHtileDecompress: exact OM::apply (0x26d237a) + 0x26b684f..0x26b686b gate
+        assert(DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 0u, 1u << 5));
+        assert(DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 6u, 0u, 1u << 5));
+        assert(!DepthTargetNeedsHtileDecompress(0x07u, 0x00u, 1u, 0u, 1u << 5)); // meta_3b & 0x08 == 0
+        assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x20u, 1u, 0u, 1u << 5)); // already decompressed
+        assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 0u, 0u, 1u << 5)); // dt_48 == 0
+        assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 7u, 0u, 1u << 5)); // dt_48 > 6
+        assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 1u, 1u << 5)); // dt_5c != 0
+        assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 0u, 0u));      // tile_surface_en == 0
+
+        // DirectRtDtHasPendingResolve: unused RT clear bits in om_188 must NOT reject
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0xfe0u, 0u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 0xff0u, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(true, false, 0x01u, 0u, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, true, 0x01u, 0u, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 1u << 4, 0u, 0u)); // active RT0 clear
+        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 2, 0u, 0u)); // depth clear bit
+        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 3, 0u, 0u)); // stencil clear bit
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x01u, 0u));   // override 0xff
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0u, 0x02u));   // override 0x147
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0u));   // XOR bits 2..4
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0x04u)); // matching bits 2..4
+
+        DirectStateCache<DirectRtDtSnapshot, 16> rtdt_cache;
+        const std::uint64_t rtdt_key = HashDirectRtDt(rts);
+        assert(!rtdt_cache.Has(rtdt_key));
+        assert(rtdt_cache.Store(rtdt_key, rts));
+        assert(rtdt_cache.Has(rtdt_key));
+
+        DirectShadowState sh{};
+        DirectDrawState fb{};
+        fb.rt_valid_mask = 1u;
+        fb.dt_valid = 1u;
+        fb.color_base[0] = 0x8000000ull;
+        fb.cb_extent[0] = rts.cb_extent[0];
+        fb.depth_base = 0ull;
+        fb.db_extent = rts.db_extent;
+        sh.Commit(fb, DD::All);
+        sh.context = 0x1000ull;
+        sh.synced_from_fallback = true;
+        sh.aa_samples = rts.aa_samples;
+        sh.rt_dt_key = rtdt_key;
+
+        // CmdbufReset rollover allowed only when enabled + hit + no pending resolve + matching aa_samples
+        assert(sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, true, true, false, 2u));
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, false, true, false, 2u));
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, true, false, false, 2u));
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, true, true, true, 2u));
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, true, true, false, 1u));
+        // After unhooked draw (OnModeSwitch -> NotSynced), rollover MUST reject
+        sh.OnModeSwitch();
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::CmdbufReset, true, true, false, 2u));
+        assert(!sh.CanUseDirectRtDtCache(DirectRtDtRejectSub::NotSynced, true, true, false, 2u));
+
+        // Full CB/DB comparison checks cmask, fmask, dcc/info, attrib, z_info, stencil_info, htile
+        DirectDrawCompareResult cmp{};
+        CompareDirectRtDtRegs(rts, rts, cmp);
+        assert(cmp.Matched());
+        DirectRtDtSnapshot bad = rts;
+        bad.cb_regs[0][7] ^= 1u; // cmask
+        bad.cb_regs[0][9] ^= 1u; // fmask
+        bad.cb_regs[0][4] ^= (1u << 28); // dcc_enable
+        bad.db_htile_base ^= 1u; // htile
+        bad.db_regs[1] ^= 1u;    // stencil_info
+        DirectDrawCompareResult cmp_bad{};
+        CompareDirectRtDtRegs(rts, bad, cmp_bad);
+        assert(!cmp_bad.Matched());
+        assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::ColorCmask))) != 0u);
+        assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::ColorFmask))) != 0u);
+        assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::ColorInfo))) != 0u);
+        assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::DepthHtile))) != 0u);
+        assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::DepthInfo))) != 0u);
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

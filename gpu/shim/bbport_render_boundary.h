@@ -39,6 +39,7 @@ struct DirectDrawApplyInfo {
     bool valid = false;
     bool indexed = false;
     bool indirect = false;
+    std::uint32_t dirty = 0xffffffffu;
     std::uint32_t index_offset = 0;
     std::uint64_t indirect_args_addr = 0;
     std::uint32_t indirect_data_offset = 0;

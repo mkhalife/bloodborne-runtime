@@ -218,6 +218,8 @@ using BbRenderBoundaryCore::CompactFlatSnapshot;
 using BbRenderBoundaryCore::CompactReadResult;
 using BbRenderBoundaryCore::CompiledPlan;
 using BbRenderBoundaryCore::DirectBlendSnapshot;
+using BbRenderBoundaryCore::DirectCbWords;
+using BbRenderBoundaryCore::DirectDbWords;
 using BbRenderBoundaryCore::DirectDirty::All;
 using BbRenderBoundaryCore::DirectDispatchFlagHasCompact;
 using BbRenderBoundaryCore::DirectDispatchFlagIndirect;
@@ -258,6 +260,7 @@ using BbRenderBoundaryCore::DirectRegView;
 using BbRenderBoundaryCore::DirectRejectReason;
 using BbRenderBoundaryCore::DirectRejectReasonName;
 using BbRenderBoundaryCore::DirectRtDtRejectSub;
+using BbRenderBoundaryCore::DirectRtDtSnapshot;
 using BbRenderBoundaryCore::DirectShadowState;
 using BbRenderBoundaryCore::DirectStateCache;
 using BbRenderBoundaryCore::DirectVbDescEntry;
@@ -289,6 +292,7 @@ struct Pending {
     Record record;
     DirectDrawState direct_state;
     DirectDispatchState direct_dispatch;
+    DirectRtDtSnapshot direct_rt_dt;
     u64 context;
     u64 constant_buffer[StageCount][14]; // the CgConstantBuffer objects, by slot
     u64 managed_index;                   // the managed index buffer's CgBuffer, and its offset
@@ -337,7 +341,14 @@ DirectStateCache<DirectBlendSnapshot, 256> direct_blend_cache;
 DirectStateCache<DirectDsSnapshot, 256> direct_ds_cache;
 DirectStateCache<DirectProgSnapshot, 4096> direct_prog_cache;
 DirectStateCache<DirectProgVbMap, 4096> direct_vb_map_cache;
+DirectStateCache<DirectRtDtSnapshot, 1024> direct_rt_dt_cache;
 std::mutex direct_vb_map_mutex;
+struct DirectCheckRtDtSlot {
+    std::atomic<u32> sequence{0};
+    u64 key = 0;
+    DirectRtDtSnapshot snap{};
+};
+DirectCheckRtDtSlot* direct_check_rt_dt_slots = nullptr;
 alignas(16) u32 gpu_direct_vb_table[MaxGpuVbTableSlots * 4] = {};
 constexpr std::size_t DirectRejectCount = static_cast<std::size_t>(DirectRejectReason::Count);
 constexpr std::size_t DirectPlanRejectCount = static_cast<std::size_t>(DirectPlanRejectSub::Count);
@@ -345,8 +356,10 @@ constexpr std::size_t DirectRtDtRejectCount = static_cast<std::size_t>(DirectRtD
 bool observing = false;
 bool direct_check = false; // BB_RENDER_BOUNDARY=direct-check (Stage 5B equivalence mode)
 bool direct_mode = false;  // BB_RENDER_BOUNDARY=direct (Stage 5C zero-PM4 direct submission)
+bool direct_rtdt_enabled = true; // BB_DIRECT_RTDT=0 to disable DirectRtDtCache + CmdbufReset rollover
 bool geom_inline_ok = false; // FNV-1a verified inline LookupGeometryBufferAddress mirror
 alignas(64) std::atomic<u64> direct_next_number{1};
+std::atomic<bool> direct_force_full_sync{false};
 alignas(64) std::atomic<u64> direct_gpu_consumed_key{0};
 alignas(64) std::atomic<u64> direct_disp_next_number{1};
 alignas(64) std::atomic<u64> direct_disp_gpu_consumed_key{0};
@@ -364,6 +377,12 @@ struct DirectModeTally {
     std::atomic<u64> reject[DirectRejectCount]{};
     std::atomic<u64> plan_reject[DirectPlanRejectCount]{};
     std::atomic<u64> rt_dt_reject[DirectRtDtRejectCount]{};
+    std::atomic<u64> vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
+    std::atomic<u64> ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
+    std::atomic<u64> rtdt_cache_hit{0};
+    std::atomic<u64> rtdt_cache_miss{0};
+    std::atomic<u64> rtdt_reject_fc{0};
+    std::atomic<u64> rtdt_rollover_hit{0};
 } direct_mode_tally;
 struct TlDirectStats {
     u32 tick = 0;
@@ -372,6 +391,12 @@ struct TlDirectStats {
     u32 reject[DirectRejectCount]{};
     u32 plan_reject[DirectPlanRejectCount]{};
     u32 rt_dt_reject[DirectRtDtRejectCount]{};
+    u32 vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
+    u32 ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
+    u32 rtdt_cache_hit = 0;
+    u32 rtdt_cache_miss = 0;
+    u32 rtdt_reject_fc = 0;
+    u32 rtdt_rollover_hit = 0;
 };
 thread_local TlDirectStats tl_direct_stats;
 inline void FlushTlDirectStats() {
@@ -400,6 +425,32 @@ inline void FlushTlDirectStats() {
             direct_mode_tally.rt_dt_reject[i].fetch_add(tl_direct_stats.rt_dt_reject[i], std::memory_order_relaxed);
             tl_direct_stats.rt_dt_reject[i] = 0;
         }
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(StageNotReadyReason::Count); ++i) {
+        if (tl_direct_stats.vs_not_ready[i]) {
+            direct_mode_tally.vs_not_ready[i].fetch_add(tl_direct_stats.vs_not_ready[i], std::memory_order_relaxed);
+            tl_direct_stats.vs_not_ready[i] = 0;
+        }
+        if (tl_direct_stats.ps_not_ready[i]) {
+            direct_mode_tally.ps_not_ready[i].fetch_add(tl_direct_stats.ps_not_ready[i], std::memory_order_relaxed);
+            tl_direct_stats.ps_not_ready[i] = 0;
+        }
+    }
+    if (tl_direct_stats.rtdt_cache_hit) {
+        direct_mode_tally.rtdt_cache_hit.fetch_add(tl_direct_stats.rtdt_cache_hit, std::memory_order_relaxed);
+        tl_direct_stats.rtdt_cache_hit = 0;
+    }
+    if (tl_direct_stats.rtdt_cache_miss) {
+        direct_mode_tally.rtdt_cache_miss.fetch_add(tl_direct_stats.rtdt_cache_miss, std::memory_order_relaxed);
+        tl_direct_stats.rtdt_cache_miss = 0;
+    }
+    if (tl_direct_stats.rtdt_reject_fc) {
+        direct_mode_tally.rtdt_reject_fc.fetch_add(tl_direct_stats.rtdt_reject_fc, std::memory_order_relaxed);
+        tl_direct_stats.rtdt_reject_fc = 0;
+    }
+    if (tl_direct_stats.rtdt_rollover_hit) {
+        direct_mode_tally.rtdt_rollover_hit.fetch_add(tl_direct_stats.rtdt_rollover_hit, std::memory_order_relaxed);
+        tl_direct_stats.rtdt_rollover_hit = 0;
     }
 }
 bool report_stats = false;
@@ -1201,6 +1252,30 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
             ds.depth_base = u64(Read<u32>(dt + GnmTarget + DepthReadBase)) << 8;
             ds.db_extent = Read<u32>(dt + GnmTarget + DepthTargetExtent);
         }
+        // Snapshot full CB/DB register blocks for direct-check equivalence verification.
+        pending.direct_rt_dt = DirectRtDtSnapshot{};
+        pending.direct_rt_dt.rt_valid_mask = ds.rt_valid_mask;
+        pending.direct_rt_dt.dt_valid = ds.dt_valid;
+        for (int i = 0; i < 8; ++i) {
+            if (const u64 rt = Read<u64>(state + RenderTargets + 8u * u64(i))) {
+                std::memcpy(pending.direct_rt_dt.cb_regs[i],
+                            reinterpret_cast<const void*>(rt + GnmTarget),
+                            DirectCbWords * sizeof(u32));
+                pending.direct_rt_dt.cb_extent[i] = ds.cb_extent[i];
+            }
+        }
+        if (const u64 dt = Read<u64>(state + DepthTarget)) {
+            std::memcpy(pending.direct_rt_dt.db_regs,
+                        reinterpret_cast<const void*>(dt + GnmTarget),
+                        DirectDbWords * sizeof(u32));
+            pending.direct_rt_dt.db_view = Read<u32>(dt + GnmTarget + 0x20u);
+            pending.direct_rt_dt.db_htile_base = Read<u32>(dt + GnmTarget + 0x24u);
+            pending.direct_rt_dt.db_htile_surface = Read<u32>(dt + GnmTarget + 0x28u);
+            pending.direct_rt_dt.db_depth_info = Read<u32>(dt + GnmTarget + 0x2cu);
+            pending.direct_rt_dt.db_extent = ds.db_extent;
+        }
+        pending.direct_rt_dt.aa_samples =
+            BbRenderBoundaryCore::ComputeDirectRtDtSamples(pending.direct_rt_dt);
         SyncCaptureTable();
         if (tl_capture_table && ds.vs_code) {
             const CompiledPlan* vs_cp = tl_capture_table->Find(ds.vs_code);
@@ -1395,6 +1470,19 @@ bool FileDirectAndTagCmdbuf(Pending& p, u64 buffer) {
             no_room.fetch_add(1, std::memory_order_relaxed);
         }
         return false;
+    }
+    if (direct_check && direct_check_rt_dt_slots) {
+        DirectCheckRtDtSlot& rs =
+            direct_check_rt_dt_slots[std::size_t(number) & (DirectDrawSlots - 1u)];
+        u32 s = rs.sequence.load(std::memory_order_relaxed);
+        if ((s & 1u) == 0u &&
+            rs.sequence.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+            std::atomic_thread_fence(std::memory_order_release);
+            rs.key = number;
+            rs.snap = p.direct_rt_dt;
+            rs.sequence.store(s + 2u, std::memory_order_release);
+        }
     }
     tl_direct_shadow.Commit(ds, ds.dirty);
     at[0] = NopTwoDwords;
@@ -1877,6 +1965,7 @@ struct SlotMap {
     std::vector<u64> code_addresses; // many CgShader copies may share one binary hash / Program
     bool has_plan = false;
     bool plan_dirty = true;
+    bool needs_republish = false;
     bool has_sampler_diag = false;
     u64 diag_pgm_hash = 0;
     u32 diag_samp_k = 0;
@@ -2435,12 +2524,45 @@ struct FlatTally {
     // Of the stages without a record (or not a vertex or pixel stage of an untessellated draw): those
     // whose program takes every sharp from the user-data registers (no walker runs for them).
     std::atomic<u64> no_record_registers;
+    std::atomic<u64> narrowed_ops, narrowed_plans;
 } flat_tally;
+struct FailedPgmEntry {
+    u64 pgm_hash = 0;
+    u64 count = 0;
+};
+constexpr std::size_t MaxFailedPgms = 8u;
+FailedPgmEntry gpu_failed_pgms[MaxFailedPgms] = {};
+void TrackFailedPgmHash(u64 pgm_hash) {
+    if (!pgm_hash) {
+        return;
+    }
+    std::size_t min_idx = 0;
+    for (std::size_t i = 0; i < MaxFailedPgms; ++i) {
+        if (gpu_failed_pgms[i].pgm_hash == pgm_hash) {
+            ++gpu_failed_pgms[i].count;
+            return;
+        }
+        if (gpu_failed_pgms[i].pgm_hash == 0) {
+            gpu_failed_pgms[i].pgm_hash = pgm_hash;
+            gpu_failed_pgms[i].count = 1;
+            return;
+        }
+        if (gpu_failed_pgms[i].count < gpu_failed_pgms[min_idx].count) {
+            min_idx = i;
+        }
+    }
+    gpu_failed_pgms[min_idx].pgm_hash = pgm_hash;
+    gpu_failed_pgms[min_idx].count = 1;
+}
 // The GPU thread's record of the draw it is drawing (ObserveDraw, flat mode).
 Record gpu_record;
 CompactFlatSnapshot gpu_compact;
 bool gpu_has_record = false;
 bool gpu_has_compact = false;
+bool gpu_pending_narrow = false;
+const void* gpu_pending_narrow_prog = nullptr;
+const CompiledPlan* gpu_pending_narrow_plan = nullptr;
+int gpu_pending_narrow_stage = -1;
 
 // Buffer candidates that are all writable resources: the object holds the whole V#.
 bool WritableOnly(const std::bitset<BufferSlots>& bits) {
@@ -2488,6 +2610,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         const auto& bits = map.images[k];
         PlanOp op{};
         op.kind = PlanOpKind::Image;
+        op.res_idx = u16(k);
         if (!FillOpOffsets(info.images[k].sharp_fetch, 8u, flat_size, op)) {
             return nullptr;
         }
@@ -2521,6 +2644,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         const auto& bits = map.samplers[k];
         PlanOp op{};
         op.kind = PlanOpKind::Sampler;
+        op.res_idx = u16(k);
         if (!FillOpOffsets(info.samplers[k].sharp_fetch, 4u, flat_size, op)) {
             return nullptr;
         }
@@ -2567,6 +2691,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
             fits_compact = false;
             PlanOp op{};
             op.kind = PlanOpKind::WritableBuf;
+            op.res_idx = u16(k);
             if (!FillOpOffsets(info.buffers[k].sharp_fetch, 4u, flat_size, op)) {
                 return nullptr;
             }
@@ -2593,6 +2718,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         }
         PlanOp op{};
         op.kind = PlanOpKind::ConstBuffer;
+        op.res_idx = u16(k);
         if (!FillOpOffsets(info.buffers[k].sharp_fetch, 4u, flat_size, op)) {
             return nullptr;
         }
@@ -2734,12 +2860,17 @@ void PublishPlans() {
         if (!complete) {
             continue;
         }
-        const CompiledPlan* compiled = nullptr;
-        if (prev && (IsFlatFill() || !map.plan_dirty)) {
+        const CompiledPlan* prev_plan = nullptr;
+        if (prev) {
             const auto existing = prev->find(key.first);
             if (existing != prev->end()) {
-                compiled = existing->second;
+                prev_plan = existing->second;
             }
+        }
+        const CompiledPlan* compiled = nullptr;
+        bool freshly_compiled = false;
+        if (prev_plan && !map.needs_republish && (IsFlatFill() || !map.plan_dirty)) {
+            compiled = prev_plan;
         }
         if (!compiled) {
             if (!prog) {
@@ -2747,12 +2878,23 @@ void PublishPlans() {
             }
             auto owned = CompilePlan(prog, map);
             if (!owned) {
+                if (IsFlatFill()) {
+                    prog->flat_plan_ptr.store(nullptr, std::memory_order_release);
+                }
                 continue;
             }
+            owned->prev_capture_id = prev_plan ? prev_plan->capture_id : 0u;
             compiled = owned.get();
+            freshly_compiled = true;
             plans_archive.push_back(std::move(owned));
         }
         map.plan_dirty = false;
+        map.needs_republish = false;
+        if (freshly_compiled && prog && IsFlatFill()) {
+            // Update the cached per-Program pointer so workers and GPU thread pick up the new
+            // CompiledPlan (new capture_id) immediately. Old CompiledPlans stay alive in archive.
+            prog->flat_plan_ptr.store(compiled, std::memory_order_release);
+        }
         plans->emplace(key.first, compiled);
         if (compiled->fits_compact && !IsCaptureInvalidatedLocked(compiled->capture_id)) {
             for (const u64 addr : map.code_addresses) {
@@ -3037,7 +3179,9 @@ void Report(u64 now) {
                     direct_ds_cache.count.load(std::memory_order_relaxed),
                     direct_vb_map_cache.count.load(std::memory_order_relaxed));
         std::printf("Render boundary: direct detail: plan[miss=%llu unsafe=%llu pack=%llu ready=%llu] "
-                    "rt_dt[sync=%llu cmd=%llu ptr=%llu base=%llu] sig_full=%llu\n",
+                    "rt_dt[sync=%llu cmd=%llu ptr=%llu base=%llu] "
+                    "rtdt_cache[on=%d hit=%llu miss=%llu fc=%llu roll=%llu entries=%zu] "
+                    "narrow[ops=%llu plans=%llu] sig_full=%llu\n",
                     static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::MissingPlan)].load()),
                     static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::UnsafeDirect)].load()),
                     static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::PackOverflow)].load()),
@@ -3046,7 +3190,49 @@ void Report(u64 now) {
                     static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::CmdbufReset)].load()),
                     static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::PtrOnly)].load()),
                     static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::BaseExtent)].load()),
+                    direct_rtdt_enabled ? 1 : 0,
+                    static_cast<unsigned long long>(direct_mode_tally.rtdt_cache_hit.load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rtdt_cache_miss.load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rtdt_reject_fc.load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rtdt_rollover_hit.load()),
+                    direct_rt_dt_cache.count.load(std::memory_order_relaxed),
+                    static_cast<unsigned long long>(flat_tally.narrowed_ops.load()),
+                    static_cast<unsigned long long>(flat_tally.narrowed_plans.load()),
                     static_cast<unsigned long long>(bypass_tally.sig_table_full.load()));
+        std::printf("Render boundary: direct not_ready VS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
+                    "tdiff=%llu sdiff=%llu cbdiff=%llu rw=%llu] "
+                    "PS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
+                    "tdiff=%llu sdiff=%llu cbdiff=%llu rw=%llu]\n",
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::PlanMismatch)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexNull)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampNull)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbZero)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.vs_not_ready[static_cast<std::size_t>(StageNotReadyReason::WritableBuf)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::PlanMismatch)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexNull)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampNull)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbZero)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::TexDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::SampDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::CbDisagree)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::WritableBuf)].load()));
+        bool any_failed_pgm = false;
+        for (const auto& entry : gpu_failed_pgms) {
+            if (entry.pgm_hash) {
+                if (!any_failed_pgm) {
+                    std::printf("Render boundary: top flat-failed pgms:");
+                    any_failed_pgm = true;
+                }
+                std::printf(" %016llx=%llu", static_cast<unsigned long long>(entry.pgm_hash),
+                            static_cast<unsigned long long>(entry.count));
+            }
+        }
+        if (any_failed_pgm) {
+            std::printf("\n");
+        }
     }
     if (gpu_batch_stages) {
         flat_tally.stages.fetch_add(gpu_batch_stages, std::memory_order_relaxed);
@@ -3391,6 +3577,72 @@ static_assert(sizeof(AmdGpu::ShaderPosFormat) == sizeof(u32));
 static_assert(sizeof(AmdGpu::ShaderExportFormat) == sizeof(u32));
 static_assert(sizeof(AmdGpu::ColorExportFormat) == sizeof(u32));
 static_assert(sizeof(AmdGpu::DepthShaderControl) == sizeof(u32));
+static_assert(sizeof(AmdGpu::ColorBuffer) == 15 * sizeof(u32));
+static_assert(sizeof(AmdGpu::DepthBuffer) == 8 * sizeof(u32));
+static_assert(offsetof(AmdGpu::Regs, depth_view) == (0xa000u + 0x02u) * sizeof(u32));
+static_assert(offsetof(AmdGpu::Regs, depth_htile_data_base) == (0xa000u + 0x05u) * sizeof(u32));
+static_assert(offsetof(AmdGpu::Regs, depth_buffer) == (0xa000u + 0x10u) * sizeof(u32));
+static_assert(offsetof(AmdGpu::Regs, color_buffers) == (0xa000u + 0x318u) * sizeof(u32));
+
+inline void ReadDirectRtDtSnapshotFromGuest(u64 state, DirectRtDtSnapshot& snap) {
+    snap = DirectRtDtSnapshot{};
+    for (int i = 0; i < 8; ++i) {
+        if (const u64 rt = Read<u64>(state + RenderTargets + 8u * u64(i))) {
+            snap.rt_valid_mask |= u8(1u << i);
+            std::memcpy(snap.cb_regs[i], reinterpret_cast<const void*>(rt + GnmTarget),
+                        DirectCbWords * sizeof(u32));
+            snap.cb_extent[i] = Read<u32>(rt + GnmTarget + RenderTargetExtent);
+        }
+    }
+    if (const u64 dt = Read<u64>(state + DepthTarget)) {
+        snap.dt_valid = 1u;
+        std::memcpy(snap.db_regs, reinterpret_cast<const void*>(dt + GnmTarget),
+                    DirectDbWords * sizeof(u32));
+        snap.db_view = Read<u32>(dt + GnmTarget + 0x20u);
+        snap.db_htile_base = Read<u32>(dt + GnmTarget + 0x24u);
+        snap.db_htile_surface = Read<u32>(dt + GnmTarget + 0x28u);
+        snap.db_depth_info = Read<u32>(dt + GnmTarget + 0x2cu);
+        snap.db_extent = Read<u32>(dt + GnmTarget + DepthTargetExtent);
+    }
+    snap.aa_samples = BbRenderBoundaryCore::ComputeDirectRtDtSamples(snap);
+}
+
+inline bool HasPendingOmResolve(u64 ctx, const u64 old_rt_ptrs[8], u64 old_dt_ptr,
+                                const u64 new_rt_ptrs[8], u64 new_dt_ptr) {
+    const u64 om = ctx + CtxOmState;
+    u8 active_rt_mask = 0u;
+    bool any_rt_fc_elim = false;
+    for (int i = 0; i < 8; ++i) {
+        const u64 old_rt = old_rt_ptrs[i];
+        const u64 new_rt = new_rt_ptrs[i];
+        const bool old_valid = old_rt != 0u && old_rt != UINT64_MAX;
+        const bool new_valid = new_rt != 0u && new_rt != UINT64_MAX;
+        if (old_valid || new_valid) {
+            active_rt_mask |= u8(1u << i);
+        }
+        if (old_valid && old_rt != new_rt) {
+            if (const u64 meta = Read<u64>(old_rt + 0x08u)) {
+                if (BbRenderBoundaryCore::ColorTargetNeedsFastClearElim(
+                        Read<u8>(meta + 0x3bu), Read<u8>(meta + 0x3du),
+                        Read<u32>(old_rt + 0x40u), Read<u8>(old_rt + 0x21u))) {
+                    any_rt_fc_elim = true;
+                }
+            }
+        }
+    }
+    bool dt_htile_decomp = false;
+    if (old_dt_ptr != new_dt_ptr && old_dt_ptr != 0u && old_dt_ptr != UINT64_MAX) {
+        if (const u64 meta = Read<u64>(old_dt_ptr + 0x08u)) {
+            dt_htile_decomp = BbRenderBoundaryCore::DepthTargetNeedsHtileDecompress(
+                Read<u8>(meta + 0x3bu), Read<u8>(meta + 0x3du),
+                Read<u32>(old_dt_ptr + 0x48u), Read<u32>(old_dt_ptr + 0x5cu),
+                Read<u8>(old_dt_ptr + 0x13u));
+        }
+    }
+    return BbRenderBoundaryCore::DirectRtDtHasPendingResolve(
+        any_rt_fc_elim, dt_htile_decomp, active_rt_mask,
+        Read<u32>(om + 0x188u), Read<u8>(om + 0xffu), Read<u8>(om + 0x147u));
+}
 
 // Exact content-hashed state keys derived from eboot.elf disassembly of:
 // - CG::RasterizerState::apply (0x26d3370): 24 bytes of CgRasterizerState + dt+0x44 == 0x37
@@ -3668,7 +3920,7 @@ inline void LearnDirectSnapshotsFromRegs(u64 key, const AmdGpu::Regs& regs) {
 
 /// Invalidates only the guest context cache fields mutated by prior Stage 5C direct draws so the
 /// fallback call sequence (OM::apply, IA::apply, Rast::apply, commitGraphics) re-emits them.
-inline void InvalidateGuestCachesIfNeeded(u64 ctx, DirectShadowState& shadow) {
+inline void InvalidateGuestCachesIfNeeded(u64 ctx, u64 state, DirectShadowState& shadow) {
     const u32 d = shadow.TakeContextDirty(ctx);
     if (!d) {
         return;
@@ -3713,6 +3965,31 @@ inline void InvalidateGuestCachesIfNeeded(u64 ctx, DirectShadowState& shadow) {
     }
     if (d & BbRenderBoundaryCore::DirectDirty::DepthBounds) {
         WriteU64(om + 0x58, 0x7fc000007fc00000ull);
+    }
+    if (d & BbRenderBoundaryCore::DirectDirty::RtDt) {
+        // Preserve real previous target pointers when switching targets so OM::apply still emits
+        // any pending fast-clear eliminate / HTILE decompress, while using UINT64_MAX when
+        // unchanged to force setRenderTarget/setDepthRenderTarget re-emission cleanly.
+        for (int i = 0; i < 8; ++i) {
+            const u64 new_rt = Read<u64>(state + RenderTargets + 8u * u64(i));
+            const u64 old_rt = shadow.rt_ptr[i];
+            const u64 val = (old_rt != new_rt && old_rt != 0u && old_rt != UINT64_MAX)
+                                ? old_rt
+                                : UINT64_MAX;
+            WriteU64(om + 0x60u + 8u * u64(i), val);
+            WriteU64(om + 0xa8u + 8u * u64(i), val);
+        }
+        const u64 new_dt = Read<u64>(state + DepthTarget);
+        const u64 old_dt = shadow.dt_ptr;
+        const u64 dt_val = (old_dt != new_dt && old_dt != 0u && old_dt != UINT64_MAX)
+                               ? old_dt
+                               : UINT64_MAX;
+        WriteU64(om + 0xa0u, dt_val);
+        WriteU64(om + 0xe8u, dt_val);
+        WriteU32(om + 0xf0u, 0xffffffffu);
+        WriteU32(om + 0xf4u, 0xffffffffu);
+        *reinterpret_cast<u8*>(om + 0x146u) = 8u;
+        *reinterpret_cast<u8*>(om + 0xfeu) = 8u;
     }
     if (d & (BbRenderBoundaryCore::DirectDirty::Prog | BbRenderBoundaryCore::DirectDirty::Vs |
              BbRenderBoundaryCore::DirectDirty::Ps | BbRenderBoundaryCore::DirectDirty::Vb)) {
@@ -3855,12 +4132,47 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     std::memcpy(rt_ptrs, reinterpret_cast<const void*>(state + RenderTargets), sizeof(rt_ptrs));
     const u64 dt_ptr = Read<u64>(state + DepthTarget);
     const u64 cmdbuf_chk = ctx + CtxCmdbuf;
-    const DirectRtDtRejectSub rt_dt_why = tl_direct_shadow.ClassifyDirectRtDt(
-        ctx, ds, Read<u64>(cmdbuf_chk + CommandBegin), Read<u64>(cmdbuf_chk + CommandPointer),
-        rt_ptrs, dt_ptr);
-    if (rt_dt_why != DirectRtDtRejectSub::Match) {
+    const u64 cur_cmd_begin = Read<u64>(cmdbuf_chk + CommandBegin);
+    const u64 cur_cmd_ptr = Read<u64>(cmdbuf_chk + CommandPointer);
+    const DirectRtDtRejectSub rt_dt_why =
+        tl_direct_shadow.ClassifyDirectRtDt(ctx, ds, cur_cmd_begin, cur_cmd_ptr, rt_ptrs, dt_ptr);
+    u32 force_rtdt_dirty = 0u;
+    bool rtdt_cache_hit = false;
+    if (rt_dt_why == DirectRtDtRejectSub::Match) {
+        ds.rt_dt_key = tl_direct_shadow.rt_dt_key;
+    } else if (!direct_rtdt_enabled || rt_dt_why == DirectRtDtRejectSub::NotSynced) {
         CountDirectRtDtReject(rt_dt_why);
         return false;
+    } else {
+        DirectRtDtSnapshot rts{};
+        ReadDirectRtDtSnapshotFromGuest(state, rts);
+        const bool pending_resolve = HasPendingOmResolve(
+            ctx, tl_direct_shadow.rt_ptr, tl_direct_shadow.dt_ptr, rt_ptrs, dt_ptr);
+        const u64 rtdt_key = BbRenderBoundaryCore::HashDirectRtDt(rts);
+        const bool cache_hit = !pending_resolve && direct_rt_dt_cache.Has(rtdt_key);
+        if (!tl_direct_shadow.CanUseDirectRtDtCache(rt_dt_why, direct_rtdt_enabled, cache_hit,
+                                                    pending_resolve, rts.aa_samples)) {
+            if (track_stats) {
+                if (pending_resolve) {
+                    ++tl_direct_stats.rtdt_reject_fc;
+                } else if (!cache_hit) {
+                    ++tl_direct_stats.rtdt_cache_miss;
+                }
+            }
+            CountDirectRtDtReject(rt_dt_why);
+            return false;
+        }
+        ds.rt_dt_key = rtdt_key;
+        rtdt_cache_hit = true;
+        force_rtdt_dirty = (rt_dt_why == DirectRtDtRejectSub::CmdbufReset)
+                               ? All
+                               : BbRenderBoundaryCore::DirectDirty::RtDt;
+        if (track_stats) {
+            ++tl_direct_stats.rtdt_cache_hit;
+            if (rt_dt_why == DirectRtDtRejectSub::CmdbufReset) {
+                ++tl_direct_stats.rtdt_rollover_hit;
+            }
+        }
     }
 
     ComputeDirectStateKeys(state, vs_code, ps_code,
@@ -3924,7 +4236,10 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
             return false;
         }
     }
-    u32 dirty = tl_direct_shadow.ComputeDirty(ds);
+    u32 dirty = tl_direct_shadow.ComputeDirty(ds) | force_rtdt_dirty;
+    if (direct_force_full_sync.exchange(false, std::memory_order_acq_rel)) {
+        dirty = All;
+    }
     const bool vb_changed =
         !tl_direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     if (vb_changed) {
@@ -3973,6 +4288,26 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
             cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle)
                : 0;
     }
+    StageNotReadyReason vs_ready_why = StageNotReadyReason::Ready;
+    if (!BbRenderBoundaryCore::CompactStageReady(*vs_cp, ds.flat, 0,
+                                                 track_stats ? &vs_ready_why : nullptr)) {
+        if (track_stats) {
+            ++tl_direct_stats.vs_not_ready[static_cast<std::size_t>(vs_ready_why)];
+        }
+        CountDirectPlanReject(DirectPlanRejectSub::NotReady);
+        return false;
+    }
+    if (ps_cp) {
+        StageNotReadyReason ps_ready_why = StageNotReadyReason::Ready;
+        if (!BbRenderBoundaryCore::CompactStageReady(*ps_cp, ds.flat, 1,
+                                                     track_stats ? &ps_ready_why : nullptr)) {
+            if (track_stats) {
+                ++tl_direct_stats.ps_not_ready[static_cast<std::size_t>(ps_ready_why)];
+            }
+            CountDirectPlanReject(DirectPlanRejectSub::NotReady);
+            return false;
+        }
+    }
     const u64 vs_sig = ComputeStageSpecSig(state, *vs_cp, ds.flat, 0, ps_cp, 0);
     if (!vs_sig || !vs_cp->HasKnownSig(vs_sig)) {
         CountDirectReject(DirectRejectReason::UnseenSig);
@@ -3985,11 +4320,6 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
             CountDirectReject(DirectRejectReason::UnseenSig);
             return false;
         }
-    }
-    if (!BbRenderBoundaryCore::CompactStageReady(*vs_cp, ds.flat, 0) ||
-        (ps_cp && !BbRenderBoundaryCore::CompactStageReady(*ps_cp, ds.flat, 1))) {
-        CountDirectPlanReject(DirectPlanRejectSub::NotReady);
-        return false;
     }
     if (managed_index) {
         const u64 resolved = geom_inline_ok
@@ -4040,6 +4370,10 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     at[2] = u32(key);
     WriteU64(cmdbuf + CommandPointer, reinterpret_cast<u64>(at + 3));
     tl_direct_shadow.Commit(ds, ds.dirty);
+    if (rtdt_cache_hit) {
+        tl_direct_shadow.NoteTargets(rt_ptrs, dt_ptr);
+        tl_direct_shadow.rt_dt_key = ds.rt_dt_key;
+    }
     if (vb_changed) {
         tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     }
@@ -4070,7 +4404,7 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
     const bool is_indirect = (method == DrawIndirect || method == DrawIndexedIndirect);
     const bool is_instanced = (method == DrawInstanced || method == DrawIndexedInstanced);
 
-    InvalidateGuestCachesIfNeeded(ctx, tl_direct_shadow);
+    InvalidateGuestCachesIfNeeded(ctx, state, tl_direct_shadow);
     PrepareFallbackPendingCompact(ctx, state, method);
 
     BbGuest::Call<void>(image_base + OutputMergerApply, ctx + CtxOmState, ctx, state);
@@ -4137,7 +4471,19 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
         u64 fb_rt_ptrs[8];
         std::memcpy(fb_rt_ptrs, reinterpret_cast<const void*>(state + RenderTargets),
                     sizeof(fb_rt_ptrs));
-        tl_direct_shadow.NoteTargets(fb_rt_ptrs, Read<u64>(state + DepthTarget));
+        const u64 fb_dt_ptr = Read<u64>(state + DepthTarget);
+        tl_direct_shadow.NoteTargets(fb_rt_ptrs, fb_dt_ptr);
+        if (direct_rtdt_enabled) {
+            DirectRtDtSnapshot rts{};
+            ReadDirectRtDtSnapshotFromGuest(state, rts);
+            const u64 rtdt_key = BbRenderBoundaryCore::HashDirectRtDt(rts);
+            tl_direct_shadow.rt_dt_key = rtdt_key;
+            tl_direct_shadow.aa_samples = rts.aa_samples;
+            if (!direct_rt_dt_cache.Has(rtdt_key)) {
+                std::scoped_lock lock{direct_vb_map_mutex};
+                direct_rt_dt_cache.Store(rtdt_key, rts);
+            }
+        }
         u64 vb_ptr[32];
         u64 vb_addr[32];
         u32 vb_size[32];
@@ -4253,7 +4599,10 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
         direct_gpu_consumed_key.store(key, std::memory_order_release);
     }
     DirectDrawState rec{};
-    if (!direct_draw_ring.Read(key, rec)) {
+    if (!direct_draw_ring.Read(key, rec, &gpu_compact)) {
+        gpu_has_record = false;
+        gpu_has_compact = false;
+        direct_force_full_sync.store(true, std::memory_order_release);
         const u64 misses = direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
         if (misses < 5u) {
             std::printf("Render boundary: direct ring miss key=%llu\n",
@@ -4265,6 +4614,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     if (dirty & BbRenderBoundaryCore::DirectDirty::Prog) {
         DirectProgSnapshot ps{};
         if (!direct_prog_cache.Load(rec.prog_key, ps)) {
+            direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
             return info;
         }
@@ -4367,6 +4717,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     if (dirty & BbRenderBoundaryCore::DirectDirty::Rast) {
         DirectRastSnapshot rs{};
         if (!direct_rast_cache.Load(rec.rast_key, rs)) {
+            direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
             return info;
         }
@@ -4411,6 +4762,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     if (dirty & BbRenderBoundaryCore::DirectDirty::Blend) {
         DirectBlendSnapshot bs{};
         if (!direct_blend_cache.Load(rec.blend_key, bs)) {
+            direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
             return info;
         }
@@ -4424,6 +4776,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     if (dirty & BbRenderBoundaryCore::DirectDirty::DepthStencil) {
         DirectDsSnapshot dss{};
         if (!direct_ds_cache.Load(rec.ds_key, dss)) {
+            direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
             return info;
         }
@@ -4461,19 +4814,53 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
         pipe_dirty.MarkField(regs, regs.depth_bounds_max);
     }
     if (dirty & BbRenderBoundaryCore::DirectDirty::RtDt) {
-        for (int i = 0; i < 8; ++i) {
-            if (cb_extents) {
-                cb_extents[i] = (rec.rt_valid_mask & (1u << i)) ? rec.cb_extent[i] : 0u;
+        DirectRtDtSnapshot rts{};
+        if (rec.rt_dt_key && direct_rt_dt_cache.Load(rec.rt_dt_key, rts)) {
+            for (int i = 0; i < 8; ++i) {
+                if (rts.rt_valid_mask & (1u << i)) {
+                    std::memcpy(&regs.color_buffers[i], rts.cb_regs[i],
+                                DirectCbWords * sizeof(u32));
+                    if (cb_extents) {
+                        cb_extents[i] = rts.cb_extent[i];
+                    }
+                } else {
+                    regs.color_buffers[i].info.raw = 0u;
+                    if (cb_extents) {
+                        cb_extents[i] = 0u;
+                    }
+                }
+                pipe_dirty.MarkField(regs, regs.color_buffers[i]);
             }
+            if (rts.dt_valid) {
+                std::memcpy(&regs.depth_buffer, rts.db_regs, DirectDbWords * sizeof(u32));
+                std::memcpy(&regs.depth_view, &rts.db_view, sizeof(u32));
+                std::memcpy(&regs.depth_htile_data_base, &rts.db_htile_base, sizeof(u32));
+                regs.reg_array[0xa00fu] = rts.db_depth_info;
+                regs.reg_array[0xa2afu] = rts.db_htile_surface;
+                db_extent_raw = rts.db_extent;
+            } else {
+                regs.depth_buffer.z_info.format = AmdGpu::DepthBuffer::ZFormat::Invalid;
+                regs.depth_buffer.stencil_info.format = AmdGpu::DepthBuffer::StencilFormat::Invalid;
+                db_extent_raw = 0u;
+            }
+            pipe_dirty.MarkField(regs, regs.depth_buffer);
+            pipe_dirty.MarkField(regs, regs.depth_view);
+            pipe_dirty.MarkField(regs, regs.depth_htile_data_base);
+            pipe_dirty.Mark(0xa00fu, 1u);
+            pipe_dirty.Mark(0xa2afu, 1u);
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                if (cb_extents) {
+                    cb_extents[i] = (rec.rt_valid_mask & (1u << i)) ? rec.cb_extent[i] : 0u;
+                }
+            }
+            db_extent_raw = rec.dt_valid ? rec.db_extent : 0u;
         }
-        db_extent_raw = rec.dt_valid ? rec.db_extent : 0u;
     }
 
     gpu_has_record = true;
     gpu_has_compact = (rec.flags & DirectDrawFlagHasCompact) != 0;
-    if (gpu_has_compact) {
-        gpu_compact = rec.flat;
-    }
+    gpu_pending_narrow = false;
     direct_mode_tally.gpu_draws.fetch_add(1, std::memory_order_relaxed);
     if (report_stats && ((++gpu_report_tick & 4095u) == 0)) {
         const u64 now = NowMs();
@@ -4485,6 +4872,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     info.valid = true;
     info.indexed = is_indexed;
     info.indirect = is_indirect;
+    info.dirty = dirty;
     info.index_offset = 0u; // rec.index_base already includes first_index * elem_size
     info.indirect_args_addr = rec.indirect_args_addr;
     info.indirect_data_offset = rec.indirect_data_offset;
@@ -4827,10 +5215,21 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
                               info.flattened_ud_buf)
                         : FillFromCompiled(*plan, gpu_record.stage[s], info, info.flattened_ud_buf);
     if (!ok) {
+        const bool stage_bypassed =
+            gpu_has_compact &&
+            (gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) != 0u;
         if (gpu_has_compact && gpu_compact.plan_id[s] != plan->capture_id) {
-            InvalidateCaptureMismatch(*plan, gpu_compact, s);
+            if (plan->prev_capture_id == 0u || gpu_compact.plan_id[s] != plan->prev_capture_id) {
+                InvalidateCaptureMismatch(*plan, gpu_compact, s);
+            }
+        } else if (gpu_has_compact && !stage_bypassed && !plan->all_single_cand) {
+            gpu_pending_narrow = true;
+            gpu_pending_narrow_prog = program;
+            gpu_pending_narrow_plan = plan;
+            gpu_pending_narrow_stage = s;
         }
         if (track_stats) {
+            TrackFailedPgmHash(info.pgm_hash);
             flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
         }
         return false;
@@ -4945,7 +5344,131 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
         rec = &gpu_compute_record;
         s = 0;
     } else {
-        if (!gpu_has_record || gpu_has_compact) {
+        if (gpu_has_compact) {
+            // Failure-triggered candidate narrowing: when FillFromCompact failed for a
+            // multi-candidate compact stage and RefreshFlatBuf() has just populated
+            // info.flattened_ud_buf, intersect failing multi-candidate slots against the
+            // walker's resolved sharp. Never narrow without a fresh walker buffer, and never
+            // fabricate a sharp for a single-candidate NULL/zero slot.
+            if (!gpu_pending_narrow || gpu_pending_narrow_prog != program ||
+                !gpu_pending_narrow_plan || gpu_pending_narrow_stage < 0) {
+                return;
+            }
+            const CompiledPlan* nplan = gpu_pending_narrow_plan;
+            const int ns = gpu_pending_narrow_stage;
+            gpu_pending_narrow = false;
+            gpu_pending_narrow_prog = nullptr;
+            gpu_pending_narrow_plan = nullptr;
+            gpu_pending_narrow_stage = -1;
+            const bool stage_bypassed =
+                (gpu_compact.flags & (ns == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) !=
+                0u;
+            if (stage_bypassed || !info.srt_info.walker_func || nplan->all_single_cand ||
+                gpu_compact.plan_id[ns] != nplan->capture_id ||
+                info.flattened_ud_buf.size() < nplan->flat_bufsize_dw ||
+                nplan->expected_images != info.images.size() ||
+                nplan->expected_samplers != info.samplers.size() ||
+                nplan->expected_buffers != info.buffers.size()) {
+                return;
+            }
+            auto it = slot_maps.find({program, 0});
+            if (it == slot_maps.end()) {
+                return;
+            }
+            SlotMap& map = it->second;
+            const u32 tex_base = gpu_compact.tex_base[ns];
+            const u32 samp_base = gpu_compact.samp_base[ns];
+            const u32 cb_base = gpu_compact.cb_base[ns];
+            const u32 cb_size_base = gpu_compact.cb_size_base[ns];
+            if (tex_base + nplan->cap_tex_count > gpu_compact.values_total ||
+                samp_base + nplan->cap_samp_count > gpu_compact.values_total ||
+                cb_base + nplan->cap_cb_count > gpu_compact.values_total ||
+                cb_size_base + nplan->cap_cb_count > gpu_compact.cb_size_total) {
+                return;
+            }
+            bool narrowed_any = false;
+            for (const PlanOp& op : nplan->ops) {
+                if (op.cand_count <= 1u) {
+                    continue; // never touch single-candidate slots
+                }
+                const u32 k = op.res_idx;
+                switch (op.kind) {
+                case PlanOpKind::Image: {
+                    if (k >= info.images.size() || k >= map.images.size()) {
+                        break;
+                    }
+                    const AmdGpu::Image sharp = info.images[k].GetSharp(info);
+                    std::bitset<ImageSlots> match_bits;
+                    const u32 matched = BbRenderBoundaryCore::MatchCompactOpCandidates(
+                        *nplan, op, gpu_compact, ns, &sharp, 0, 0,
+                        [&](u8 slot) { match_bits.set(slot); });
+                    if (matched) {
+                        const std::bitset<ImageSlots> next = map.images[k] & match_bits;
+                        if (next.any() && next.count() < map.images[k].count()) {
+                            map.images[k] = next;
+                            narrowed_any = true;
+                            flat_tally.narrowed_ops.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    break;
+                }
+                case PlanOpKind::Sampler: {
+                    if (k >= info.samplers.size() || k >= map.samplers.size()) {
+                        break;
+                    }
+                    AmdGpu::Sampler raw_sampler{};
+                    if (!info.samplers[k].sharp_fetch.Fetch(info.FlatUserData().data(),
+                                                            &raw_sampler)) {
+                        break;
+                    }
+                    std::bitset<16> match_bits;
+                    const u32 matched = BbRenderBoundaryCore::MatchCompactOpCandidates(
+                        *nplan, op, gpu_compact, ns, &raw_sampler, 0, 0,
+                        [&](u8 slot) { match_bits.set(slot); });
+                    if (matched) {
+                        const std::bitset<16> next = map.samplers[k] & match_bits;
+                        if (next.any() && next.count() < map.samplers[k].count()) {
+                            map.samplers[k] = next;
+                            narrowed_any = true;
+                            flat_tally.narrowed_ops.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    break;
+                }
+                case PlanOpKind::ConstBuffer: {
+                    if (k >= info.buffers.size() || k >= map.buffers.size() ||
+                        info.buffers[k].IsSpecial()) {
+                        break;
+                    }
+                    const AmdGpu::Buffer sharp = info.buffers[k].GetSharp(info);
+                    std::bitset<BufferSlots> match_bits;
+                    const u32 matched = BbRenderBoundaryCore::MatchCompactOpCandidates(
+                        *nplan, op, gpu_compact, ns, nullptr, sharp.base_address,
+                        sharp.num_records, [&](u8 slot) { match_bits.set(slot); });
+                    if (matched) {
+                        const std::bitset<BufferSlots> next = map.buffers[k] & match_bits;
+                        if (next.any() && next.count() < map.buffers[k].count()) {
+                            map.buffers[k] = next;
+                            narrowed_any = true;
+                            flat_tally.narrowed_ops.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    break;
+                }
+                case PlanOpKind::WritableBuf:
+                    break;
+                }
+            }
+            if (narrowed_any) {
+                map.plan_dirty = true;
+                map.needs_republish = true;
+                flat_tally.narrowed_plans.fetch_add(1, std::memory_order_relaxed);
+                plans_dirty.store(true, std::memory_order_release);
+                PublishPlans();
+            }
+            return;
+        }
+        if (!gpu_has_record) {
             return;
         }
         s = FillStage(gpu_record, stage);
@@ -5034,6 +5557,10 @@ void ClearGpuDraw() {
     CommitPrevLearnSigs();
     gpu_has_record = false;
     gpu_has_compact = false;
+    gpu_pending_narrow = false;
+    gpu_pending_narrow_prog = nullptr;
+    gpu_pending_narrow_plan = nullptr;
+    gpu_pending_narrow_stage = -1;
 }
 
 void ClearGpuCompute() {
@@ -5103,9 +5630,57 @@ void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32
             actual.depth_base = regs.depth_buffer.DepthAddress();
             actual.db_extent = db_extent_raw;
 
-            const DirectDrawCompareResult cmp =
+            DirectDrawCompareResult cmp =
                 BbRenderBoundaryCore::CompareDirectDrawRegs(rec, actual, indexed, index_offset,
                                                             indirect);
+            if (direct_check_rt_dt_slots) {
+                DirectRtDtSnapshot exp_rts{};
+                bool got_rts = false;
+                const DirectCheckRtDtSlot& rs =
+                    direct_check_rt_dt_slots[std::size_t(tag_number) & (DirectDrawSlots - 1u)];
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    const u32 s = rs.sequence.load(std::memory_order_acquire);
+                    if (s & 1u) {
+                        continue;
+                    }
+                    const u64 k = rs.key;
+                    if (k == tag_number) {
+                        exp_rts = rs.snap;
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (rs.sequence.load(std::memory_order_relaxed) == s) {
+                        got_rts = (k == tag_number);
+                        break;
+                    }
+                }
+                if (got_rts) {
+                    DirectRtDtSnapshot act_rts{};
+                    for (int i = 0; i < 8; ++i) {
+                        if (regs.color_buffers[i]) {
+                            act_rts.rt_valid_mask |= u8(1u << i);
+                        }
+                        std::memcpy(act_rts.cb_regs[i], &regs.color_buffers[i],
+                                    DirectCbWords * sizeof(u32));
+                        act_rts.cb_extent[i] = cb_extents ? cb_extents[i] : 0u;
+                    }
+                    act_rts.dt_valid =
+                        (regs.depth_buffer.z_info.format != AmdGpu::DepthBuffer::ZFormat::Invalid ||
+                         regs.depth_buffer.stencil_info.format !=
+                             AmdGpu::DepthBuffer::StencilFormat::Invalid)
+                            ? 1u
+                            : 0u;
+                    std::memcpy(act_rts.db_regs, &regs.depth_buffer,
+                                DirectDbWords * sizeof(u32));
+                    std::memcpy(&act_rts.db_view, &regs.depth_view, sizeof(u32));
+                    std::memcpy(&act_rts.db_htile_base, &regs.depth_htile_data_base, sizeof(u32));
+                    act_rts.db_depth_info = regs.reg_array[0xa00fu];
+                    act_rts.db_htile_surface = regs.reg_array[0xa2afu];
+                    act_rts.db_extent = db_extent_raw;
+                    BbRenderBoundaryCore::CompareDirectRtDtRegs(exp_rts, act_rts, cmp);
+                } else {
+                    ++direct_tally.missing;
+                }
+            }
             for (std::size_t i = 0; i < DirectFieldCount; ++i) {
                 const u32 bit = 1u << u32(i);
                 if (cmp.checked_mask & bit) {
@@ -5251,6 +5826,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         std::printf("Render boundary: not with BB_DRAW_CENSUS=1 (the same hooks)\n");
         return;
     }
+    const char* rtdt_env = std::getenv("BB_DIRECT_RTDT");
+    direct_rtdt_enabled = !(rtdt_env && rtdt_env[0] == '0');
     const bool want_direct_check = std::strcmp(env, "direct-check") == 0;
     const bool want_direct = std::strcmp(env, "direct") == 0;
     bool want_bypass = want_direct || std::strcmp(env, "bypass") == 0;
@@ -5435,6 +6012,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     if (direct_check) {
         direct_draw_slots = new DirectDrawRecord[DirectDrawSlots]();
         direct_dispatch_slots = new DirectDispatchRecord[DirectDispatchSlots]();
+        direct_check_rt_dt_slots = new DirectCheckRtDtSlot[DirectDrawSlots]();
         direct_draw_ring = DirectDrawRing(direct_draw_slots);
         direct_dispatch_ring = DirectDispatchRing(direct_dispatch_slots);
         const u64 rast_hash = fnv1a_range(RasterizerApply, RasterizerApplySize);

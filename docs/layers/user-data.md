@@ -77,6 +77,9 @@ Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
 ## What is left
 
 `BB_RENDER_BOUNDARY=direct` skips both the SRT walk and PM4 draw encoding/decoding for
-80.4%–92.6% of draws across five base/DLC benchmark zones and 73.4% in Fishing Hamlet (see [PS4 GPU commands](gpu-commands.md)).
+80.3%–93.6% of draws across six base/DLC benchmark zones (Central Yharnam `88.5%`, Living Failures
+`93.6%`, Cleric Beast `86.7%`, Laurence `85.6%`, Ludwig `87.1%`, Fishing Hamlet `80.3%`;
+`DirectRtDtCache` + failure-triggered multi-candidate slot narrowing + field-selective
+`DirectDrawRing`; see [PS4 GPU commands](gpu-commands.md)).
 Remaining work: covering tessellation/GS draws and the remaining un-planned shaders, then
 enabling `direct` on macOS by default after extended play testing.
