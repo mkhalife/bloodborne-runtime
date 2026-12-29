@@ -162,7 +162,8 @@ void Liverpool::Process(std::stop_token stoken) {
                 return 200ll;
             }());
             const bool work = submit_cv.wait_for(lk, idle_wait, [this] {
-                return num_commands || num_submits || submit_done;
+                return num_commands || num_submits || submit_done ||
+                       (!frame_ends.empty() && frame_ends.front().first <= decoded_total);
             });
             if (!work) {
                 lk.unlock();
@@ -1743,8 +1744,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             });
                     } else {
                         rasterizer->ScopeMarker(
-                            "gfx:{}:DirectDraw", fmt::make_format_args(cmd_address),
-                            [&] { rasterizer->Draw(info.indexed, info.index_offset, nullptr); });
+                            "gfx:{}:DirectDraw", fmt::make_format_args(cmd_address), [&] {
+                                rasterizer->Draw(info.indexed, info.index_offset, nullptr,
+                                                 info.dirty);
+                            });
                     }
                     BbRenderBoundary::ClearGpuDraw();
                     break;
@@ -2648,7 +2651,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         draw_prep->EndSubmission();
     }
     if (rasterizer && seq != NoSeq) {
-        rasterizer->SubmitForSignals();
+        bool end_pending = false;
+        if (CoalesceSubmits() && num_submits <= 1 && !num_commands) {
+            std::scoped_lock lk{submit_mutex};
+            end_pending = submit_done.load(std::memory_order_relaxed) ||
+                          (!frame_ends.empty() && frame_ends.front().first <= decoded_total + 1);
+        }
+        if (!end_pending) {
+            rasterizer->SubmitForSignals();
+        }
     }
     if (seq != NoSeq && BbStats::enabled) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);

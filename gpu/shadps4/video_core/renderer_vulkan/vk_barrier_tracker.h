@@ -48,62 +48,31 @@ struct AddressRange {
 };
 
 /**
- * Node of a red-black tree, consisting of a packed node header as well as a resource address range.
- * GCC generates weird code with bitfields here, so pack manually.
- */
-struct BarrierTreeNode {
-    constexpr static u64 NodeIndexMask = (1u << 21) - 1u;
-
-    // Packed header with node indices and the node color.
-    // [0:0]: Set if the node is red, clear otherwise.
-    // [21:1]: Index of the left child node, may be 0.
-    // [42:22]: Index of the right child node, may be 0.
-    // [43:63]: Index of the parent node, may be 0 for the root.
-    u64 header{};
-
-    // Address range of the node
-    AddressRange address_range{};
-
-    void SetRed(bool red) {
-        header &= ~1ULL;
-        header |= u64(red);
-    }
-
-    bool IsRed() const {
-        return header & 1u;
-    }
-
-    void SetParent(u32 node) {
-        header &= ~(NodeIndexMask << 43);
-        header |= u64(node) << 43;
-    }
-
-    void SetChild(u32 index, u32 node) {
-        const u32 shift = (index ? 22 : 1);
-        header &= ~(NodeIndexMask << shift);
-        header |= u64(node) << shift;
-    }
-
-    u32 Parent() const {
-        return (header >> 43) & NodeIndexMask;
-    }
-
-    u32 Child(u32 index) const {
-        const u32 shift = (index ? 22 : 1);
-        return (header >> shift) & NodeIndexMask;
-    }
-
-    bool IsRoot() const {
-        return Parent() == 0u;
-    }
-};
-
-/**
- * Provides a two-part hash table for read and written resource ranges, which is
- * backed by binary trees to handle individual address ranges as well as collisions.
+ * Open-addressed flat per-(resource, access) tracker with epoch-based O(1) Clear(),
+ * a bounding box, small inline sorted/coalesced intervals, and a pooled overflow vector
+ * fallback for rare buffers with many disjoint ranges.
  */
 class BarrierTracker {
-    constexpr static u32 HashTableSize = 32u;
+    static constexpr u32 InitialSlots = 1024u;
+    static constexpr u32 InlineCap = 4u;
+
+    struct Interval {
+        u64 start{};
+        u64 end{};
+    };
+
+    struct Slot {
+        u64 resource{};
+        u64 min_start{};
+        u64 max_end{};
+        u32 epoch{};
+        u8 access{};
+        u8 count{};
+        u8 overflow{};
+        u8 pad{};
+        u32 overflow_index{};
+        std::array<Interval, InlineCap> intervals{};
+    };
 
 public:
     explicit BarrierTracker();
@@ -115,38 +84,43 @@ public:
     /// Inserts address range for a given access type
     void InsertRange(const AddressRange& range, Access access_type);
 
-    /// Clears the entire structure
+    /// Clears the entire structure in O(1)
     void Clear();
 
     /// Checks whether any resources are dirty
     bool Empty() const {
-        return !root_mask_valid;
+        return live_slots == 0;
     }
 
 private:
-    u32 AllocateNode();
-    void FreeNode(u32 node);
-    u32 FindNode(const AddressRange& range, u32 root_index) const;
-    u32 FindNodeAdjacent(const AddressRange& range, u32 root_index) const;
-    u32 InsertNode(const AddressRange& range, u32 root_index);
-    void RemoveNode(u32 node_index, u32 root_index);
-    void RebalancePostInsert(u32 node_index, u32 root_index);
-    void RotateLeft(u32 node_index, u32 root_index);
-    void RotateRight(u32 node_index, u32 root_index);
-
-    constexpr static u32 ComputeRootIndex(const AddressRange& range, Access access) {
-        u64 hash = range.resource * 93887;
-        hash ^= (hash >> 16);
-        return 1 + (hash % HashTableSize) + (access == Access::Write ? HashTableSize : 0);
+    static constexpr u32 Hash(u64 resource, Access access) noexcept {
+        // Fibonacci hashing mixed with access type.
+        u64 h = resource * 11400714819323198485ULL;
+        h ^= static_cast<u64>(access) * 0x9e3779b97f4a7c15ULL;
+        return static_cast<u32>(h >> 32);
     }
 
+    static constexpr bool Overlaps(u64 a0, u64 a1, u64 b0, u64 b1) noexcept {
+        return a1 >= b0 && a0 <= b1;
+    }
+
+    static constexpr bool OverlapsOrAdjacent(u64 a0, u64 a1, u64 b0, u64 b1) noexcept {
+        const bool lhs_ok = a1 >= b0 || (a1 != ~u64{0} && a1 + 1 == b0);
+        const bool rhs_ok = b1 >= a0 || (b1 != ~u64{0} && b1 + 1 == a0);
+        return lhs_ok && rhs_ok;
+    }
+
+    void Rehash();
+    void SpillToOverflow(Slot& slot, u64 start, u64 end);
+    void InsertIntoVector(std::vector<Interval>& vec, u64 start, u64 end);
+
 private:
-    u64 root_mask_valid{};
-    u64 root_mask_subtree{};
-    std::array<u32, 1 + 2 * HashTableSize> tail_node{};
-    std::array<u64, 1 + 2 * HashTableSize> tail_resource{};
-    std::vector<BarrierTreeNode> nodes;
-    std::vector<u32> free;
+    std::vector<Slot> slots;
+    std::vector<std::vector<Interval>> overflow_pool;
+    u32 mask{};
+    u32 epoch{1};
+    u32 live_slots{};
+    u32 overflow_used{};
 };
 
 } // namespace Vulkan

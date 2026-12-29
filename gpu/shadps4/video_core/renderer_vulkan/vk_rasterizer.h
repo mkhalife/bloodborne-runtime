@@ -67,7 +67,8 @@ public:
         return texture_cache;
     }
 
-    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr);
+    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr,
+              u32 direct_dirty = 0xffffffffu);
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {
@@ -202,6 +203,8 @@ public:
     /// Whether signals wait for work not submitted yet (the GPU command thread submits it when
     /// it runs out of work, or the guest could wait for them forever).
     bool HasUnsubmittedSignals();
+    /// Flushes queued GPU signals when the honest-label interval has elapsed or a flush is owed.
+    void SubmitForSignalsNow();
     /// bbport BB_GUEST_IN_PLACE (draw recording thread): `data` written into the game's memory by the
     /// GPU in stream order, like the command processor's writes; false when the range is not
     /// bound in place (the caller writes it with the CPU).
@@ -326,7 +329,8 @@ private:
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
+                            u32 direct_dirty = 0xffffffffu);
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(const GraphicsPipeline* pipeline, bool is_indexed) const;
@@ -341,7 +345,7 @@ private:
     bool FilterDrawPasses() const;
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                    bool is_indexed, u32 index_offset);
+                    bool is_indexed, u32 index_offset, u32 direct_dirty = 0xffffffffu);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
     bool OnStageA() const;
@@ -406,6 +410,7 @@ private:
         std::array<TextureSetEntry, MaxImages> entries{};
     };
     std::array<TextureSet, 32768> texture_sets{};
+    TextureSet* last_texture_set = nullptr;
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
@@ -604,6 +609,19 @@ private:
         u64 offset;
         VideoCore::Backend::IndexType type;
     } index_bind{};
+    struct LastEmittedIndex {
+        u64 buffer = 0;
+        u64 offset = 0;
+        u32 type = ~0u;
+        bool valid = false;
+    } last_emitted_index{};
+    bool direct_state_valid = false;
+    u32 pending_direct_dirty = 0xffffffffu;
+    const GraphicsPipeline* last_dyn_pipeline = nullptr;
+    bool last_dyn_indexed = false;
+    bool last_feedback_loop = false;
+    std::array<float, 2> last_viewport_jitter{};
+    std::array<float, 2> last_target_scale{};
     /// The direct draw whose vertex/index buffers BindResources may resolve early.
     struct DrawInputs {
         const GraphicsPipeline* pipeline;
@@ -816,7 +834,6 @@ private:
     std::atomic<bool> signal_flush_requested{false};
     std::atomic<bool> signal_flush_owed{false};
     std::jthread gpu_signal_thread;
-    void SubmitForSignalsNow();
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};
 };

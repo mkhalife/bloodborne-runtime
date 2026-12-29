@@ -497,6 +497,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
         [o.compute endEncoding];
         o.compute = nil;
         o.compute_cache = {};
+        o.stage_bindings_dirty |= 0x4u;
     }
     if (o.blit) {
         if (Fenced()) {
@@ -508,6 +509,9 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
     o.render = [o.cmd renderCommandEncoderWithDescriptor:o.pass_opened ? o.pass : o.pass_first];
     o.pass_opened = true;
     o.cache = {};
+    o.stage_bindings_dirty |= 0x3u;
+    o.ds_dirty = true;
+    o.vb_dirty = true;
     o.viewports_dirty = true;
     o.scissors_dirty = true;
     o.last_scissor_empty = false;
@@ -539,6 +543,7 @@ id<MTLComputeCommandEncoder> ComputeEncoder(Owned& o) {
     EndEncoders(o);
     o.compute = [o.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     o.compute_cache = {};
+    o.stage_bindings_dirty |= 0x4u;
     if (Fenced()) {
         FenceNonrenderStart(o, o.compute);
     } else {
@@ -576,6 +581,7 @@ void SetBuffer(Owned& o, Stage stage, __unsafe_unretained id<MTLBuffer> buffer, 
             slot.offset = offset;
             if (stage == Stage::Vertex) {
                 o.cache.vertex_buffers[index].valid = false;
+                o.vb_dirty = true;
                 if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
                 [o.render setVertexBufferOffset:offset atIndex:index];
             } else {
@@ -587,6 +593,7 @@ void SetBuffer(Owned& o, Stage stage, __unsafe_unretained id<MTLBuffer> buffer, 
         slot = {const_cast<void*>(object), offset};
         if (stage == Stage::Vertex) {
             o.cache.vertex_buffers[index].valid = false;
+            o.vb_dirty = true;
             if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
         } else {
             if (index == o.cache.fs_push_slot) o.cache.fs_push_dirty = true;
@@ -621,6 +628,7 @@ void SetBytes(Owned& o, Stage stage, const void* bytes, u64 length, u32 index) {
         o.cache.buffers[stage == Stage::Fragment][index] = {}; // bytes replace the buffer
         if (stage == Stage::Vertex) {
             o.cache.vertex_buffers[index].valid = false;
+            o.vb_dirty = true;
             if (index == o.cache.vs_push_slot) o.cache.vs_push_dirty = true;
         } else {
             if (index == o.cache.fs_push_slot) o.cache.fs_push_dirty = true;
@@ -887,88 +895,104 @@ bool PrepareDraw(Owned& o) {
     }
 
     // Depth and stencil.
-    Metal::DepthStencilKey ds;
-    ds.depth_test = depth_test && p.depth_pixel_format;
-    ds.depth_write = depth_write && p.depth_pixel_format;
-    ds.depth_compare = u8(depth_compare);
-    ds.stencil_test = stencil_test && p.stencil_pixel_format;
-    // bloodborne-runtime: the current DepthStencilKey (mtl_depth_stencil.h) holds the Vulkan
-    // values as bytes.
-    const auto face = [](const Owned::Face& f) {
-        Metal::StencilFace out;
-        out.fail = u8(f.fail);
-        out.pass = u8(f.pass);
-        out.depth_fail = u8(f.depth_fail);
-        out.compare = u8(f.compare);
-        out.read_mask = u8(f.compare_mask);
-        out.write_mask = u8(f.write_mask);
-        return out;
-    };
-    ds.front = face(o.front);
-    ds.back = face(o.back);
-    if (!c.last_ds_valid || !(c.last_ds_key == ds)) {
-        if (void* state = MetalShadow::DepthStencil(ds)) {
-            c.last_ds_key = ds;
-            c.last_ds_valid = true;
-            if (c.depth_stencil != state) {
-                c.depth_stencil = state;
-                [enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)state];
+    if (o.ds_dirty || !c.last_ds_valid) {
+        Metal::DepthStencilKey ds;
+        ds.depth_test = depth_test && p.depth_pixel_format;
+        ds.depth_write = depth_write && p.depth_pixel_format;
+        ds.depth_compare = u8(depth_compare);
+        ds.stencil_test = stencil_test && p.stencil_pixel_format;
+        // bloodborne-runtime: the current DepthStencilKey (mtl_depth_stencil.h) holds the Vulkan
+        // values as bytes.
+        const auto face = [](const Owned::Face& f) {
+            Metal::StencilFace out;
+            out.fail = u8(f.fail);
+            out.pass = u8(f.pass);
+            out.depth_fail = u8(f.depth_fail);
+            out.compare = u8(f.compare);
+            out.read_mask = u8(f.compare_mask);
+            out.write_mask = u8(f.write_mask);
+            return out;
+        };
+        ds.front = face(o.front);
+        ds.back = face(o.back);
+        bool ds_state_ok = c.last_ds_valid && (c.last_ds_key == ds);
+        if (!ds_state_ok) {
+            if (void* state = MetalShadow::DepthStencil(ds)) {
+                c.last_ds_key = ds;
+                c.last_ds_valid = true;
+                ds_state_ok = true;
+                if (c.depth_stencil != state) {
+                    c.depth_stencil = state;
+                    [enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)state];
+                }
             }
         }
-    }
-    if (ds.stencil_test && (c.ref_front != o.front.reference || c.ref_back != o.back.reference)) {
-        c.ref_front = o.front.reference;
-        c.ref_back = o.back.reference;
-        [enc setStencilFrontReferenceValue:o.front.reference backReferenceValue:o.back.reference];
-    }
-    const float bias[3] = {depth_bias_enable ? o.depth_bias[0] : 0.0f,
-                           depth_bias_enable ? o.depth_bias[1] : 0.0f,
-                           depth_bias_enable ? o.depth_bias[2] : 0.0f};
-    if (std::memcmp(c.bias, bias, sizeof bias) != 0) {
-        std::memcpy(c.bias, bias, sizeof bias);
-        [enc setDepthBias:bias[0] slopeScale:bias[2] clamp:bias[1]];
-    }
-    if (std::memcmp(c.blend, o.blend_constants, sizeof c.blend) != 0) {
-        std::memcpy(c.blend, o.blend_constants, sizeof c.blend);
-        [enc setBlendColorRed:o.blend_constants[0]
-                        green:o.blend_constants[1]
-                         blue:o.blend_constants[2]
-                        alpha:o.blend_constants[3]];
+        if (ds.stencil_test && (c.ref_front != o.front.reference || c.ref_back != o.back.reference)) {
+            c.ref_front = o.front.reference;
+            c.ref_back = o.back.reference;
+            [enc setStencilFrontReferenceValue:o.front.reference backReferenceValue:o.back.reference];
+        }
+        const float bias[3] = {depth_bias_enable ? o.depth_bias[0] : 0.0f,
+                               depth_bias_enable ? o.depth_bias[1] : 0.0f,
+                               depth_bias_enable ? o.depth_bias[2] : 0.0f};
+        if (std::memcmp(c.bias, bias, sizeof bias) != 0) {
+            std::memcpy(c.bias, bias, sizeof bias);
+            [enc setDepthBias:bias[0] slopeScale:bias[2] clamp:bias[1]];
+        }
+        if (std::memcmp(c.blend, o.blend_constants, sizeof c.blend) != 0) {
+            std::memcpy(c.blend, o.blend_constants, sizeof c.blend);
+            [enc setBlendColorRed:o.blend_constants[0]
+                            green:o.blend_constants[1]
+                             blue:o.blend_constants[2]
+                            alpha:o.blend_constants[3]];
+        }
+        if (ds_state_ok) {
+            o.ds_dirty = false;
+        }
     }
 
     // Resources and vertex buffers.
-    BindStage(o, Stage::Vertex, p.vs, o.graphics_bindings);
-    BindStage(o, Stage::Fragment, p.fs, o.graphics_bindings);
-    for (u32 i = 0; i < p.num_vertex_slots; ++i) {
-        const auto& slot = p.vertex_slots[i];
-        const auto& vb = slot.location < o.vertex_buffers.size() ? o.vertex_buffers[slot.location]
-                                                                 : Owned::VertexBuffer{};
-        u64 stride = vb.stride;
-        if (!stride && generic && slot.location < entry->strides.size()) {
-            stride = entry->strides[slot.location];
-        }
-        if (slot.constant || !stride) {
-            stride = 16;
-        }
-        __unsafe_unretained id<MTLBuffer> buf = vb.buffer ? vb.buffer : null_buffer;
-        const u64 off = vb.buffer ? vb.offset : 0;
-        const void* obj = (__bridge void*)buf;
-        if (slot.slot < c.vertex_buffers.size()) {
-            auto& cached = c.vertex_buffers[slot.slot];
-            if (cached.valid && cached.object == obj && cached.offset == off &&
-                cached.stride == stride) {
-                continue;
+    if (o.stage_bindings_dirty & 0x1u) {
+        BindStage(o, Stage::Vertex, p.vs, o.graphics_bindings);
+        o.stage_bindings_dirty &= ~0x1u;
+    }
+    if (o.stage_bindings_dirty & 0x2u) {
+        BindStage(o, Stage::Fragment, p.fs, o.graphics_bindings);
+        o.stage_bindings_dirty &= ~0x2u;
+    }
+    if (o.vb_dirty) {
+        for (u32 i = 0; i < p.num_vertex_slots; ++i) {
+            const auto& slot = p.vertex_slots[i];
+            const auto& vb = slot.location < o.vertex_buffers.size() ? o.vertex_buffers[slot.location]
+                                                                     : Owned::VertexBuffer{};
+            u64 stride = vb.stride;
+            if (!stride && generic && slot.location < entry->strides.size()) {
+                stride = entry->strides[slot.location];
             }
-            cached = {const_cast<void*>(obj), off, stride, true};
-            c.buffers[0][slot.slot] = {}; // set with a stride: not a plain cached binding
-            if (slot.slot == c.vs_push_slot) {
-                c.vs_push_dirty = true;
+            if (slot.constant || !stride) {
+                stride = 16;
             }
+            __unsafe_unretained id<MTLBuffer> buf = vb.buffer ? vb.buffer : null_buffer;
+            const u64 off = vb.buffer ? vb.offset : 0;
+            const void* obj = (__bridge void*)buf;
+            if (slot.slot < c.vertex_buffers.size()) {
+                auto& cached = c.vertex_buffers[slot.slot];
+                if (cached.valid && cached.object == obj && cached.offset == off &&
+                    cached.stride == stride) {
+                    continue;
+                }
+                cached = {const_cast<void*>(obj), off, stride, true};
+                c.buffers[0][slot.slot] = {}; // set with a stride: not a plain cached binding
+                if (slot.slot == c.vs_push_slot) {
+                    c.vs_push_dirty = true;
+                }
+            }
+            [enc setVertexBuffer:buf
+                          offset:off
+                 attributeStride:stride
+                         atIndex:slot.slot];
         }
-        [enc setVertexBuffer:buf
-                      offset:off
-             attributeStride:stride
-                     atIndex:slot.slot];
+        o.vb_dirty = false;
     }
     return true;
 }
@@ -1151,6 +1175,7 @@ void EndEncoders(Owned& o) {
         [o.compute endEncoding];
         o.compute = nil;
         o.compute_cache = {};
+        o.stage_bindings_dirty |= 0x4u;
     }
     if (o.blit) {
         if (Fenced()) {
@@ -1601,7 +1626,48 @@ Attachment AttachmentOf(VkImageView view) {
 
 void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     EndEncoders(o);
-    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    const auto reset_descriptor = [&](MTLRenderPassDescriptor* d) {
+        for (u32 i = 0; i < o.pass_color_count; ++i) {
+            auto* ca = d.colorAttachments[i];
+            ca.texture = nil;
+            ca.level = 0;
+            ca.slice = 0;
+            ca.loadAction = MTLLoadActionDontCare;
+            ca.storeAction = MTLStoreActionDontCare;
+            ca.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        }
+        auto* da = d.depthAttachment;
+        da.texture = nil;
+        da.level = 0;
+        da.slice = 0;
+        da.loadAction = MTLLoadActionDontCare;
+        da.storeAction = MTLStoreActionDontCare;
+        da.clearDepth = 1.0;
+        auto* sa = d.stencilAttachment;
+        sa.texture = nil;
+        sa.level = 0;
+        sa.slice = 0;
+        sa.loadAction = MTLLoadActionDontCare;
+        sa.storeAction = MTLStoreActionDontCare;
+        sa.clearStencil = 0;
+        if (o.pass_custom_dims) {
+            d.renderTargetWidth = 0;
+            d.renderTargetHeight = 0;
+            d.defaultRasterSampleCount = 0;
+        }
+        if (o.pass_custom_layers) {
+            d.renderTargetArrayLength = 0;
+        }
+    };
+    if (!o.pass_first_storage) {
+        o.pass_first_storage = [[MTLRenderPassDescriptor alloc] init];
+        o.pass_storage = [[MTLRenderPassDescriptor alloc] init];
+    } else {
+        reset_descriptor(o.pass_first_storage);
+        reset_descriptor(o.pass_storage);
+    }
+    MTLRenderPassDescriptor* rp = o.pass_first_storage;
+    MTLRenderPassDescriptor* again = o.pass_storage;
     const auto load = [](VkAttachmentLoadOp op) {
         return op == VK_ATTACHMENT_LOAD_OP_CLEAR       ? MTLLoadActionClear
                : op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? MTLLoadActionDontCare
@@ -1614,6 +1680,7 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     u32 width = info->renderArea.offset.x + info->renderArea.extent.width;
     u32 height = info->renderArea.offset.y + info->renderArea.extent.height;
     bool any = false;
+    bool clears = false;
     for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
         const VkRenderingAttachmentInfo& a = info->pColorAttachments[i];
         const Attachment at = a.imageView ? AttachmentOf(a.imageView) : Attachment{};
@@ -1622,13 +1689,24 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
             continue;
         }
         any = true;
-        rp.colorAttachments[i].texture = texture;
-        rp.colorAttachments[i].level = at.level;
-        rp.colorAttachments[i].slice = at.slice;
-        rp.colorAttachments[i].loadAction = load(a.loadOp);
-        rp.colorAttachments[i].storeAction = store(a.storeOp);
+        auto* ca = rp.colorAttachments[i];
+        ca.texture = texture;
+        ca.level = at.level;
+        ca.slice = at.slice;
+        const MTLLoadAction la = load(a.loadOp);
+        ca.loadAction = la;
+        ca.storeAction = store(a.storeOp);
         const auto& c = a.clearValue.color.float32;
-        rp.colorAttachments[i].clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]);
+        ca.clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]);
+        clears |= (la == MTLLoadActionClear);
+
+        auto* ca2 = again.colorAttachments[i];
+        ca2.texture = texture;
+        ca2.level = at.level;
+        ca2.slice = at.slice;
+        ca2.loadAction = MTLLoadActionLoad;
+        ca2.storeAction = MTLStoreActionStore;
+
         width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
         height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
     }
@@ -1638,12 +1716,23 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         const Attachment at = AttachmentOf(depth->imageView);
         if (id<MTLTexture> texture = at.texture) {
             any = true;
-            rp.depthAttachment.texture = texture;
-            rp.depthAttachment.level = at.level;
-            rp.depthAttachment.slice = at.slice;
-            rp.depthAttachment.loadAction = load(depth->loadOp);
-            rp.depthAttachment.storeAction = store(depth->storeOp);
-            rp.depthAttachment.clearDepth = depth->clearValue.depthStencil.depth;
+            auto* da = rp.depthAttachment;
+            da.texture = texture;
+            da.level = at.level;
+            da.slice = at.slice;
+            const MTLLoadAction la = load(depth->loadOp);
+            da.loadAction = la;
+            da.storeAction = store(depth->storeOp);
+            da.clearDepth = depth->clearValue.depthStencil.depth;
+            clears |= (la == MTLLoadActionClear);
+
+            auto* da2 = again.depthAttachment;
+            da2.texture = texture;
+            da2.level = at.level;
+            da2.slice = at.slice;
+            da2.loadAction = MTLLoadActionLoad;
+            da2.storeAction = MTLStoreActionStore;
+
             width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
             height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
         }
@@ -1652,21 +1741,40 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         const Attachment at = AttachmentOf(stencil->imageView);
         if (id<MTLTexture> texture = at.texture) {
             any = true;
-            rp.stencilAttachment.texture = texture;
-            rp.stencilAttachment.level = at.level;
-            rp.stencilAttachment.slice = at.slice;
-            rp.stencilAttachment.loadAction = load(stencil->loadOp);
-            rp.stencilAttachment.storeAction = store(stencil->storeOp);
-            rp.stencilAttachment.clearStencil = stencil->clearValue.depthStencil.stencil;
+            auto* sa = rp.stencilAttachment;
+            sa.texture = texture;
+            sa.level = at.level;
+            sa.slice = at.slice;
+            const MTLLoadAction la = load(stencil->loadOp);
+            sa.loadAction = la;
+            sa.storeAction = store(stencil->storeOp);
+            sa.clearStencil = stencil->clearValue.depthStencil.stencil;
+            clears |= (la == MTLLoadActionClear);
+
+            auto* sa2 = again.stencilAttachment;
+            sa2.texture = texture;
+            sa2.level = at.level;
+            sa2.slice = at.slice;
+            sa2.loadAction = MTLLoadActionLoad;
+            sa2.storeAction = MTLStoreActionStore;
         }
     }
+    o.pass_color_count = std::max(o.pass_color_count, info->colorAttachmentCount);
+    o.pass_custom_dims = !any;
     if (!any) {
-        rp.renderTargetWidth = std::max(1u, width);
-        rp.renderTargetHeight = std::max(1u, height);
+        const u32 w = std::max(1u, width);
+        const u32 h = std::max(1u, height);
+        rp.renderTargetWidth = w;
+        rp.renderTargetHeight = h;
         rp.defaultRasterSampleCount = 1;
+        again.renderTargetWidth = w;
+        again.renderTargetHeight = h;
+        again.defaultRasterSampleCount = 1;
     }
+    o.pass_custom_layers = info->layerCount > 1;
     if (info->layerCount > 1) {
         rp.renderTargetArrayLength = info->layerCount;
+        again.renderTargetArrayLength = info->layerCount;
     }
     o.target_width = width;
     o.target_height = height;
@@ -1677,25 +1785,7 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     o.last_draw_tess = false;
     o.pass_first = rp;
     o.pass_opened = false;
-    o.pass_clears = false;
-    for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
-        o.pass_clears |= rp.colorAttachments[i].texture &&
-                         rp.colorAttachments[i].loadAction == MTLLoadActionClear;
-    }
-    o.pass_clears |= (rp.depthAttachment.texture &&
-                      rp.depthAttachment.loadAction == MTLLoadActionClear) ||
-                     (rp.stencilAttachment.texture &&
-                      rp.stencilAttachment.loadAction == MTLLoadActionClear);
-    // A reopened pass loads what this one cleared and drew.
-    MTLRenderPassDescriptor* again = [rp copy];
-    for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
-        again.colorAttachments[i].loadAction = MTLLoadActionLoad;
-        again.colorAttachments[i].storeAction = MTLStoreActionStore;
-    }
-    again.depthAttachment.loadAction = MTLLoadActionLoad;
-    again.depthAttachment.storeAction = MTLStoreActionStore;
-    again.stencilAttachment.loadAction = MTLLoadActionLoad;
-    again.stencilAttachment.storeAction = MTLStoreActionStore;
+    o.pass_clears = clears;
     o.pass = again;
 }
 
@@ -1736,6 +1826,7 @@ void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline) {
         o.compute_pipeline = MetalShadow::FindCompute(pipeline);
         o.last_compute_handle = pipeline;
         o.last_compute_gen = gen;
+        o.stage_bindings_dirty |= 0x4u;
     } else {
         if (pipeline == o.last_graphics_handle && gen == o.last_graphics_gen) {
             o.graphics_bound = true;
@@ -1745,6 +1836,9 @@ void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline) {
         o.graphics_bound = true;
         o.last_graphics_handle = pipeline;
         o.last_graphics_gen = gen;
+        o.stage_bindings_dirty |= 0x3u;
+        o.ds_dirty = true;
+        o.vb_dirty = true;
     }
 }
 
@@ -1766,6 +1860,7 @@ void BindDescriptorSets(Owned& o, VkPipelineBindPoint point, u32 first_set, u32 
                         const VkDescriptorSet* sets) {
     auto& bindings = point == VK_PIPELINE_BIND_POINT_COMPUTE ? o.compute_bindings
                                                              : o.graphics_bindings;
+    o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
     std::scoped_lock lock{sets_mutex};
     for (u32 i = 0; i < count; ++i) {
         auto it = descriptor_sets.find(sets[i]);
@@ -1782,6 +1877,7 @@ void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
                        const VkWriteDescriptorSet* writes) {
     auto& bindings = point == VK_PIPELINE_BIND_POINT_COMPUTE ? o.compute_bindings
                                                              : o.graphics_bindings;
+    o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
     for (u32 w = 0; w < count; ++w) {
         DecodeWrite(writes[w], bindings[(set << 16) | writes[w].dstBinding].elements);
     }
@@ -1881,6 +1977,7 @@ void PushConstants(Owned& o, u32 offset, u32 size, const void* values) {
         std::memcpy(o.push.data() + offset, values, size);
         o.cache.vs_push_dirty = true;
         o.cache.fs_push_dirty = true;
+        o.stage_bindings_dirty |= 0x7u;
     }
 }
 
@@ -1895,6 +1992,7 @@ void BindVertexBuffers(Owned& o, u32 first, u32 count, const VkBuffer* buffers,
             vb.stride = strides[i];
         }
     }
+    o.vb_dirty = true;
 }
 
 void BindIndexBuffer(Owned& o, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
@@ -1954,6 +2052,9 @@ void Apply(Owned& o, DrawSnap&& s) {
     o.push = s.push;
     o.cache.vs_push_dirty = true;
     o.cache.fs_push_dirty = true;
+    o.stage_bindings_dirty |= 0x3u;
+    o.ds_dirty = true;
+    o.vb_dirty = true;
     o.graphics_bindings = std::move(s.bindings);
     o.viewports = std::move(s.viewports);
     o.scissors = std::move(s.scissors);
@@ -2151,6 +2252,7 @@ int EncodeTessBatches(Owned& o, u32 count, u32 instance_count, u32 first, s32 ve
     const auto plan = Metal::Tessellation::PlanScratch(tess, patches);
     const auto bind = [&](const Metal::CompiledShader& shader) {
         o.compute_cache = {};
+        o.stage_bindings_dirty |= 0x4u;
         BindStage(o, Stage::Compute, &shader, o.graphics_bindings);
     };
     const u32 max_per_batch =
@@ -2171,6 +2273,7 @@ int EncodeTessBatches(Owned& o, u32 count, u32 instance_count, u32 first, s32 ve
         done += batch_inst;
     }
     o.compute_cache = {};
+    o.stage_bindings_dirty |= 0x4u;
     return 0;
 }
 
@@ -2265,6 +2368,7 @@ void GeometryDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex
     id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
     const auto bind = [&](const Metal::CompiledShader& shader) {
         o.compute_cache = {};
+        o.stage_bindings_dirty |= 0x4u;
         BindStage(o, Stage::Compute, &shader, o.graphics_bindings);
     };
     struct Chunk {
@@ -2292,6 +2396,7 @@ void GeometryDraw(Owned& o, u32 count, u32 instance_count, u32 first, s32 vertex
                                        (__bridge void*)chunk.buffer, chunk.offset, chunk.plan,
                                        bind, bind);
         o.compute_cache = {};
+        o.stage_bindings_dirty |= 0x4u;
         chunks.push_back(chunk);
     }
     if (!PrepareDraw(o)) {
@@ -2553,7 +2658,10 @@ void Dispatch(Owned& o, u32 x, u32 y, u32 z) {
         o.compute_cache.pipeline = p->state;
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
     }
-    BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
+    if (o.stage_bindings_dirty & 0x4u) {
+        BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
+        o.stage_bindings_dirty &= ~0x4u;
+    }
     [enc dispatchThreadgroups:MTLSizeMake(x, y, z)
         threadsPerThreadgroup:MTLSizeMake(p->threads_per_group[0], p->threads_per_group[1],
                                           p->threads_per_group[2])];
@@ -2572,7 +2680,10 @@ void DispatchIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset) {
         o.compute_cache.pipeline = p->state;
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)p->state];
     }
-    BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
+    if (o.stage_bindings_dirty & 0x4u) {
+        BindStage(o, Stage::Compute, p->shader, o.compute_bindings);
+        o.stage_bindings_dirty &= ~0x4u;
+    }
     [enc dispatchThreadgroupsWithIndirectBuffer:ref.buffer
                            indirectBufferOffset:ref.offset + offset
                           threadsPerThreadgroup:MTLSizeMake(p->threads_per_group[0],
@@ -2685,6 +2796,7 @@ kernel void buffer_vectors(device const uchar* src [[buffer(0)]],
     });
     if (!pipeline) return false;
     o.compute_cache = {};
+    o.stage_bindings_dirty |= 0x4u;
     if (src) [o.compute useResource:src usage:MTLResourceUsageRead];
     [o.compute useResource:dst usage:src == dst ? MTLResourceUsageRead | MTLResourceUsageWrite
                                                : MTLResourceUsageWrite];
@@ -2782,6 +2894,7 @@ kernel void fill_u32(device uchar* dst [[buffer(0)]],
         return false;
     }
     o.compute_cache = {};
+    o.stage_bindings_dirty |= 0x4u;
     [enc useResource:dst usage:MTLResourceUsageWrite];
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:dst offset:0 atIndex:0];

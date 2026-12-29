@@ -255,6 +255,50 @@ int main() {
     RunRandomizedSuite("colliding-bucket", rng, MakeCollidingResources(11, 5), 160, 1000, 50);
     RunRandomizedSuite("mixed-resources", rng, {1, 2, 3, 10, 33, 64, 100, 257}, 255, 800, 50);
     RunHighBoundaryRandom(rng);
+
+    // High resource count (> InitialSlots=1024) to exercise Rehash() and heavy overflow (> InlineCap=4).
+    {
+        BarrierTracker tracker;
+        ReferenceTracker ref;
+        for (u64 r = 1; r <= 1600; ++r) {
+            const AddressRange range{r * 0x1000ULL, 0x10, 0x3f};
+            const Access a = (r & 1) ? Access::Write : Access::Read;
+            tracker.InsertRange(range, a);
+            ref.InsertRange(range, a);
+        }
+        // Force overflow with 20 disjoint ranges on resource 4096, then bridge half of them.
+        for (u64 i = 0; i < 20; ++i) {
+            const AddressRange range{4096, i * 100, i * 100 + 49};
+            tracker.InsertRange(range, Access::Read);
+            ref.InsertRange(range, Access::Read);
+        }
+        tracker.InsertRange({4096, 220, 1180}, Access::Read);
+        ref.InsertRange({4096, 220, 1180}, Access::Read);
+        for (u64 r = 1; r <= 1600; r += 7) {
+            failures += CheckOp(tracker, ref, {r * 0x1000ULL, 0x20, 0x50}, Access::Read, "rehash");
+            failures += CheckOp(tracker, ref, {r * 0x1000ULL, 0x20, 0x50}, Access::Write, "rehash");
+            failures += CheckOp(tracker, ref, {r * 0x1000ULL, 0x40, 0x80}, Access::Read, "rehash-miss");
+        }
+        for (u64 x = 0; x <= 2050; x += 17) {
+            failures += CheckOp(tracker, ref, {4096, x, x + 5}, Access::Read, "overflow");
+            failures += CheckOp(tracker, ref, {4096, x, x + 5}, Access::Write, "overflow-iso");
+        }
+        tracker.Clear();
+        ref.Clear();
+        assert(tracker.Empty());
+        failures += CheckOp(tracker, ref, {4096, 0, 10}, Access::Read, "after-clear");
+        failures += CheckOp(tracker, ref, {4096, 0, 2000}, Access::Read, "after-clear-span");
+        // Re-insert into pooled overflow vector after Clear().
+        for (u64 i = 0; i < 12; ++i) {
+            const AddressRange range{9999, i * 50, i * 50 + 10};
+            tracker.InsertRange(range, Access::Write);
+            ref.InsertRange(range, Access::Write);
+        }
+        for (u64 x = 0; x <= 600; x += 9) {
+            failures += CheckOp(tracker, ref, {9999, x, x}, Access::Write, "overflow-reuse");
+        }
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d BarrierTracker mismatches\n", failures);
         return 1;

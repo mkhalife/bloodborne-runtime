@@ -397,14 +397,29 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
     if (owned_count.load(std::memory_order_acquire) == 0 && !signal && !fence) {
         return;
     }
-    // The last owned command buffer of the submit carries the signals.
+    const auto is_empty_owned = [](const Owned& o) {
+        return o.commands == 0 && !o.had_render && !o.had_nonrender && !o.rendering &&
+               !o.render && !o.compute && !o.blit && o.keep.empty() && o.scratch_used == 0 &&
+               o.fence_pool.empty();
+    };
+    // The last non-empty owned command buffer of the submit carries the signals (falling back
+    // to the last owned command buffer if all are empty).
     uint32_t last = count;
     if (signal || fence) {
+        uint32_t last_any = count;
         for (uint32_t i = count; i-- > 0;) {
-            if (FindOwned(get(i))) {
-                last = i;
-                break;
+            if (Owned* candidate = FindOwned(get(i))) {
+                if (last_any == count) {
+                    last_any = i;
+                }
+                if (!is_empty_owned(*candidate)) {
+                    last = i;
+                    break;
+                }
             }
+        }
+        if (last == count) {
+            last = last_any;
         }
         if (last == count) {
             @autoreleasepool {
@@ -435,6 +450,12 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
             owned.erase(it);
             owned_count.store(unsigned(owned.size()), std::memory_order_release);
             ++owned_generation;
+        }
+        const bool carry_signal = (i == last) && (signal || fence);
+        if (!carry_signal && is_empty_owned(*o)) {
+            MetalFrame::ReleaseOwnedState(*o);
+            delete o;
+            continue;
         }
         @autoreleasepool {
         MetalFrame::EndEncoders(*o);
@@ -1098,18 +1119,24 @@ struct Hook<I, R (*)(A...)> {
             o.front_face = std::get<1>(t);
         } else if constexpr (I == Id_vkCmdSetDepthTestEnable || I == Id_vkCmdSetDepthTestEnableEXT) {
             o.depth_test = std::get<1>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetDepthWriteEnable || I == Id_vkCmdSetDepthWriteEnableEXT) {
             o.depth_write = std::get<1>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetDepthCompareOp || I == Id_vkCmdSetDepthCompareOpEXT) {
             o.depth_compare = std::get<1>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetDepthBiasEnable) {
             o.depth_bias_enable = std::get<1>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetDepthBias) {
             o.depth_bias[0] = std::get<1>(t);
             o.depth_bias[1] = std::get<2>(t);
             o.depth_bias[2] = std::get<3>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetStencilTestEnable || I == Id_vkCmdSetStencilTestEnableEXT) {
             o.stencil_test = std::get<1>(t);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetStencilOp || I == Id_vkCmdSetStencilOpEXT) {
             const VkStencilFaceFlags faces = std::get<1>(t);
             for (auto* f : {&o.front, &o.back}) {
@@ -1120,6 +1147,7 @@ struct Hook<I, R (*)(A...)> {
                     f->compare = std::get<5>(t);
                 }
             }
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetStencilReference || I == Id_vkCmdSetStencilWriteMask ||
                              I == Id_vkCmdSetStencilCompareMask) {
             const VkStencilFaceFlags faces = std::get<1>(t);
@@ -1135,8 +1163,10 @@ struct Hook<I, R (*)(A...)> {
                     }
                 }
             }
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetBlendConstants) {
             std::copy_n(std::get<1>(t), 4, o.blend_constants);
+            o.ds_dirty = true;
         } else if constexpr (I == Id_vkCmdSetRasterizerDiscardEnable) {
             o.rasterizer_discard = std::get<1>(t);
         } else if constexpr (I == Id_vkCmdDraw) {

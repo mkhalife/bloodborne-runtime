@@ -884,6 +884,24 @@ void Scheduler::EnterDirectMode() {
         // A segment nothing was handed to yet is not begun: it becomes the direct one.
         const bool untouched =
             batch->handed[current_segment] == 0 && full_chunks.empty() && CurrentChunk().Empty();
+        if (!untouched && workers.size() == 1 && !direct_segment && full_chunks.empty() &&
+            CurrentChunk().Empty() && ordered_full.empty() &&
+            (!ordered_chunk || ordered_chunk->Empty())) {
+            bool worker_idle = false;
+            {
+                std::scoped_lock lk{recorder_mutex};
+                worker_idle = RecordingIdle();
+            }
+            if (worker_idle) {
+                direct_mode = true;
+                auto& cmdbuf = batch->segments[current_segment];
+                if (!cmdbuf) {
+                    cmdbuf = BeginCommandBuffer(*workers[0]->pool);
+                }
+                current_cmdbuf = cmdbuf;
+                return;
+            }
+        }
         if (!untouched) {
             // Its recording thread ends the segment's command buffer (the pool is that thread's).
             Record([](vk::CommandBuffer cmdbuf) { Check(cmdbuf.end()); });
@@ -1093,79 +1111,66 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             pop_next_locked();
         }
         // Drain all immediately available ordered/worker work without releasing and
-        // re-acquiring recorder_mutex between consecutive chunks.
-        u32 drained_chunks = 0;
+        // re-acquiring recorder_mutex between consecutive chunks. Hoist @autoreleasepool
+        // to drain once per batch of up to 16 chunks instead of per chunk.
         bool idle = false;
         while (true) {
-            if (!ordered.empty()) {
-#if BB_METAL_BACKEND
-                Metal::WithAutoreleasePool(
-                    [](void* ctx) {
-                        auto& tasks =
-                            *static_cast<std::vector<std::unique_ptr<RecordChunk>>*>(ctx);
-                        for (auto& task : tasks) {
+            bool has_more = true;
+            auto drain_batch = [&]() {
+                for (u32 batch_chunks = 0; batch_chunks < 16; ++batch_chunks) {
+                    if (!ordered.empty()) {
+                        for (auto& task : ordered) {
                             task->Execute({});
                         }
-                    },
-                    &ordered);
-#else
-                for (auto& task : ordered) {
-                    task->Execute({});
-                }
-#endif
-                bool more = false;
-                {
-                    std::scoped_lock lk{recorder_mutex};
-                    for (auto& task : ordered) {
-                        free_chunks.push_back(std::move(task));
+                        {
+                            std::scoped_lock lk{recorder_mutex};
+                            for (auto& task : ordered) {
+                                free_chunks.push_back(std::move(task));
+                            }
+                            ordered.clear();
+                            ordered_running = false;
+                            has_more = pop_next_locked();
+                            if (!has_more) {
+                                idle = RecordingIdle();
+                            }
+                        }
+                        if (!has_more) {
+                            break;
+                        }
+                        maybe_rt_tick();
+                        continue;
                     }
-                    ordered.clear();
-                    ordered_running = false;
-                    more = pop_next_locked();
-                    if (!more) {
-                        idle = RecordingIdle();
+                    // The segment's command buffer is begun by the first chunk; it is ended at the
+                    // submission, after SyncRecording(). Only this thread uses the pool meanwhile.
+                    auto& cmdbuf = chunk->batch->segments[chunk->segment];
+                    if (!cmdbuf) {
+                        cmdbuf = BeginCommandBuffer(*worker.pool);
                     }
+                    chunk->Execute(cmdbuf);
+                    {
+                        std::scoped_lock lk{recorder_mutex};
+                        ++chunk->batch->recorded[chunk->segment];
+                        free_chunks.push_back(std::move(chunk));
+                        has_more = pop_next_locked();
+                        if (!has_more) {
+                            idle = RecordingIdle();
+                        }
+                    }
+                    if (!has_more) {
+                        break;
+                    }
+                    maybe_rt_tick();
                 }
-                if (!more) {
-                    break;
-                }
-                maybe_rt_tick();
-                continue;
-            }
-            // The segment's command buffer is begun by the first chunk; it is ended at the
-            // submission, after SyncRecording(). Only this thread uses the pool meanwhile.
-            auto& cmdbuf = chunk->batch->segments[chunk->segment];
-            if (!cmdbuf) {
-                cmdbuf = BeginCommandBuffer(*worker.pool);
-            }
+            };
 #if BB_METAL_BACKEND
-            struct ExecCtx {
-                RecordChunk* chunk;
-                vk::CommandBuffer cmdbuf;
-            } exec_ctx{chunk.get(), cmdbuf};
             Metal::WithAutoreleasePool(
-                [](void* ctx) {
-                    auto* c = static_cast<ExecCtx*>(ctx);
-                    c->chunk->Execute(c->cmdbuf);
-                },
-                &exec_ctx);
+                [](void* ctx) { (*static_cast<decltype(drain_batch)*>(ctx))(); }, &drain_batch);
 #else
-            chunk->Execute(cmdbuf);
+            drain_batch();
 #endif
-            bool more = false;
-            {
-                std::scoped_lock lk{recorder_mutex};
-                ++chunk->batch->recorded[chunk->segment];
-                free_chunks.push_back(std::move(chunk));
-                more = pop_next_locked();
-                if (!more) {
-                    idle = RecordingIdle();
-                }
-            }
-            if (!more) {
+            if (!has_more) {
                 break;
             }
-            maybe_rt_tick();
         }
         if (idle) {
             recorder_idle_cv.notify_all();

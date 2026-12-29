@@ -235,10 +235,20 @@ struct Owned {
     // Render pass (vkCmdBeginRendering .. vkCmdEndRendering). `pass` reopens it (loading, not
     // clearing) after work that had to interrupt it (tessellation kernels).
     bool rendering{};
-    MTLRenderPassDescriptor* pass;       ///< the pass with Load actions (reopening)
-    MTLRenderPassDescriptor* pass_first; ///< as begun (its clears); opened at the first draw
-    bool pass_opened{};                  ///< an encoder of this pass was created
-    bool pass_clears{};                  ///< pass_first clears something
+    MTLRenderPassDescriptor* pass;               ///< the pass with Load actions (reopening)
+    MTLRenderPassDescriptor* pass_first;         ///< as begun (its clears); opened at the first draw
+    MTLRenderPassDescriptor* pass_storage{};     ///< reusable Load-action descriptor
+    MTLRenderPassDescriptor* pass_first_storage{}; ///< reusable first-open descriptor
+    u32 pass_color_count{};                      ///< high-water color attachments populated
+    bool pass_custom_dims{};                     ///< renderTargetWidth/Height/SampleCount set
+    bool pass_custom_layers{};                   ///< renderTargetArrayLength set
+    bool pass_opened{};                          ///< an encoder of this pass was created
+    bool pass_clears{};                          ///< pass_first clears something
+    bool defer_active{};                         ///< fast flag: active DeferPass in mtl_recorder
+    bool defer_entry_present{};                  ///< fast flag: entry exists in g_defer_map
+    u8 stage_bindings_dirty{0x7u};               ///< bit 0=VS, 1=FS, 2=CS
+    bool ds_dirty{true};                         ///< depth/stencil/bias/blend state dirty
+    bool vb_dirty{true};                         ///< vertex buffer bindings dirty
     /// BB_PASS_LABELS=1: the open debug label (vkCmdBeginDebugUtilsLabelEXT), the name of every
     /// render encoder created under it, so a Metal System Trace names passes and shaders.
     std::string pass_label;

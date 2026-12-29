@@ -1,426 +1,271 @@
 // SPDX-FileCopyrightText: Copyright DXVK Project
 // SPDX-License-Identifier: Zlib
 
-#include <bit>
+#include <algorithm>
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
 
 namespace Vulkan {
 
-BarrierTracker::BarrierTracker() {
-    nodes.reserve(512);
-    // Having an accessible 0 node makes certain things easier to
-    // implement and allows us to use 0 as an invalid node index.
-    nodes.emplace_back();
-
-    // Pre-allocate root nodes for the implicit hash table
-    for (u32 i = 0; i < 2u * HashTableSize; i++) {
-        AllocateNode();
-    }
-}
+BarrierTracker::BarrierTracker() : slots(InitialSlots), mask(InitialSlots - 1u) {}
 
 bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) const {
-    u32 root_index = ComputeRootIndex(range, access_type);
-    u32 node_index = FindNode(range, root_index);
-    return node_index;
+    if (live_slots == 0) {
+        return false;
+    }
+    const u8 access = static_cast<u8>(access_type);
+    const u32 start_idx = Hash(range.resource, access_type) & mask;
+    for (u32 step = 0; step <= mask; ++step) {
+        const Slot& slot = slots[(start_idx + step) & mask];
+        if (slot.epoch != epoch) {
+            return false;
+        }
+        if (slot.resource == range.resource && slot.access == access) {
+            if (range.range_start > slot.max_end || range.range_end < slot.min_start) {
+                return false;
+            }
+            if (!slot.overflow) {
+                if (slot.count == 1) {
+                    return true;
+                }
+                for (u32 i = 0; i < slot.count; ++i) {
+                    const Interval& iv = slot.intervals[i];
+                    if (Overlaps(iv.start, iv.end, range.range_start, range.range_end)) {
+                        return true;
+                    }
+                    if (iv.start > range.range_end) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            const auto& vec = overflow_pool[slot.overflow_index];
+            // First interval whose end >= range.range_start.
+            const auto it = std::lower_bound(
+                vec.begin(), vec.end(), range.range_start,
+                [](const Interval& iv, u64 value) { return iv.end < value; });
+            return it != vec.end() && it->start <= range.range_end;
+        }
+    }
+    return false;
 }
 
 void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
-    // If we can just insert the node with no conflicts, we don't have to do anything.
-    const u32 root_index = ComputeRootIndex(range, access_type);
-    const u64 root_bit = 1ULL << (root_index - 1);
+    if (live_slots * 4u >= slots.size() * 3u) [[unlikely]] {
+        Rehash();
+    }
+    const u8 access = static_cast<u8>(access_type);
+    const u32 start_idx = Hash(range.resource, access_type) & mask;
+    for (u32 step = 0; step <= mask; ++step) {
+        Slot& slot = slots[(start_idx + step) & mask];
+        if (slot.epoch != epoch) {
+            slot.resource = range.resource;
+            slot.min_start = range.range_start;
+            slot.max_end = range.range_end;
+            slot.epoch = epoch;
+            slot.access = access;
+            slot.count = 1;
+            slot.overflow = 0;
+            slot.overflow_index = 0;
+            slot.intervals[0] = {range.range_start, range.range_end};
+            ++live_slots;
+            return;
+        }
+        if (slot.resource != range.resource || slot.access != access) {
+            continue;
+        }
 
-    // O(1) fast path for single-resource buckets receiving sequential/overlapping tail appends.
-    if (root_mask_valid & root_bit) {
-        if (const u32 t = tail_node[root_index]) {
-            if (tail_resource[root_index] == range.resource) {
-                auto& tr = nodes[t].address_range;
-                if (range.range_start >= tr.range_start &&
-                    (range.range_start <= tr.range_end ||
-                     (tr.range_end != ~u64{0} && range.range_start == tr.range_end + 1))) [[likely]] {
-                    if (range.range_end > tr.range_end) {
-                        tr.range_end = range.range_end;
-                    }
-                    return;
-                }
+        const u64 s = range.range_start;
+        const u64 e = range.range_end;
+
+        if (slot.overflow) {
+            auto& vec = overflow_pool[slot.overflow_index];
+            InsertIntoVector(vec, s, e);
+            slot.min_start = vec.front().start;
+            slot.max_end = vec.back().end;
+            return;
+        }
+
+        // Fast path: sequential / overlapping / adjacent tail append.
+        Interval& tail = slot.intervals[slot.count - 1];
+        if (s >= tail.start && (s <= tail.end || (tail.end != ~u64{0} && s == tail.end + 1)))
+            [[likely]] {
+            if (e > tail.end) {
+                tail.end = e;
+                slot.max_end = e;
+            }
+            return;
+        }
+
+        // Fast path: single existing interval merged or non-overlapping.
+        if (slot.count == 1) {
+            Interval& only = slot.intervals[0];
+            if (OverlapsOrAdjacent(only.start, only.end, s, e)) {
+                only.start = std::min(only.start, s);
+                only.end = std::max(only.end, e);
+                slot.min_start = only.start;
+                slot.max_end = only.end;
+                return;
+            }
+            if (s < only.start) {
+                slot.intervals[1] = only;
+                slot.intervals[0] = {s, e};
+                slot.min_start = s;
             } else {
-                tail_node[root_index] = 0;
+                slot.intervals[1] = {s, e};
+                slot.max_end = e;
+            }
+            slot.count = 2;
+            return;
+        }
+
+        // General sorted, non-overlapping, non-adjacent merge on inline array.
+        u32 first = 0;
+        while (first < slot.count &&
+               !(slot.intervals[first].end >= s ||
+                 (slot.intervals[first].end != ~u64{0} && slot.intervals[first].end + 1 == s))) {
+            ++first;
+        }
+
+        if (first == slot.count) {
+            if (slot.count == InlineCap) {
+                SpillToOverflow(slot, s, e);
+                return;
+            }
+            slot.intervals[slot.count++] = {s, e};
+            slot.max_end = e;
+            return;
+        }
+
+        u64 merged_start = s;
+        u64 merged_end = e;
+        u32 last = first;
+        while (last < slot.count &&
+               OverlapsOrAdjacent(slot.intervals[last].start, slot.intervals[last].end,
+                                  merged_start, merged_end)) {
+            merged_start = std::min(merged_start, slot.intervals[last].start);
+            merged_end = std::max(merged_end, slot.intervals[last].end);
+            ++last;
+        }
+
+        if (last == first) {
+            if (slot.count == InlineCap) {
+                SpillToOverflow(slot, s, e);
+                return;
+            }
+            for (u32 i = slot.count; i > first; --i) {
+                slot.intervals[i] = slot.intervals[i - 1];
+            }
+            slot.intervals[first] = {s, e};
+            ++slot.count;
+        } else {
+            slot.intervals[first] = {merged_start, merged_end};
+            const u32 removed = last - first - 1;
+            if (removed > 0) {
+                for (u32 i = last; i < slot.count; ++i) {
+                    slot.intervals[i - removed] = slot.intervals[i];
+                }
+                slot.count -= static_cast<u8>(removed);
             }
         }
-    }
-
-    u32 node_index = InsertNode(range, root_index);
-
-    if (!node_index) [[likely]] {
+        slot.min_start = slot.intervals[0].start;
+        slot.max_end = slot.intervals[slot.count - 1].end;
         return;
     }
 
-    // If there's an existing node and it contains the entire range we want to add already, also
-    // don't do anything. If there are conflicting access ops, reset it.
-    auto& node = nodes[node_index];
-    if (node.address_range.Contains(range)) {
-        return;
-    }
-
-    // Otherwise, check if there are any other overlapping or adjacent ranges.
-    // If that is not the case, simply update the range we found.
-    bool has_overlap = false;
-
-    if (range.range_start < node.address_range.range_start) {
-        AddressRange test_range;
-        test_range.resource = range.resource;
-        test_range.range_start = range.range_start > 0 ? range.range_start - 1 : 0;
-        test_range.range_end = node.address_range.range_start - 1;
-        has_overlap = FindNode(test_range, root_index);
-    }
-
-    if (range.range_end > node.address_range.range_end && !has_overlap) {
-        AddressRange test_range;
-        test_range.resource = range.resource;
-        test_range.range_start = node.address_range.range_end + 1;
-        test_range.range_end = range.range_end < ~u64{0} ? range.range_end + 1 : ~u64{0};
-        has_overlap = FindNode(test_range, root_index);
-    }
-
-    if (!has_overlap) {
-        node.address_range.range_start =
-            std::min(node.address_range.range_start, range.range_start);
-        node.address_range.range_end = std::max(node.address_range.range_end, range.range_end);
-        return;
-    }
-
-    // If there are multiple ranges overlapping/adjacent to the one being inserted, remove them all
-    // and insert the merged range.
-    AddressRange merged_range = range;
-    while (node_index) {
-        auto& n = nodes[node_index];
-        merged_range.range_start = std::min(merged_range.range_start, n.address_range.range_start);
-        merged_range.range_end = std::max(merged_range.range_end, n.address_range.range_end);
-
-        RemoveNode(node_index, root_index);
-        node_index = FindNodeAdjacent(merged_range, root_index);
-    }
-    InsertNode(merged_range, root_index);
+    // Should be unreachable due to 75% load-factor rehash.
+    Rehash();
+    InsertRange(range, access_type);
 }
 
 void BarrierTracker::Clear() {
-    while (root_mask_subtree) {
-        const u32 root_index = std::countr_zero(root_mask_subtree) + 1;
-        nodes[root_index].header = 0;
-        root_mask_subtree &= root_mask_subtree - 1;
-    }
-    if (root_mask_valid) {
-        tail_node.fill(0);
-    }
-    root_mask_valid = 0;
-    nodes.resize(1 + 2 * HashTableSize);
-    free.clear();
-}
-
-u32 BarrierTracker::AllocateNode() {
-    if (!free.empty()) {
-        const u32 node_index = free.back();
-        free.pop_back();
-
-        // Free any subtree that the node might still have
-        auto& node = nodes[node_index];
-        FreeNode(node.Child(0));
-        FreeNode(node.Child(1));
-
-        node.header = 0;
-        return node_index;
-    } else {
-        // Allocate entirely new node in the array
-        const u32 node_index = nodes.size();
-        nodes.emplace_back();
-        return node_index;
-    }
-}
-
-void BarrierTracker::FreeNode(u32 node) {
-    if (node) {
-        free.push_back(node);
-    }
-}
-
-u32 BarrierTracker::FindNode(const AddressRange& range, u32 root_index) const {
-    // Check if the given root is valid at all
-    const u64 root_bit = 1ULL << (root_index - 1);
-    if (!(root_mask_valid & root_bit)) {
-        return 0;
-    }
-
-    // O(1) fast path for single-resource buckets: tail_node holds the max-range_end node.
-    if (const u32 t = tail_node[root_index]) {
-        if (tail_resource[root_index] == range.resource) {
-            const auto& tr = nodes[t].address_range;
-            if (range.range_start > tr.range_end) {
-                return 0;
-            }
-            if (tr.Overlaps(range)) {
-                return t;
-            }
-        }
-    }
-
-    // Traverse search tree normally
-    u32 node_index = root_index;
-    while (node_index) {
-        auto& node = nodes[node_index];
-        if (node.address_range.Overlaps(range)) {
-            return node_index;
-        }
-        node_index = node.Child(node.address_range < range);
-    }
-    return 0;
-}
-
-u32 BarrierTracker::FindNodeAdjacent(const AddressRange& range, u32 root_index) const {
-    const u64 root_bit = 1ULL << (root_index - 1);
-    if (!(root_mask_valid & root_bit)) {
-        return 0;
-    }
-    u32 node_index = root_index;
-    while (node_index) {
-        auto& node = nodes[node_index];
-        if (node.address_range.OverlapsOrAdjacent(range)) {
-            return node_index;
-        }
-        node_index = node.Child(node.address_range < range);
-    }
-    return 0;
-}
-
-u32 BarrierTracker::InsertNode(const AddressRange& range, u32 root_index) {
-    // Check if the given root is valid at all
-    const u64 root_bit = 1ULL << (root_index - 1);
-
-    if (!(root_mask_valid & root_bit)) {
-        // Update root node as necessary. Also reset its red-ness if we set it during deletion.
-        root_mask_valid |= root_bit;
-        auto& node = nodes[root_index];
-        node.header = 0;
-        node.address_range = range;
-        tail_node[root_index] = root_index;
-        tail_resource[root_index] = range.resource;
-        return 0;
-    }
-
-    // Traverse tree and abort if we find any range overlapping or adjacent to the one we're trying to insert.
-    u32 parent_index = root_index;
-    u32 child_index = 0;
-
-    while (true) {
-        auto& parent = nodes[parent_index];
-        if (parent.address_range.OverlapsOrAdjacent(range)) {
-            return parent_index;
-        }
-        child_index = parent.address_range < range;
-        if (!parent.Child(child_index)) {
-            break;
-        }
-        parent_index = parent.Child(child_index);
-    }
-
-    // Create and insert new node into the tree
-    const u32 node_index = AllocateNode();
-
-    auto& parent = nodes[parent_index];
-    parent.SetChild(child_index, node_index);
-
-    auto& node = nodes[node_index];
-    node.SetRed(true);
-    node.SetParent(parent_index);
-    node.address_range = range;
-
-    if (parent_index == tail_node[root_index] && child_index == 1) {
-        tail_node[root_index] = node_index;
-    }
-
-    // Only do the fixup to maintain red-black properties if
-    // we haven't marked the root node as red in a deletion.
-    if (parent_index != root_index && !nodes[root_index].IsRed()) {
-        RebalancePostInsert(node_index, root_index);
-    }
-
-    root_mask_subtree |= root_bit;
-    return 0;
-}
-
-void BarrierTracker::RemoveNode(u32 node_index, u32 root_index) {
-    tail_node[root_index] = 0;
-    auto& node = nodes[node_index];
-
-    u32 l = node.Child(0);
-    u32 r = node.Child(1);
-
-    if (l && r) {
-        // Both children are valid. Take the payload from the smallest
-        // node in the right subtree and delete that node instead.
-        u32 child_index = r;
-        while (nodes[child_index].Child(0)) {
-            child_index = nodes[child_index].Child(0);
-        }
-
-        node.address_range = nodes[child_index].address_range;
-        RemoveNode(child_index, root_index);
+    if (live_slots == 0) {
         return;
     }
-
-    // Deletion is expected to be exceptionally rare, to the point of
-    // being irrelevant in practice since it can only ever happen if an
-    // app reads multiple disjoint blocks of a resource and then reads
-    // another range covering multiple of those blocks again. Instead
-    // of implementing a complex post-delete fixup, mark the root as
-    // red and allow the tree to go unbalanced until the next reset.
-    if (!node.IsRed() && (node_index != root_index)) {
-        nodes[root_index].SetRed(true);
+    live_slots = 0;
+    overflow_used = 0;
+    ++epoch;
+    if (epoch == 0) [[unlikely]] {
+        epoch = 1;
+        for (auto& slot : slots) {
+            slot.epoch = 0;
+        }
     }
+}
 
-    // We're deleting the a node with one or no children. To avoid
-    // special-casing the root node, copy the child node to it and
-    // update links as necessary.
-    u32 child_index = std::max(l, r);
-    u32 parent_index = node.Parent();
-
-    if (child_index) {
-        auto& child = nodes[child_index];
-
-        u32 cl = child.Child(0);
-        u32 cr = child.Child(1);
-
-        node.SetChild(0, cl);
-        node.SetChild(1, cr);
-
-        if (node_index != root_index)
-            node.SetRed(child.IsRed());
-
-        node.address_range = child.address_range;
-
-        if (cl) {
-            nodes[cl].SetParent(node_index);
+void BarrierTracker::Rehash() {
+    const u32 new_size = static_cast<u32>(slots.size() * 2u);
+    const u32 new_mask = new_size - 1u;
+    std::vector<Slot> next(new_size);
+    for (const Slot& slot : slots) {
+        if (slot.epoch != epoch) {
+            continue;
         }
-        if (cr) {
-            nodes[cr].SetParent(node_index);
+        const u32 start_idx = Hash(slot.resource, static_cast<Access>(slot.access)) & new_mask;
+        for (u32 step = 0; step <= new_mask; ++step) {
+            Slot& dst = next[(start_idx + step) & new_mask];
+            if (dst.epoch != epoch) {
+                dst = slot;
+                break;
+            }
         }
+    }
+    slots.swap(next);
+    mask = new_mask;
+}
 
-        child.header = 0;
-        FreeNode(child_index);
-    } else if (node_index != root_index) {
-        // Removing leaf node, update parent link and move on.
-        auto& parent = nodes[parent_index];
+void BarrierTracker::SpillToOverflow(Slot& slot, u64 start, u64 end) {
+    u32 idx = overflow_used++;
+    if (idx == overflow_pool.size()) {
+        overflow_pool.emplace_back();
+    }
+    auto& vec = overflow_pool[idx];
+    vec.clear();
+    vec.reserve(std::max<size_t>(vec.capacity(), InlineCap + 4));
+    for (u32 i = 0; i < slot.count; ++i) {
+        vec.push_back(slot.intervals[i]);
+    }
+    InsertIntoVector(vec, start, end);
+    slot.overflow = 1;
+    slot.overflow_index = idx;
+    slot.min_start = vec.front().start;
+    slot.max_end = vec.back().end;
+}
 
-        const u32 which = parent.Child(1) == node_index;
-        parent.SetChild(which, 0);
-
-        node.header = 0;
-        FreeNode(node_index);
+void BarrierTracker::InsertIntoVector(std::vector<Interval>& vec, u64 start, u64 end) {
+    if (vec.empty()) {
+        vec.push_back({start, end});
+        return;
+    }
+    Interval& tail = vec.back();
+    if (start >= tail.start &&
+        (start <= tail.end || (tail.end != ~u64{0} && start == tail.end + 1))) [[likely]] {
+        if (end > tail.end) {
+            tail.end = end;
+        }
+        return;
+    }
+    const auto first = std::find_if(vec.begin(), vec.end(), [start](const Interval& iv) {
+        return iv.end >= start || (iv.end != ~u64{0} && iv.end + 1 == start);
+    });
+    if (first == vec.end()) {
+        vec.push_back({start, end});
+        return;
+    }
+    u64 merged_start = start;
+    u64 merged_end = end;
+    auto last = first;
+    while (last != vec.end() &&
+           OverlapsOrAdjacent(last->start, last->end, merged_start, merged_end)) {
+        merged_start = std::min(merged_start, last->start);
+        merged_end = std::max(merged_end, last->end);
+        ++last;
+    }
+    if (last == first) {
+        vec.insert(first, {start, end});
     } else {
-        // Removing root with no children, mark tree as invalid
-        const u64 root_bit = 1ULL << (root_index - 1u);
-        root_mask_subtree &= ~root_bit;
-        root_mask_valid &= ~root_bit;
+        *first = {merged_start, merged_end};
+        vec.erase(first + 1, last);
     }
-}
-
-void BarrierTracker::RebalancePostInsert(u32 node_index, u32 root_index) {
-    while (node_index != root_index) {
-        auto& node = nodes[node_index];
-        auto& p = nodes[node.Parent()];
-
-        if (!p.IsRed()) {
-            break;
-        }
-
-        auto& g = nodes[p.Parent()];
-
-        if (g.Child(1) == node.Parent()) {
-            auto& u = nodes[g.Child(0)];
-
-            if (g.Child(0) && u.IsRed()) {
-                g.SetRed(true);
-                u.SetRed(false);
-                p.SetRed(false);
-                node_index = p.Parent();
-            } else {
-                if (p.Child(0) == node_index) {
-                    RotateRight(node.Parent(), root_index);
-                }
-                p.SetRed(false);
-                g.SetRed(true);
-                RotateLeft(p.Parent(), root_index);
-            }
-        } else {
-            auto& u = nodes[g.Child(1)];
-            if (g.Child(1) && u.IsRed()) {
-                g.SetRed(true);
-                u.SetRed(false);
-                p.SetRed(false);
-                node_index = p.Parent();
-            } else {
-                if (p.Child(1) == node_index) {
-                    RotateLeft(node.Parent(), root_index);
-                }
-                p.SetRed(false);
-                g.SetRed(true);
-                RotateRight(p.Parent(), root_index);
-            }
-        }
-    }
-    nodes[root_index].SetRed(false);
-}
-
-void BarrierTracker::RotateLeft(u32 node_index, u32 root_index) {
-    tail_node[root_index] = 0;
-    // This implements rotations in such a way that the node to
-    // rotate around does not move. This is important to avoid
-    // having a special case for the root node, and avoids having
-    // to access the parent or special-case the root node.
-    auto& node = nodes[node_index];
-
-    u32 l = node.Child(0);
-    u32 r = node.Child(1);
-    u32 rl = nodes[r].Child(0);
-    u32 rr = nodes[r].Child(1);
-
-    nodes[l].SetParent(r);
-
-    const bool is_red = nodes[r].IsRed();
-    nodes[r].SetRed(node.IsRed());
-    nodes[r].SetChild(0, l);
-    nodes[r].SetChild(1, rl);
-
-    nodes[rr].SetParent(node_index);
-
-    node.SetRed(is_red && node_index != root_index);
-    node.SetChild(0, r);
-    node.SetChild(1, rr);
-
-    std::swap(node.address_range, nodes[r].address_range);
-}
-
-void BarrierTracker::RotateRight(u32 node_index, u32 root_index) {
-    tail_node[root_index] = 0;
-    auto& node = nodes[node_index];
-
-    u32 l = node.Child(0);
-    u32 r = node.Child(1);
-    u32 ll = nodes[l].Child(0);
-    u32 lr = nodes[l].Child(1);
-
-    nodes[r].SetParent(l);
-
-    const bool is_red = nodes[l].IsRed();
-    nodes[l].SetRed(node.IsRed());
-    nodes[l].SetChild(0, lr);
-    nodes[l].SetChild(1, r);
-
-    nodes[ll].SetParent(node_index);
-
-    node.SetRed(is_red && node_index != root_index);
-    node.SetChild(0, ll);
-    node.SetChild(1, l);
-
-    std::swap(node.address_range, nodes[l].address_range);
 }
 
 } // namespace Vulkan

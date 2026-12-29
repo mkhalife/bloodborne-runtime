@@ -157,6 +157,9 @@ public:
 
     void FlushBarriers() override;
     [[nodiscard]] u32 BindingLayout(const VideoCore::Image& image) const override;
+    /// Fast check for BindTexturesFromSet memo hits: true when `image` is already in read-only
+    /// Sampled layout with no pending clear, target flag, proxy hook, or partial subresource state.
+    [[nodiscard]] bool IsSampledReady(const VideoCore::Image& image, u32& out_layout) const;
 
     /// bbport: runs before this thread changes image state (layouts, pending image
     /// barriers): the rasterizer joins its texture binding helper there (BindHelper).

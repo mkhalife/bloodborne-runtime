@@ -7,6 +7,7 @@
 #endif
 #include "bbport_copy.h"
 #include "bbport_metal_residency.h"
+#include "bbport_render_boundary_core.h"
 #include <map>
 #include <unordered_set>
 #include <xxhash.h>
@@ -1805,8 +1806,14 @@ bool Rasterizer::IsEmptyDraw(const GraphicsPipeline* pipeline) const {
     return true;
 }
 
-void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
+void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared,
+                      u32 direct_dirty) {
     RENDERER_TRACE;
+    pending_direct_dirty |= direct_dirty;
+    if (direct_dirty == 0xffffffffu) {
+        direct_state_valid = false;
+        last_emitted_index.valid = false;
+    }
     // bbport BB_SKIP_RECTLISTS=1 (measurement only, renders wrongly): rect lists are not drawn.
     static const bool skip_rects = [] {
         const char* env = std::getenv("BB_SKIP_RECTLISTS");
@@ -1856,12 +1863,19 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, direct_dirty);
 }
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                            bool is_indexed, u32 index_offset) {
+                            bool is_indexed, u32 index_offset, u32 direct_dirty) {
     BB_SECTION(DrawRecord);
+    if (direct_dirty != 0u) {
+        pending_direct_dirty |= direct_dirty;
+        if (direct_dirty == 0xffffffffu) {
+            direct_state_valid = false;
+            last_emitted_index.valid = false;
+        }
+    }
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("draw", device.CurrentTick(),
@@ -2031,8 +2045,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         EmitIndexBuffer();
     }
 
+    const bool flushed_barrier = needs_barrier;
     if (needs_barrier) {
         runtime.FlushBarriers();
+        direct_state_valid = false;
+        last_emitted_index.valid = false;
     }
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -2135,7 +2152,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed && !fixed_quad);
+    const u32 dyn_dirty = (!direct_state_valid || flushed_barrier || fixed_quad ||
+                           rect_triangles || quad_triangles)
+                              ? 0xffffffffu
+                              : pending_direct_dirty;
+    UpdateDynamicState(pipeline, is_indexed && !fixed_quad, dyn_dirty);
+    pending_direct_dirty = 0;
+    direct_state_valid = true;
     CommitTakenClears();
     MarkPass(pipeline, state);
     recorder.BeginPass(state);
@@ -2232,6 +2255,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                     const IndirectDraw& indirect) {
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("draw_indirect", device.CurrentTick(),
@@ -2279,6 +2305,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     if (needs_barrier) {
         runtime.FlushBarriers();
+        direct_state_valid = false;
+        last_emitted_index.valid = false;
     }
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -2292,7 +2320,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    UpdateDynamicState(pipeline, is_indexed, 0xffffffffu);
     CommitTakenClears();
     MarkPass(pipeline, state);
     recorder.BeginPass(state);
@@ -2364,6 +2392,9 @@ void Rasterizer::DispatchDirect() {
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     BB_SECTION(DispatchRecord);
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch", device.CurrentTick(),
@@ -2458,6 +2489,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 
 void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr address,
                                         u32 size) {
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch_indirect", device.CurrentTick(),
@@ -2526,6 +2560,9 @@ u64 Rasterizer::Flush() {
     BB_SECTION(Flush);
     DrainDrawPipe();
     PublishSignals(); // the recording thread's (it is idle here, or this is it)
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                         std::memory_order_relaxed);
     const u64 current_tick = device.CurrentTick();
@@ -2537,6 +2574,9 @@ u64 Rasterizer::Flush() {
 void Rasterizer::Finish() {
     DrainDrawPipe();
     PublishSignals();
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     recorder.Finish();
 }
 
@@ -3153,6 +3193,12 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
+    const u32 type = static_cast<u32>(index_bind.type);
+    if (last_emitted_index.valid && last_emitted_index.buffer == index_bind.buffer &&
+        last_emitted_index.offset == index_bind.offset && last_emitted_index.type == type) {
+        return;
+    }
+    last_emitted_index = {index_bind.buffer, index_bind.offset, type, true};
     recorder.BindIndexBuffer(index_bind.buffer, index_bind.offset, index_bind.type);
 }
 
@@ -4420,25 +4466,35 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     // 1 <= count <= TextureSet::MaxImages, !is_written, and mip_fallback_mode == None.
     const u32 count = static_cast<u32>(stage.images.size());
     ASSERT(sharps && hashes && count > 0 && count <= TextureSet::MaxImages);
-    u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64), reinterpret_cast<u64>(&stage));
-    key |= 1; // 0 marks an empty slot
-    auto& set = texture_sets[key % texture_sets.size()];
-    slot = &set;
     const u64 generation = texture_cache.RegistryGeneration();
-    const bool match = set.key == key && set.stage == &stage && set.count == count &&
-                       set.generation == generation &&
-                       set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count, hashes);
+    const u64 scene_generation = scene_targets->Generation();
+    TextureSet* set_ptr = last_texture_set;
+    bool match = set_ptr && set_ptr->key != 0 && set_ptr->stage == &stage &&
+                 set_ptr->count == count && set_ptr->generation == generation &&
+                 set_ptr->scene_generation == scene_generation &&
+                 std::equal(set_ptr->hashes.begin(), set_ptr->hashes.begin() + count, hashes);
     if (!match) {
-        ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
-        ++texture_set_misses;
-        set.key = key;
-        set.stage = &stage;
-        set.count = 0;
-        set.generation = ~0ull;
-        std::copy_n(hashes, count, set.hashes.begin());
-        return false;
+        u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64), reinterpret_cast<u64>(&stage));
+        key |= 1; // 0 marks an empty slot
+        set_ptr = &texture_sets[key % texture_sets.size()];
+        match = set_ptr->key == key && set_ptr->stage == &stage && set_ptr->count == count &&
+                set_ptr->generation == generation &&
+                set_ptr->scene_generation == scene_generation &&
+                std::equal(set_ptr->hashes.begin(), set_ptr->hashes.begin() + count, hashes);
+        if (!match) {
+            ++texture_set_why[set_ptr->key != key ? 0 : set_ptr->generation != generation ? 1 : 3];
+            ++texture_set_misses;
+            set_ptr->key = key;
+            set_ptr->stage = &stage;
+            set_ptr->count = 0;
+            set_ptr->generation = ~0ull;
+            std::copy_n(hashes, count, set_ptr->hashes.begin());
+            slot = set_ptr;
+            return false;
+        }
     }
+    TextureSet& set = *set_ptr;
+    slot = &set;
     // Every image still has the backing its view belongs to and needs no refresh.
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
@@ -4464,7 +4520,9 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         }
     }
     ++texture_set_hits;
+    last_texture_set = &set;
     slot = nullptr;
+    runtime.BeforeImageAccess();
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
@@ -4482,6 +4540,11 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
                 {.view = entry.view,
                  .layout = scene_targets->PrepareSampleLayout(image, entry.range.base.level)});
             ++proxy_samples;
+            continue;
+        }
+        u32 ready_layout = 0;
+        if (static_cast<const Runtime&>(runtime).IsSampledReady(image, ready_layout)) {
+            image_infos.push_back({.view = entry.view, .layout = ready_layout});
             continue;
         }
         barrier |= runtime.Transit(&image, ImageAccess::Sampled, entry.range);
@@ -4538,6 +4601,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         ++begin_memo_misses;
     }
     begin_memo.valid = false;
+    direct_state_valid = false;
+    pending_direct_dirty = 0xffffffffu;
+    last_emitted_index.valid = false;
     RenderState state = BeginRenderingFull(pipeline);
     if (memo_on && !attachment_feedback_loop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
@@ -5217,13 +5283,40 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
+                                    const u32 direct_dirty) {
     BB_SECTION(UpdateDynamicState);
-    UpdateViewportScissorState();
-    UpdateDepthStencilState();
-    UpdatePrimitiveState(pipeline, is_indexed);
-    UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
+    namespace D = BbRenderBoundaryCore::DirectDirty;
+    constexpr u32 kVpScissorMask = D::Viewport | D::Scissor | D::Rast | D::RtDt;
+    constexpr u32 kDsMask = D::DepthStencil | D::DepthBounds | D::StencilRef | D::Rast | D::RtDt;
+    constexpr u32 kPrimMask = D::Ia | D::Rast | D::Prog;
+    constexpr u32 kRastMask = D::Rast | D::RtDt;
+    constexpr u32 kBlendMask = D::Blend | D::BlendColor | D::Prog;
+
+    const bool force = direct_dirty == 0xffffffffu || !direct_state_valid;
+    const bool pipeline_changed = pipeline != last_dyn_pipeline;
+    if (force || (direct_dirty & kVpScissorMask) || draw_jitter != last_viewport_jitter ||
+        target_scale != last_target_scale) {
+        UpdateViewportScissorState();
+        last_viewport_jitter = draw_jitter;
+        last_target_scale = target_scale;
+    }
+    if (force || (direct_dirty & kDsMask) || pipeline_changed) {
+        UpdateDepthStencilState();
+    }
+    if (force || (direct_dirty & kPrimMask) || pipeline_changed || is_indexed != last_dyn_indexed) {
+        UpdatePrimitiveState(pipeline, is_indexed);
+        last_dyn_indexed = is_indexed;
+    }
+    if (force || (direct_dirty & kRastMask)) {
+        UpdateRasterizationState();
+    }
+    if (force || (direct_dirty & kBlendMask) || pipeline_changed ||
+        attachment_feedback_loop != last_feedback_loop) {
+        UpdateColorBlendingState(pipeline);
+        last_feedback_loop = attachment_feedback_loop;
+    }
+    last_dyn_pipeline = pipeline;
 
     recorder.CommitDrawState();
 }

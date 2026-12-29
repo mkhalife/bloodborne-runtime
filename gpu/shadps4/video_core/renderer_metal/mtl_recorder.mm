@@ -86,25 +86,68 @@ void Apply(MetalFrame::Owned& o, const DrawStateDelta& d) {
         MetalFrame::SetScissors(o, d.scissor_count,
                                 reinterpret_cast<const VkRect2D*>(d.scissors));
     }
-    if (d.bits & B::DepthTest) o.depth_test = d.depth_test != 0;
-    if (d.bits & B::DepthWrite) o.depth_write = d.depth_write != 0;
-    if (d.bits & B::DepthCompare) o.depth_compare = static_cast<VkCompareOp>(d.depth_compare);
-    if (d.bits & B::DepthBiasEnable) o.depth_bias_enable = d.depth_bias_enable != 0;
-    if (d.bits & B::DepthBias) std::copy_n(d.depth_bias, 3, o.depth_bias);
-    if (d.bits & B::StencilTest) o.stencil_test = d.stencil_test != 0;
-    if (d.bits & B::FrontOps) SetFace(o.front, d.front_ops);
-    if (d.bits & B::BackOps) SetFace(o.back, d.back_ops);
-    if (d.bits & B::FrontReference) o.front.reference = d.front_reference;
-    if (d.bits & B::BackReference) o.back.reference = d.back_reference;
-    if (d.bits & B::FrontWriteMask) o.front.write_mask = d.front_write_mask;
-    if (d.bits & B::BackWriteMask) o.back.write_mask = d.back_write_mask;
-    if (d.bits & B::FrontCompareMask) o.front.compare_mask = d.front_compare_mask;
-    if (d.bits & B::BackCompareMask) o.back.compare_mask = d.back_compare_mask;
+    if (d.bits & B::DepthTest) {
+        o.depth_test = d.depth_test != 0;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::DepthWrite) {
+        o.depth_write = d.depth_write != 0;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::DepthCompare) {
+        o.depth_compare = static_cast<VkCompareOp>(d.depth_compare);
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::DepthBiasEnable) {
+        o.depth_bias_enable = d.depth_bias_enable != 0;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::DepthBias) {
+        std::copy_n(d.depth_bias, 3, o.depth_bias);
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::StencilTest) {
+        o.stencil_test = d.stencil_test != 0;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::FrontOps) {
+        SetFace(o.front, d.front_ops);
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::BackOps) {
+        SetFace(o.back, d.back_ops);
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::FrontReference) {
+        o.front.reference = d.front_reference;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::BackReference) {
+        o.back.reference = d.back_reference;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::FrontWriteMask) {
+        o.front.write_mask = d.front_write_mask;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::BackWriteMask) {
+        o.back.write_mask = d.back_write_mask;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::FrontCompareMask) {
+        o.front.compare_mask = d.front_compare_mask;
+        o.ds_dirty = true;
+    }
+    if (d.bits & B::BackCompareMask) {
+        o.back.compare_mask = d.back_compare_mask;
+        o.ds_dirty = true;
+    }
     if (d.bits & B::RasterizerDiscard) o.rasterizer_discard = d.rasterizer_discard != 0;
     if (d.bits & B::CullMode) o.cull_mode = static_cast<VkCullModeFlags>(d.cull_mode);
     if (d.bits & B::FrontFace) o.front_face = static_cast<VkFrontFace>(d.front_face);
     if (d.bits & B::BlendConstants) {
         std::copy_n(d.blend_constants.data(), 4, o.blend_constants);
+        o.ds_dirty = true;
     }
 }
 
@@ -459,15 +502,19 @@ struct DeferPass {
         o.last_scissor_empty = false;
         o.cache.vs_push_dirty = true;
         o.cache.fs_push_dirty = true;
+        o.stage_bindings_dirty |= 0x3u;
+        o.ds_dirty = true;
+        o.vb_dirty = true;
     }
 };
 
+constexpr size_t kDeferFreeListCap = 4;
 std::mutex g_defer_mu;
 std::unordered_map<MetalFrame::Owned*, DeferPass> g_defer_map;
-std::atomic<u32> g_active_defers{0};
+std::vector<DeferPass> g_defer_free_list;
 
 DeferPass* FindDefer(MetalFrame::Owned& o) {
-    if (g_active_defers.load(std::memory_order_relaxed) == 0) {
+    if (!o.defer_active) {
         return nullptr;
     }
     std::scoped_lock lk{g_defer_mu};
@@ -480,14 +527,22 @@ void BeginDefer(MetalFrame::Owned& o) {
         return;
     }
     std::scoped_lock lk{g_defer_mu};
-    DeferPass& d = g_defer_map[&o];
-    const bool was_active = d.active;
+    auto it = g_defer_map.find(&o);
+    if (it == g_defer_map.end()) {
+        if (!g_defer_free_list.empty()) {
+            DeferPass pooled = std::move(g_defer_free_list.back());
+            g_defer_free_list.pop_back();
+            it = g_defer_map.emplace(&o, std::move(pooled)).first;
+        } else {
+            it = g_defer_map.emplace(&o, DeferPass{}).first;
+        }
+        o.defer_entry_present = true;
+    }
+    DeferPass& d = it->second;
     d.Clear();
     d.active = true;
     d.blocked = false;
-    if (!was_active) {
-        g_active_defers.fetch_add(1, std::memory_order_relaxed);
-    }
+    o.defer_active = true;
     d.CaptureStart(o);
     ++g_hoist_stats.passes_deferred;
 }
@@ -495,7 +550,7 @@ void BeginDefer(MetalFrame::Owned& o) {
 enum class FlushReason : u8 { EndPass, Barrier, Dispatch, Transfer, Indirect, Geometry, Other };
 
 void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of_pass) {
-    if (g_active_defers.load(std::memory_order_relaxed) == 0) {
+    if (!o.defer_active) {
         return;
     }
     DeferPass local;
@@ -503,6 +558,7 @@ void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of
         std::scoped_lock lk{g_defer_mu};
         auto it = g_defer_map.find(&o);
         if (it == g_defer_map.end()) {
+            o.defer_active = false;
             return;
         }
         DeferPass& d = it->second;
@@ -510,10 +566,11 @@ void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of
             d.blocked = true;
         }
         if (!d.active) {
+            o.defer_active = false;
             return;
         }
         d.active = false;
-        g_active_defers.fetch_sub(1, std::memory_order_relaxed);
+        o.defer_active = false;
         // Swap out vectors so replay never holds g_defer_mu and keeps capacity.
         local = std::move(d);
         d.Clear();
@@ -543,6 +600,9 @@ void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of
                 o.last_graphics_handle = sp.handle;
                 o.last_graphics_gen = sp.gen;
                 o.graphics_bound = true;
+                o.stage_bindings_dirty |= 0x3u;
+                o.ds_dirty = true;
+                o.vb_dirty = true;
                 break;
             }
             case DeferPass::OpKind::PushConstants: {
@@ -554,12 +614,14 @@ void FlushDeferImpl(MetalFrame::Owned& o, FlushReason reason, bool block_rest_of
                     auto& dw = local.desc_writes[op.a + i];
                     o.graphics_bindings[dw.first].elements = std::move(dw.second);
                 }
+                o.stage_bindings_dirty |= 0x3u;
                 break;
             }
             case DeferPass::OpKind::BindVertexBuffers: {
                 for (u32 i = 0; i < op.b && op.a + i < o.vertex_buffers.size(); ++i) {
                     o.vertex_buffers[op.a + i] = std::move(local.vbs[op.c + i]);
                 }
+                o.vb_dirty = true;
                 break;
             }
             case DeferPass::OpKind::BindIndexBuffer: {
@@ -1253,10 +1315,18 @@ void FlushHoistedPass(Owned& o) {
     Metal::FlushDeferImpl(o, Metal::FlushReason::Other, true);
 }
 void ReleaseOwnedDefer(Owned& o) {
+    o.defer_active = false;
+    if (!o.defer_entry_present) {
+        return;
+    }
+    o.defer_entry_present = false;
     std::scoped_lock lk{Metal::g_defer_mu};
     if (auto it = Metal::g_defer_map.find(&o); it != Metal::g_defer_map.end()) {
-        if (it->second.active) {
-            Metal::g_active_defers.fetch_sub(1, std::memory_order_release);
+        if (Metal::g_defer_free_list.size() < Metal::kDeferFreeListCap) {
+            it->second.active = false;
+            it->second.blocked = false;
+            it->second.Clear();
+            Metal::g_defer_free_list.push_back(std::move(it->second));
         }
         Metal::g_defer_map.erase(it);
     }

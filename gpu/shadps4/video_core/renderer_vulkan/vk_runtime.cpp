@@ -1551,6 +1551,27 @@ u32 Runtime::BindingLayout(const VideoCore::Image& image) const {
     return static_cast<u32>(ImageStateOf(*image.backing).state.layout);
 }
 
+bool Runtime::IsSampledReady(const VideoCore::Image& image, u32& out_layout) const {
+    if (image.pending_clear || image.binding.is_target || image.binding.needs_rebind ||
+        image.scene_proxy) {
+        return false;
+    }
+    const auto state = ImageAccessState(VideoCore::Backend::ImageAccess::Sampled,
+                                        image.info.props.is_depth, image.info.props.has_stencil,
+                                        instance.IsAttachmentFeedbackLoopLayoutSupported());
+    const ImageState& image_state = ImageStateOf(*image.backing);
+    constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
+                                 vk::AccessFlagBits2::eShaderWrite |
+                                 vk::AccessFlagBits2::eMemoryWrite;
+    if (image_state.subresource_states.empty() && image_state.state.layout == state.layout &&
+        image_state.state.access_mask == state.access_mask &&
+        !(image_state.state.access_mask & write_flags)) {
+        out_layout = static_cast<u32>(state.layout);
+        return true;
+    }
+    return false;
+}
+
 void Runtime::FlushBarriers() {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
