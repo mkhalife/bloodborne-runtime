@@ -358,6 +358,18 @@ if (BUILD_TESTING)
         target_include_directories(skel-native-test PRIVATE src bbcpu/src)
         target_link_libraries(skel-native-test PRIVATE m)
         list(APPEND BB_TESTS skel-native-test)
+
+        add_executable(havok-native-test EXCLUDE_FROM_ALL
+            tests/test_havok_native.cpp src/runtime_havok_native.c)
+        target_compile_definitions(havok-native-test PRIVATE
+            BB_HAVE_BBCPU BB_HAVOK_NATIVE_TEST_EXPORTS)
+        target_compile_options(havok-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(havok-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(havok-native-test PRIVATE m)
+        list(APPEND BB_TESTS havok-native-test)
     endif()
     if (APPLE AND BB_ARCH STREQUAL "arm64")
         add_executable(native-rc-test EXCLUDE_FROM_ALL tests/test_native_rc.c)

@@ -1,14 +1,20 @@
 /* Native ARM64/NEON replacements for pure-leaf Havok Cloth & Math functions:
  *
  *   0x43d4d0 (0x0ee B,  238 B): hk::QsTransform::toMatrix (quaternion+scale+pos -> 4x4 col-major)
+ *   0x6db9e0 (0x106 B,  262 B): hk::Quaternion::unpack40 (40-bit packed quat -> float4)
  *   0x7384f0 (0x1e2 B,  482 B): "TtSolve Bend Stiffness"  (dihedral bend constraint inner loop)
  *   0x7422b0 (0x149 B,  329 B): "TtSolve Links"           (stretch link distance constraint solver)
  *   0x7464d0 (0x19f B,  415 B): "TtSolve Bend Links"      (bend/stretch range link constraint solver)
+ *   0x76b150 (0x9f3 B, 2547 B): "TtMesh Mesh Deform"      (cloth mesh deform + triangle frames)
  *   0x76f040 (0xb42 B, 2882 B): "TtUpdate Sim Normals"    (accumulate triangle normals + normalize)
+ *   0x2575d60 (0x289 B, 649 B): "TtBuild Triangle Transforms" (mode 0, safe rsqrt normalize)
+ *   0x2575ff0 (0x280 B, 640 B): "TtBuild Triangle Transforms" (mode 2, rcp normalize)
+ *   0x2576270 (0x262 B, 610 B): "TtBuild Triangle Transforms" (default mode, unnormalized)
  *
- * All five are zero-call (or pure-inlined math) functions dominated by tight SSE vector math
- * across bb:GameMain and HavokWorker threads. Replacing them with native NEON C removes recompiled
- * flag/dispatch overhead and registers both bbcpu_set_native and bbcpu_set_native_rc +
+ * All ten are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * its local frame-buffer allocation and triangle-frame builders) dominated by tight SSE vector
+ * math across bb:GameMain and HavokWorker threads. Replacing them with native NEON C removes
+ * recompiled flag/dispatch overhead and registers both bbcpu_set_native and bbcpu_set_native_rc +
  * bbcpu_recomp_exclude.
  *
  * Floating-point semantics match bbcpu exactly:
@@ -49,6 +55,9 @@ enum {
     QS_TRANSFORM_TO_MATRIX_OFFSET = 0x43d4d0u,
     QS_TRANSFORM_TO_MATRIX_SIZE = 0xeeu,
 
+    QUAT_UNPACK40_OFFSET = 0x6db9e0u,
+    QUAT_UNPACK40_SIZE = 0x106u,
+
     SOLVE_BEND_STIFFNESS_OFFSET = 0x7384f0u,
     SOLVE_BEND_STIFFNESS_SIZE = 0x1e2u,
 
@@ -58,8 +67,20 @@ enum {
     SOLVE_BEND_LINKS_OFFSET = 0x7464d0u,
     SOLVE_BEND_LINKS_SIZE = 0x19fu,
 
+    MESH_DEFORM_OFFSET = 0x76b150u,
+    MESH_DEFORM_SIZE = 0x9f3u,
+
     UPDATE_SIM_NORMALS_OFFSET = 0x76f040u,
     UPDATE_SIM_NORMALS_SIZE = 0xb42u,
+
+    BUILD_TRI_XFORM_NORM_OFFSET = 0x2575d60u,
+    BUILD_TRI_XFORM_NORM_SIZE = 0x289u,
+
+    BUILD_TRI_XFORM_RCP_OFFSET = 0x2575ff0u,
+    BUILD_TRI_XFORM_RCP_SIZE = 0x280u,
+
+    BUILD_TRI_XFORM_RAW_OFFSET = 0x2576270u,
+    BUILD_TRI_XFORM_RAW_SIZE = 0x262u,
 
     /* Game data/string addresses used by Havok's optional hkMonitorStream timer ring. */
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
@@ -67,6 +88,9 @@ enum {
     STR_SOLVE_LINKS_END = 0x47b1ceeu,
     STR_SOLVE_BEND_BEGIN = 0x47b1e70u,
     STR_SOLVE_BEND_END = 0x47b1e83u,
+    STR_MESH_DEFORM_BEGIN = 0x47b2f61u,
+    STR_MESH_DEFORM_END = 0x47b2f74u,
+    STR_BUILD_TRI_XFORM_BEGIN = 0x47b2f77u,
     STR_UPDATE_NORMALS_BEGIN = 0x47b31e4u,
     STR_UPDATE_NORMALS_END = 0x47b317fu,
 
@@ -79,13 +103,22 @@ enum {
 /* Raw eboot.bin hashes and post-patch_fs_loads (runtime_prepare.c rewrites `mov rax, fs:[0]`
  * 0x64 -> 0x65 before probe.c loads the image) FNV-1a hashes. */
 static const uint64_t QS_TRANSFORM_TO_MATRIX_FNV1A = 0xb10a6cf23b88e197ull;
+static const uint64_t QUAT_UNPACK40_FNV1A = 0xf1747ebddd3515eaull;
 static const uint64_t SOLVE_BEND_STIFFNESS_FNV1A = 0x7c250b05c1c45692ull;
 static const uint64_t SOLVE_LINKS_FNV1A_RAW = 0xbfc923c7b176a3ccull;
 static const uint64_t SOLVE_LINKS_FNV1A_PATCHED = 0x37edb96d992b7c8dull;
 static const uint64_t SOLVE_BEND_LINKS_FNV1A_RAW = 0xb19302bd9a78eac2ull;
 static const uint64_t SOLVE_BEND_LINKS_FNV1A_PATCHED = 0x86b67c1b76c2513bull;
+static const uint64_t MESH_DEFORM_FNV1A_RAW = 0xf06b1057ea8f1fbdull;
+static const uint64_t MESH_DEFORM_FNV1A_PATCHED = 0xbea45a03af0b6a5full;
 static const uint64_t UPDATE_SIM_NORMALS_FNV1A_RAW = 0x476e651362ef78c8ull;
 static const uint64_t UPDATE_SIM_NORMALS_FNV1A_PATCHED = 0x0c55f1ae28be25d4ull;
+static const uint64_t BUILD_TRI_XFORM_NORM_FNV1A_RAW = 0x4ee5f940664c4608ull;
+static const uint64_t BUILD_TRI_XFORM_NORM_FNV1A_PATCHED = 0xba2e9b3f41bbada8ull;
+static const uint64_t BUILD_TRI_XFORM_RCP_FNV1A_RAW = 0x862df24e19284b5aull;
+static const uint64_t BUILD_TRI_XFORM_RCP_FNV1A_PATCHED = 0x36e3b36ca3a2b550ull;
+static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_RAW = 0x53b70dc351696193ull;
+static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_PATCHED = 0xef4d4d630b06b079ull;
 
 static uint64_t g_image_base = 0;
 
@@ -122,6 +155,12 @@ static inline uint64_t load_u64(const uint8_t *p) {
     return v;
 }
 
+static inline uint32_t load_u32(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static inline int32_t load_i32(const uint8_t *p) {
     int32_t v = 0;
     memcpy(&v, p, sizeof(v));
@@ -142,6 +181,9 @@ static inline float load_f32(const uint8_t *p) {
 
 static inline void store_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void store_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+#if BB_HAVOK_NEON
+static inline void store_f32(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
+#endif
 
 /* Mirror Havok's hkMonitorStream begin/end entry write (no-op if disabled or full). */
 static inline uint64_t havok_monitor_stream(uint64_t fs_base) {
@@ -696,6 +738,419 @@ static void update_sim_normals_core(const uint8_t *context, uint64_t fs_base) {
     havok_monitor_push(stream, STR_UPDATE_NORMALS_END);
 }
 
+static void quat_unpack40_core(const uint8_t *packed, uint8_t *out) {
+    /* Exact eboot constants:
+     *   0x47a9ec0 = -2047.0f (0xc4ffe000)
+     *   0x47a9ed0 =  0x1.6a372ep-12f (0x39b51b97 = 0.0003454356628935784f)
+     *   0x47a9ee0 =  0x40 (sign bit of missing component at bit 38)
+     *   0x3000000000 (index of missing component at bits 36..37)
+     * Lane 3 before scatter is (2047 + (-2047.0f)) * scale = 0.0f. */
+    const uint64_t raw = load_u64(packed);
+    const uint32_t u0 = (uint32_t)(raw & 0xfffu);
+    const uint32_t u1 = (uint32_t)((raw >> 12) & 0xfffu);
+    const uint32_t u2 = (uint32_t)((raw >> 24) & 0xfffu);
+    const float bias = -2047.0f;
+    const float scale = 0x1.6a372ep-12f;
+
+#if BB_HAVOK_NEON
+    const int32x4_t vi = {(int32_t)u0, (int32_t)u1, (int32_t)u2, 0x7ff};
+    const float32x4_t v = vmulq_f32(vaddq_f32(vcvtq_f32_s32(vi), vdupq_n_f32(bias)),
+                                    vdupq_n_f32(scale));
+    const float32x4_t sq = vmulq_f32(v, v);
+    /* Matches vdpps xmm4, xmm0, xmm0, 0xff exact addition order. */
+    const float dot = (vgetq_lane_f32(sq, 0) + vgetq_lane_f32(sq, 1)) +
+                      (vgetq_lane_f32(sq, 2) + vgetq_lane_f32(sq, 3));
+    const float rem = 1.0f - dot;
+    float miss = (rem <= 0.0f) ? 0.0f : (rem * sse_safe_rsqrt(rem));
+    if ((raw & (1ull << 38)) != 0ull) {
+        uint32_t mu = 0;
+        memcpy(&mu, &miss, sizeof(mu));
+        mu ^= 0x80000000u;
+        memcpy(&miss, &mu, sizeof(mu));
+    }
+    const float f0 = vgetq_lane_f32(v, 0);
+    const float f1 = vgetq_lane_f32(v, 1);
+    const float f2 = vgetq_lane_f32(v, 2);
+    float32x4_t res;
+    switch ((uint32_t)((raw >> 32) & 0x30u)) {
+    case 0x00u: res = (float32x4_t){miss, f0, f1, f2}; break;
+    case 0x10u: res = (float32x4_t){f0, miss, f1, f2}; break;
+    case 0x20u: res = (float32x4_t){f0, f1, miss, f2}; break;
+    case 0x30u: res = (float32x4_t){f0, f1, f2, miss}; break;
+    default:    res = v; break;
+    }
+    store_f32x4(out, res);
+#else
+    const float f0 = ((float)(int32_t)u0 + bias) * scale;
+    const float f1 = ((float)(int32_t)u1 + bias) * scale;
+    const float f2 = ((float)(int32_t)u2 + bias) * scale;
+    const float f3 = ((float)0x7ff + bias) * scale;
+    const float dot = (f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3);
+    const float rem = 1.0f - dot;
+    float miss = (rem <= 0.0f) ? 0.0f : (rem * sse_safe_rsqrt(rem));
+    if ((raw & (1ull << 38)) != 0ull) {
+        uint32_t mu = 0;
+        memcpy(&mu, &miss, sizeof(mu));
+        mu ^= 0x80000000u;
+        memcpy(&miss, &mu, sizeof(mu));
+    }
+    float res[4];
+    switch ((uint32_t)((raw >> 32) & 0x30u)) {
+    case 0x00u: res[0] = miss; res[1] = f0;   res[2] = f1;   res[3] = f2;   break;
+    case 0x10u: res[0] = f0;   res[1] = miss; res[2] = f1;   res[3] = f2;   break;
+    case 0x20u: res[0] = f0;   res[1] = f1;   res[2] = miss; res[3] = f2;   break;
+    case 0x30u: res[0] = f0;   res[1] = f1;   res[2] = f2;   res[3] = miss; break;
+    default:    res[0] = f0;   res[1] = f1;   res[2] = f2;   res[3] = f3;   break;
+    }
+    memcpy(out, res, sizeof(res));
+#endif
+}
+
+static void build_tri_xform_core(const uint8_t *deform_data, const uint8_t *sim_mesh,
+                                 const uint8_t *out_arr, int mode, uint64_t fs_base) {
+    const uint64_t stream = havok_monitor_stream(fs_base);
+    havok_monitor_push(stream, STR_BUILD_TRI_XFORM_BEGIN);
+
+    const uint32_t num_sel = load_u32(deform_data + 0x28);
+    const uint8_t *positions = (const uint8_t *)(uintptr_t)load_u64(sim_mesh + 0x10);
+    const uint8_t *tris = (const uint8_t *)(uintptr_t)load_u64(sim_mesh + 0x28);
+    const uint8_t *sel = num_sel ? (const uint8_t *)(uintptr_t)load_u64(deform_data + 0x20) : NULL;
+    const uint32_t count = num_sel ? num_sel : load_u32(sim_mesh + 0x30);
+    uint8_t *out_frames = (uint8_t *)(uintptr_t)load_u64(out_arr);
+
+    /* Exact eboot constant (0x2bd5250 + 0x130): 0x3eaaaaab = 0.3333333432674408f. */
+    const float one_third = 0x1.555556p-2f;
+
+#if BB_HAVOK_NEON
+    const float32x4_t v_third = vdupq_n_f32(one_third);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t tri_idx = sel ? (uint32_t)load_u16(sel + (size_t)i * 2u) : i;
+        const uint8_t *tri = tris + (size_t)tri_idx * 6u;
+        const float32x4_t v0 = load_f32x4(positions + ((size_t)load_u16(tri + 0) << 4));
+        const float32x4_t v1 = load_f32x4(positions + ((size_t)load_u16(tri + 2) << 4));
+        const float32x4_t v2 = load_f32x4(positions + ((size_t)load_u16(tri + 4) << 4));
+
+        const float32x4_t center = vmulq_f32(vaddq_f32(vaddq_f32(v0, v1), v2), v_third);
+        const float32x4_t e0 = vsubq_f32(v0, center);
+        const float32x4_t e1 = vsubq_f32(v1, center);
+        float32x4_t n = neon_cross_yzxw(e0, e1);
+
+        if (mode == 0) {
+            const float32x4_t d = neon_dot3_bcast(n);
+            n = vmulq_f32(n, neon_safe_rsqrt_scalar_bcast(vgetq_lane_f32(d, 0)));
+        } else if (mode == 2) {
+            const float32x4_t d = neon_dot3_bcast(n);
+            n = vmulq_f32(vdupq_n_f32(1.0f / vgetq_lane_f32(d, 0)), n);
+        }
+
+        uint8_t *dst = out_frames + (size_t)i * 64u;
+        store_f32x4(dst + 0x00, vsetq_lane_f32(0.0f, e0, 3));
+        store_f32x4(dst + 0x10, vsetq_lane_f32(0.0f, e1, 3));
+        store_f32x4(dst + 0x20, vsetq_lane_f32(0.0f, n, 3));
+        store_f32x4(dst + 0x30, vsetq_lane_f32(1.0f, center, 3));
+    }
+#else
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t tri_idx = sel ? (uint32_t)load_u16(sel + (size_t)i * 2u) : i;
+        const uint8_t *tri = tris + (size_t)tri_idx * 6u;
+        float v0[4], v1[4], v2[4], center[4], e0[4], e1[4], n[4];
+        memcpy(v0, positions + ((size_t)load_u16(tri + 0) << 4), sizeof(v0));
+        memcpy(v1, positions + ((size_t)load_u16(tri + 2) << 4), sizeof(v1));
+        memcpy(v2, positions + ((size_t)load_u16(tri + 4) << 4), sizeof(v2));
+        for (int k = 0; k < 4; ++k) {
+            center[k] = ((v0[k] + v1[k]) + v2[k]) * one_third;
+            e0[k] = v0[k] - center[k];
+            e1[k] = v1[k] - center[k];
+        }
+        n[0] = e0[1] * e1[2] - e0[2] * e1[1];
+        n[1] = e0[2] * e1[0] - e0[0] * e1[2];
+        n[2] = e0[0] * e1[1] - e0[1] * e1[0];
+        n[3] = e0[3] * e1[3] - e0[3] * e1[3];
+
+        if (mode == 0) {
+            const float inv = sse_safe_rsqrt(sse_dot3(n[0], n[1], n[2]));
+            for (int k = 0; k < 4; ++k) n[k] = n[k] * inv;
+        } else if (mode == 2) {
+            const float inv = 1.0f / sse_dot3(n[0], n[1], n[2]);
+            for (int k = 0; k < 4; ++k) n[k] = inv * n[k];
+        }
+
+        uint8_t *dst = out_frames + (size_t)i * 64u;
+        e0[3] = 0.0f;
+        e1[3] = 0.0f;
+        n[3] = 0.0f;
+        center[3] = 1.0f;
+        memcpy(dst + 0x00, e0, sizeof(e0));
+        memcpy(dst + 0x10, e1, sizeof(e1));
+        memcpy(dst + 0x20, n, sizeof(n));
+        memcpy(dst + 0x30, center, sizeof(center));
+    }
+#endif
+
+    havok_monitor_push(stream, STR_MESH_DEFORM_END);
+}
+
+static void mesh_deform_core(const uint8_t *deform_data, const uint8_t *sim_mesh,
+                             const uint8_t *out_bufs, uint64_t fs_base) {
+    const uint64_t stream = havok_monitor_stream(fs_base);
+    havok_monitor_push(stream, STR_MESH_DEFORM_BEGIN);
+
+    const uint32_t num_tris = load_u32(sim_mesh + 0x30);
+    if (num_tris == 0u) return;
+
+    const uint32_t num_sel = load_u32(deform_data + 0x28);
+    const uint32_t count = num_sel ? num_sel : num_tris;
+    const uint16_t first_vert = load_u16(deform_data + 0x58);
+    const uint16_t last_vert = load_u16(deform_data + 0x5a);
+    const int32_t num_verts = (int32_t)last_vert - (int32_t)first_vert + 1;
+    const int mode = (int)load_u32(deform_data + 0x5c);
+
+    enum { STACK_FRAME_CAP = 256u };
+    uint8_t stack_buf[STACK_FRAME_CAP * 64u + 15u];
+    uint8_t *heap_raw = NULL;
+    uint8_t *frames = NULL;
+    if (count <= STACK_FRAME_CAP) {
+        frames = (uint8_t *)(((uintptr_t)stack_buf + 15u) & ~(uintptr_t)15u);
+    } else {
+        if ((size_t)count > (SIZE_MAX - 15u) / 64u) {
+            havok_monitor_push(stream, STR_MESH_DEFORM_END);
+            return;
+        }
+        const size_t bytes = (size_t)count * 64u;
+        heap_raw = (uint8_t *)malloc(bytes + 15u);
+        if (!heap_raw) {
+            havok_monitor_push(stream, STR_MESH_DEFORM_END);
+            return;
+        }
+        frames = (uint8_t *)(((uintptr_t)heap_raw + 15u) & ~(uintptr_t)15u);
+    }
+
+    const uint64_t frames_ptr = (uint64_t)(uintptr_t)frames;
+    build_tri_xform_core(deform_data, sim_mesh, (const uint8_t *)&frames_ptr, mode, fs_base);
+
+    const uint8_t *transforms = (const uint8_t *)(uintptr_t)load_u64(deform_data + 0x30);
+    const uint8_t *start_indices = (const uint8_t *)(uintptr_t)load_u64(deform_data + 0x40);
+    const uint32_t pos_stride = (uint32_t)out_bufs[0x1c];
+    const uint32_t nrm_stride = (uint32_t)out_bufs[0x44];
+    uint8_t *pos_out = (uint8_t *)(uintptr_t)load_u64(out_bufs + 0x10) +
+                       (size_t)pos_stride * (size_t)first_vert;
+    uint8_t *nrm_out = (uint8_t *)(uintptr_t)load_u64(out_bufs + 0x38) +
+                       (size_t)nrm_stride * (size_t)first_vert;
+    const uint32_t pos_aligned = load_u32(out_bufs + 0x20) & 1u;
+    const uint32_t nrm_aligned = (uint32_t)out_bufs[0x48] & 1u;
+    const uint8_t has_normals = deform_data[0x60];
+
+#if BB_HAVOK_NEON
+    const float32x4_t a0 = load_f32x4(sim_mesh + 0x80);
+    const float32x4_t a1 = load_f32x4(sim_mesh + 0x90);
+    const float32x4_t a2 = load_f32x4(sim_mesh + 0xa0);
+    const float32x4_t a3 = load_f32x4(sim_mesh + 0xb0);
+    const float32x4_t b0 = load_f32x4(out_bufs + 0xc0);
+    const float32x4_t b1 = load_f32x4(out_bufs + 0xd0);
+    const float32x4_t b2 = load_f32x4(out_bufs + 0xe0);
+    const float32x4_t b3 = load_f32x4(out_bufs + 0xf0);
+
+    const float32x4_t m0 = vaddq_f32(
+        vaddq_f32(vmulq_laneq_f32(b0, a0, 0), vmulq_laneq_f32(b1, a0, 1)),
+        vmulq_laneq_f32(b2, a0, 2));
+    const float32x4_t m1 = vaddq_f32(
+        vmulq_laneq_f32(b2, a1, 2),
+        vaddq_f32(vmulq_laneq_f32(b0, a1, 0), vmulq_laneq_f32(b1, a1, 1)));
+    const float32x4_t m2 = vaddq_f32(
+        vmulq_laneq_f32(b2, a2, 2),
+        vaddq_f32(vmulq_laneq_f32(b0, a2, 0), vmulq_laneq_f32(b1, a2, 1)));
+    const float32x4_t m3 = vaddq_f32(
+        vmulq_laneq_f32(b2, a3, 2),
+        vaddq_f32(vmulq_laneq_f32(b1, a3, 1), vaddq_f32(vmulq_laneq_f32(b0, a3, 0), b3)));
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *fp = frames + (size_t)i * 64u;
+        const float32x4_t c0 = load_f32x4(fp + 0x00);
+        const float32x4_t c1 = load_f32x4(fp + 0x10);
+        const float32x4_t c2 = load_f32x4(fp + 0x20);
+        const float32x4_t c3 = load_f32x4(fp + 0x30);
+
+        const float32x4_t r0 = vaddq_f32(
+            vmulq_laneq_f32(m2, c0, 2),
+            vaddq_f32(vmulq_laneq_f32(m0, c0, 0), vmulq_laneq_f32(m1, c0, 1)));
+        const float32x4_t r1 = vaddq_f32(
+            vmulq_laneq_f32(m2, c1, 2),
+            vaddq_f32(vmulq_laneq_f32(m0, c1, 0), vmulq_laneq_f32(m1, c1, 1)));
+        const float32x4_t r2 = vaddq_f32(
+            vmulq_laneq_f32(m2, c2, 2),
+            vaddq_f32(vmulq_laneq_f32(m0, c2, 0), vmulq_laneq_f32(m1, c2, 1)));
+        const float32x4_t r3 = vaddq_f32(
+            vmulq_laneq_f32(m2, c3, 2),
+            vaddq_f32(vmulq_laneq_f32(m1, c3, 1), vaddq_f32(m3, vmulq_laneq_f32(m0, c3, 0))));
+
+        store_f32x4(fp + 0x00, r0);
+        store_f32x4(fp + 0x10, r1);
+        store_f32x4(fp + 0x20, r2);
+        store_f32x4(fp + 0x30, r3);
+    }
+
+    if (num_verts > 0) {
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        if (has_normals) {
+            const int aligned_both = (pos_aligned && nrm_aligned);
+            for (int32_t v = 0; v < num_verts; ++v) {
+                const uint16_t s0 = load_u16(start_indices + (size_t)v * 2u);
+                const uint16_t s1 = load_u16(start_indices + (size_t)v * 2u + 2u);
+                if ((int32_t)s1 - (int32_t)s0 > 0) {
+                    float32x4_t acc_p = v_zero;
+                    float32x4_t acc_n = v_zero;
+                    const uint8_t *rec = transforms + (size_t)s0 * 0x30u;
+                    for (uint32_t k = s0; k < s1; ++k, rec += 0x30u) {
+                        const uint8_t *fp = frames + ((size_t)load_u16(rec + 0x20) << 6);
+                        const float32x4_t lp = load_f32x4(rec + 0x00);
+                        const float32x4_t ln = load_f32x4(rec + 0x10);
+                        const float32x4_t tc0 = load_f32x4(fp + 0x00);
+                        const float32x4_t tc1 = load_f32x4(fp + 0x10);
+                        const float32x4_t tc2 = load_f32x4(fp + 0x20);
+                        const float32x4_t tc3 = load_f32x4(fp + 0x30);
+                        const float32x4_t w = vdupq_n_f32(load_f32(rec + 0x24));
+
+                        const float32x4_t tp = vaddq_f32(
+                            vaddq_f32(vaddq_f32(vmulq_laneq_f32(tc0, lp, 0), tc3),
+                                      vmulq_laneq_f32(tc1, lp, 1)),
+                            vmulq_laneq_f32(tc2, lp, 2));
+                        const float32x4_t tn = vaddq_f32(
+                            vmulq_laneq_f32(tc2, ln, 2),
+                            vaddq_f32(vmulq_laneq_f32(tc0, ln, 0), vmulq_laneq_f32(tc1, ln, 1)));
+
+                        acc_p = vaddq_f32(acc_p, vmulq_f32(tp, w));
+                        acc_n = vaddq_f32(acc_n, vmulq_f32(w, tn));
+                    }
+                    const float32x4_t d = neon_dot3_bcast(acc_n);
+                    const float32x4_t out_n =
+                        vmulq_f32(acc_n, neon_safe_rsqrt_scalar_bcast(vgetq_lane_f32(d, 0)));
+                    if (aligned_both) {
+                        store_f32x4(pos_out, acc_p);
+                        store_f32x4(nrm_out, out_n);
+                    } else {
+                        store_f32(pos_out + 0x0, vgetq_lane_f32(acc_p, 0));
+                        store_f32(pos_out + 0x4, vgetq_lane_f32(acc_p, 1));
+                        store_f32(pos_out + 0x8, vgetq_lane_f32(acc_p, 2));
+                        store_f32(nrm_out + 0x0, vgetq_lane_f32(out_n, 0));
+                        store_f32(nrm_out + 0x4, vgetq_lane_f32(out_n, 1));
+                        store_f32(nrm_out + 0x8, vgetq_lane_f32(out_n, 2));
+                    }
+                }
+                pos_out += pos_stride;
+                nrm_out += nrm_stride;
+            }
+        } else {
+            for (int32_t v = 0; v < num_verts; ++v) {
+                const uint16_t s0 = load_u16(start_indices + (size_t)v * 2u);
+                const uint16_t s1 = load_u16(start_indices + (size_t)v * 2u + 2u);
+                if ((int32_t)s1 - (int32_t)s0 > 0) {
+                    float32x4_t acc_p = v_zero;
+                    const uint8_t *rec = transforms + (size_t)s0 * 0x30u;
+                    for (uint32_t k = s0; k < s1; ++k, rec += 0x30u) {
+                        const uint8_t *fp = frames + ((size_t)load_u16(rec + 0x20) << 6);
+                        const float32x4_t lp = load_f32x4(rec + 0x00);
+                        const float32x4_t tc0 = load_f32x4(fp + 0x00);
+                        const float32x4_t tc1 = load_f32x4(fp + 0x10);
+                        const float32x4_t tc2 = load_f32x4(fp + 0x20);
+                        const float32x4_t tc3 = load_f32x4(fp + 0x30);
+                        const float32x4_t w = vdupq_n_f32(load_f32(rec + 0x24));
+
+                        const float32x4_t tp = vaddq_f32(
+                            vaddq_f32(vaddq_f32(vmulq_laneq_f32(tc0, lp, 0), tc3),
+                                      vmulq_laneq_f32(tc1, lp, 1)),
+                            vmulq_laneq_f32(tc2, lp, 2));
+                        acc_p = vaddq_f32(acc_p, vmulq_f32(tp, w));
+                    }
+                    if (pos_aligned) {
+                        store_f32x4(pos_out, acc_p);
+                    } else {
+                        store_f32(pos_out + 0x0, vgetq_lane_f32(acc_p, 0));
+                        store_f32(pos_out + 0x4, vgetq_lane_f32(acc_p, 1));
+                        store_f32(pos_out + 0x8, vgetq_lane_f32(acc_p, 2));
+                    }
+                }
+                pos_out += pos_stride;
+            }
+        }
+    }
+#else
+    float a[4][4], b[4][4], m[4][4];
+    memcpy(a, sim_mesh + 0x80, sizeof(a));
+    memcpy(b, out_bufs + 0xc0, sizeof(b));
+    for (int j = 0; j < 4; ++j) {
+        m[0][j] = (a[0][0] * b[0][j] + a[0][1] * b[1][j]) + a[0][2] * b[2][j];
+        m[1][j] = (b[2][j] * a[1][2]) + (b[0][j] * a[1][0] + b[1][j] * a[1][1]);
+        m[2][j] = (b[2][j] * a[2][2]) + (b[0][j] * a[2][0] + b[1][j] * a[2][1]);
+        m[3][j] = (b[2][j] * a[3][2]) + ((b[1][j] * a[3][1]) + ((b[0][j] * a[3][0]) + b[3][j]));
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *fp = frames + (size_t)i * 64u;
+        float c[4][4], r[4][4];
+        memcpy(c, fp, sizeof(c));
+        for (int j = 0; j < 4; ++j) {
+            r[0][j] = (m[2][j] * c[0][2]) + (m[0][j] * c[0][0] + m[1][j] * c[0][1]);
+            r[1][j] = (m[2][j] * c[1][2]) + (m[0][j] * c[1][0] + m[1][j] * c[1][1]);
+            r[2][j] = (m[2][j] * c[2][2]) + (m[0][j] * c[2][0] + m[1][j] * c[2][1]);
+            r[3][j] = (m[2][j] * c[3][2]) + ((m[1][j] * c[3][1]) + (m[3][j] + m[0][j] * c[3][0]));
+        }
+        memcpy(fp, r, sizeof(r));
+    }
+
+    if (num_verts > 0) {
+        for (int32_t v = 0; v < num_verts; ++v) {
+            const uint16_t s0 = load_u16(start_indices + (size_t)v * 2u);
+            const uint16_t s1 = load_u16(start_indices + (size_t)v * 2u + 2u);
+            if ((int32_t)s1 - (int32_t)s0 > 0) {
+                float acc_p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float acc_n[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const uint8_t *rec = transforms + (size_t)s0 * 0x30u;
+                for (uint32_t k = s0; k < s1; ++k, rec += 0x30u) {
+                    const uint8_t *fp = frames + ((size_t)load_u16(rec + 0x20) << 6);
+                    float tc[4][4], lp[4], ln[4];
+                    memcpy(tc, fp, sizeof(tc));
+                    memcpy(lp, rec + 0x00, sizeof(lp));
+                    memcpy(ln, rec + 0x10, sizeof(ln));
+                    const float w = load_f32(rec + 0x24);
+                    for (int j = 0; j < 4; ++j) {
+                        const float tp = (((tc[0][j] * lp[0]) + tc[3][j]) + tc[1][j] * lp[1]) +
+                                         tc[2][j] * lp[2];
+                        acc_p[j] = acc_p[j] + (tp * w);
+                        if (has_normals) {
+                            const float tn = (tc[2][j] * ln[2]) +
+                                             (tc[0][j] * ln[0] + tc[1][j] * ln[1]);
+                            acc_n[j] = acc_n[j] + (w * tn);
+                        }
+                    }
+                }
+                if (has_normals) {
+                    const float inv = sse_safe_rsqrt(sse_dot3(acc_n[0], acc_n[1], acc_n[2]));
+                    float out_n[4];
+                    for (int j = 0; j < 4; ++j) out_n[j] = acc_n[j] * inv;
+                    if (pos_aligned && nrm_aligned) {
+                        memcpy(pos_out, acc_p, sizeof(acc_p));
+                        memcpy(nrm_out, out_n, sizeof(out_n));
+                    } else {
+                        memcpy(pos_out, acc_p, 12u);
+                        memcpy(nrm_out, out_n, 12u);
+                    }
+                } else {
+                    if (pos_aligned) {
+                        memcpy(pos_out, acc_p, sizeof(acc_p));
+                    } else {
+                        memcpy(pos_out, acc_p, 12u);
+                    }
+                }
+            }
+            pos_out += pos_stride;
+            if (has_normals) nrm_out += nrm_stride;
+        }
+    }
+#endif
+
+    havok_monitor_push(stream, STR_MESH_DEFORM_END);
+    free(heap_raw);
+}
+
 static ABI void native_qs_transform_to_matrix(const void *qs, void *out) {
     qs_transform_to_matrix_core((const uint8_t *)qs, (uint8_t *)out);
 }
@@ -705,6 +1160,82 @@ static void native_qs_transform_to_matrix_rc(BbCpu *cpu) {
     bbcpu_note_native_call();
     qs_transform_to_matrix_core((const uint8_t *)(uintptr_t)regs->r[7],
                                 (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_quat_unpack40(const void *packed, void *out) {
+    quat_unpack40_core((const uint8_t *)packed, (uint8_t *)out);
+}
+
+static void native_quat_unpack40_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    quat_unpack40_core((const uint8_t *)(uintptr_t)regs->r[7],
+                       (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_mesh_deform(const void *deform_data, const void *sim_mesh,
+                                   const void *out_bufs) {
+    mesh_deform_core((const uint8_t *)deform_data, (const uint8_t *)sim_mesh,
+                     (const uint8_t *)out_bufs, 0);
+}
+
+static void native_mesh_deform_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t fs_base = cpu_read_fs_base(cpu);
+    mesh_deform_core((const uint8_t *)(uintptr_t)regs->r[7],
+                     (const uint8_t *)(uintptr_t)regs->r[6],
+                     (const uint8_t *)(uintptr_t)regs->r[2], fs_base);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_build_tri_xform_norm(const void *deform_data, const void *sim_mesh,
+                                            const void *out_arr) {
+    build_tri_xform_core((const uint8_t *)deform_data, (const uint8_t *)sim_mesh,
+                         (const uint8_t *)out_arr, 0, 0);
+}
+
+static void native_build_tri_xform_norm_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t fs_base = cpu_read_fs_base(cpu);
+    build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
+                         (const uint8_t *)(uintptr_t)regs->r[6],
+                         (const uint8_t *)(uintptr_t)regs->r[2], 0, fs_base);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_build_tri_xform_rcp(const void *deform_data, const void *sim_mesh,
+                                           const void *out_arr) {
+    build_tri_xform_core((const uint8_t *)deform_data, (const uint8_t *)sim_mesh,
+                         (const uint8_t *)out_arr, 2, 0);
+}
+
+static void native_build_tri_xform_rcp_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t fs_base = cpu_read_fs_base(cpu);
+    build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
+                         (const uint8_t *)(uintptr_t)regs->r[6],
+                         (const uint8_t *)(uintptr_t)regs->r[2], 2, fs_base);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_build_tri_xform_raw(const void *deform_data, const void *sim_mesh,
+                                           const void *out_arr) {
+    build_tri_xform_core((const uint8_t *)deform_data, (const uint8_t *)sim_mesh,
+                         (const uint8_t *)out_arr, 1, 0);
+}
+
+static void native_build_tri_xform_raw_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t fs_base = cpu_read_fs_base(cpu);
+    build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
+                         (const uint8_t *)(uintptr_t)regs->r[6],
+                         (const uint8_t *)(uintptr_t)regs->r[2], 1, fs_base);
     regs->rip = pop_ret_rc(regs);
 }
 
@@ -793,6 +1324,10 @@ void runtime_havok_native_load(uint64_t image_base) {
                                QS_TRANSFORM_TO_MATRIX_FNV1A, QS_TRANSFORM_TO_MATRIX_FNV1A,
                                (const void *)native_qs_transform_to_matrix,
                                native_qs_transform_to_matrix_rc);
+    const int qu = install_one(image_base, QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
+                               QUAT_UNPACK40_FNV1A, QUAT_UNPACK40_FNV1A,
+                               (const void *)native_quat_unpack40,
+                               native_quat_unpack40_rc);
     const int bs = install_one(image_base, SOLVE_BEND_STIFFNESS_OFFSET,
                                SOLVE_BEND_STIFFNESS_SIZE,
                                SOLVE_BEND_STIFFNESS_FNV1A, SOLVE_BEND_STIFFNESS_FNV1A,
@@ -806,20 +1341,84 @@ void runtime_havok_native_load(uint64_t image_base) {
                                SOLVE_BEND_LINKS_FNV1A_PATCHED, SOLVE_BEND_LINKS_FNV1A_RAW,
                                (const void *)native_solve_bend_links,
                                native_solve_bend_links_rc);
+    const int md = install_one(image_base, MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
+                               MESH_DEFORM_FNV1A_PATCHED, MESH_DEFORM_FNV1A_RAW,
+                               (const void *)native_mesh_deform,
+                               native_mesh_deform_rc);
     const int un = install_one(image_base, UPDATE_SIM_NORMALS_OFFSET, UPDATE_SIM_NORMALS_SIZE,
                                UPDATE_SIM_NORMALS_FNV1A_PATCHED, UPDATE_SIM_NORMALS_FNV1A_RAW,
                                (const void *)native_update_sim_normals,
                                native_update_sim_normals_rc);
+    const int tf0 = install_one(image_base, BUILD_TRI_XFORM_NORM_OFFSET,
+                                BUILD_TRI_XFORM_NORM_SIZE,
+                                BUILD_TRI_XFORM_NORM_FNV1A_PATCHED,
+                                BUILD_TRI_XFORM_NORM_FNV1A_RAW,
+                                (const void *)native_build_tri_xform_norm,
+                                native_build_tri_xform_norm_rc);
+    const int tf2 = install_one(image_base, BUILD_TRI_XFORM_RCP_OFFSET,
+                                BUILD_TRI_XFORM_RCP_SIZE,
+                                BUILD_TRI_XFORM_RCP_FNV1A_PATCHED,
+                                BUILD_TRI_XFORM_RCP_FNV1A_RAW,
+                                (const void *)native_build_tri_xform_rcp,
+                                native_build_tri_xform_rcp_rc);
+    const int tf1 = install_one(image_base, BUILD_TRI_XFORM_RAW_OFFSET,
+                                BUILD_TRI_XFORM_RAW_SIZE,
+                                BUILD_TRI_XFORM_RAW_FNV1A_PATCHED,
+                                BUILD_TRI_XFORM_RAW_FNV1A_RAW,
+                                (const void *)native_build_tri_xform_raw,
+                                native_build_tri_xform_raw_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
+    if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
     if (!sl) printf("Havok native: unexpected solveLinks (0x7422b0), left to the game\n");
     if (!sb) printf("Havok native: unexpected solveBend (0x7464d0), left to the game\n");
+    if (!md) printf("Havok native: unexpected meshDeform (0x76b150), left to the game\n");
     if (!un) printf("Havok native: unexpected updateNormals (0x76f040), left to the game\n");
-    if (qs || bs || sl || sb || un) {
-        printf("Havok native: %d of 5 kernels enabled (qsToMat=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, updateNormals=%d)\n",
-               qs + bs + sl + sb + un, qs, bs, sl, sb, un);
+    if (!tf0) printf("Havok native: unexpected buildTriXformNorm (0x2575d60), left to the game\n");
+    if (!tf2) printf("Havok native: unexpected buildTriXformRcp (0x2575ff0), left to the game\n");
+    if (!tf1) printf("Havok native: unexpected buildTriXformRaw (0x2576270), left to the game\n");
+    const int total = qs + qu + bs + sl + sb + md + un + tf0 + tf2 + tf1;
+    if (total > 0) {
+        printf("Havok native: %d of 10 kernels enabled "
+               "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
+               "meshDeform=%d, updateNormals=%d, triXform=%d/%d/%d)\n",
+               total, qs, qu, bs, sl, sb, md, un, tf0, tf2, tf1);
     }
 }
+
+#ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
+/* Test-only accessors for the 5 kernel entrypoints exercised without eboot.elf. */
+void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
+                                         uint64_t *out_offsets, size_t *out_sizes,
+                                         int max_count, int *out_count) {
+    struct Entry {
+        uint64_t offset;
+        size_t size;
+        const void *native_fn;
+        BbNativeRc rc_fn;
+    };
+    const struct Entry entries[5] = {
+        {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
+         (const void *)native_quat_unpack40, native_quat_unpack40_rc},
+        {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
+         (const void *)native_mesh_deform, native_mesh_deform_rc},
+        {BUILD_TRI_XFORM_NORM_OFFSET, BUILD_TRI_XFORM_NORM_SIZE,
+         (const void *)native_build_tri_xform_norm, native_build_tri_xform_norm_rc},
+        {BUILD_TRI_XFORM_RCP_OFFSET, BUILD_TRI_XFORM_RCP_SIZE,
+         (const void *)native_build_tri_xform_rcp, native_build_tri_xform_rcp_rc},
+        {BUILD_TRI_XFORM_RAW_OFFSET, BUILD_TRI_XFORM_RAW_SIZE,
+         (const void *)native_build_tri_xform_raw, native_build_tri_xform_raw_rc},
+    };
+    const int n = max_count < 5 ? max_count : 5;
+    for (int i = 0; i < n; ++i) {
+        out_offsets[i] = entries[i].offset;
+        out_sizes[i] = entries[i].size;
+        out_native[i] = entries[i].native_fn;
+        out_rc[i] = entries[i].rc_fn;
+    }
+    if (out_count) *out_count = n;
+}
+#endif
 #else
 void runtime_havok_native_load(uint64_t image_base) { (void)image_base; }
 #endif

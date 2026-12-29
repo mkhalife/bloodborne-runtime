@@ -1,4 +1,4 @@
-/* Standalone unit tests for the new Track 3 Phase B native kernels:
+/* Standalone unit tests for Havok math and skeleton native kernels:
  *   - runtime_havok_native.c: hk::QsTransform::toMatrix (0x43d4d0),
  *                             TtSolve Bend Stiffness leaf (0x7384f0)
  *   - runtime_skel_native.c:  hkaPose::syncModelSpace (0x6c4f20),
@@ -46,6 +46,9 @@ enum {
     MOCK_FN_GET_WORLD = 0x22220000u,
     MOCK_FN_GET_BONES = 0x33330000u,
 };
+
+void *bb_low_malloc(size_t size) { return malloc(size); }
+void bb_low_free(void *ptr) { free(ptr); }
 
 int bbcpu_enabled(void) { return 1; }
 void bbcpu_set_native(uint64_t address, const void *fn) { (void)address; (void)fn; }
@@ -606,6 +609,6 @@ int main(void) {
     test_qs_transform_to_matrix();
     test_solve_bend_stiffness();
     test_skeleton_and_world();
-    printf("ALL TRACK 3B UNIT TESTS PASSED!\n");
+    printf("ALL SKEL/HAVOK UNIT TESTS PASSED!\n");
     return 0;
 }
