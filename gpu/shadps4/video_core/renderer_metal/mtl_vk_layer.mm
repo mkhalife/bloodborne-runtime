@@ -1252,6 +1252,10 @@ MetalFrame::Owned* OwnedFor(void* command_buffer) {
     return FindOwned(static_cast<VkCommandBuffer>(command_buffer));
 }
 
+unsigned long long OwnedGeneration() noexcept {
+    return owned_generation.load(std::memory_order_acquire);
+}
+
 void* MetalCommandBuffer(void* command_buffer) {
     Owned* o = FindOwned(static_cast<VkCommandBuffer>(command_buffer));
     if (!o) {

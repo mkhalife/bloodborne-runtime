@@ -38,6 +38,10 @@ unsigned long long ImageOfView(unsigned long long view);
 /// render adapter's Metal recorder (mtl_recorder.mm), which encodes without Vulkan calls.
 MetalFrame::Owned* OwnedFor(void* command_buffer);
 
+/// Monotonic generation counter bumped under owned_mutex whenever an owned command buffer is
+/// inserted, replaced, or erased from the map.
+unsigned long long OwnedGeneration() noexcept;
+
 /// With the Metal frame: a pipeline only Metal builds (MoltenVK never sees it). Returns a
 /// placeholder VkPipeline the Metal frame finds the Metal pipeline by: built here from the
 /// create info (a VkGraphicsPipelineCreateInfo or VkComputePipelineCreateInfo; one is null),

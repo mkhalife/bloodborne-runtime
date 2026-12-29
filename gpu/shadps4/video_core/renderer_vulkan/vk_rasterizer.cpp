@@ -546,7 +546,12 @@ void Rasterizer::SubmitForSignalsNow() {
     PublishSignals(); // the end of a guest submission
     static const auto interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_FLUSH_US");
-        return env ? std::strtoll(env, nullptr, 10) : 2000ll;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 6000ll;
+#else
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 2000ll;
+#endif
+        return us > 0 ? us : 0ll;
     }());
     if (!HasUnsubmittedSignals()) {
         return;
@@ -571,7 +576,7 @@ void Rasterizer::SubmitForSignalsNow() {
     static const auto idle_min_interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_IDLE_MIN_US");
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-        const long long us = env ? std::strtoll(env, nullptr, 10) : 1500ll;
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 6000ll;
 #else
         const long long us = env ? std::strtoll(env, nullptr, 10) : 0ll;
 #endif

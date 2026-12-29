@@ -469,6 +469,15 @@ void CommandRecorder::RecordPushDescriptors(vk::PipelineBindPoint bind_point,
     });
 }
 
+void CommandRecorder::RecordPushConstantsAndDescriptors(
+    vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, vk::ShaderStageFlags stages,
+    std::span<const u8> data, std::span<const vk::WriteDescriptorSet> writes) {
+    scheduler.Record([bind_point, layout, stages, data, writes](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pushConstants(layout, stages, 0u, u32(data.size()), data.data());
+        cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+    });
+}
+
 void CommandRecorder::BindResources(const Backend::PipelineAllocation& pipeline,
                                     std::span<const Backend::SlotWrite> set_writes,
                                     std::span<const u8> push_constants,
@@ -477,7 +486,9 @@ void CommandRecorder::BindResources(const Backend::PipelineAllocation& pipeline,
     const auto& record = *static_cast<const BackendDevice::PipelineRecord*>(pipeline.binding);
     const auto bind_point = record.bind_point;
     const vk::PipelineLayout layout = *record.layout;
-    if (!push_constants.empty()) {
+    const bool fuse_push = !push_constants.empty() && !set_writes.empty() &&
+                           record.push_descriptors && scheduler.IsRecordingDeferred();
+    if (!fuse_push && !push_constants.empty()) {
         RecordPushConstants(layout, record.push_stages, scheduler.RecordData(push_constants));
     }
 
@@ -511,9 +522,15 @@ void CommandRecorder::BindResources(const Backend::PipelineAllocation& pipeline,
                    (!write.buffers || within(write.buffers, write.count, buffer_infos));
         }
         const size_t count = set_writes.size();
+        const size_t push_bytes = fuse_push ? push_constants.size() + alignof(u8) : 0;
         if (bulk) {
-            scheduler.ReserveRecordData(count * sizeof(vk::WriteDescriptorSet) +
-                                        vk_images.size_bytes() + vk_buffers.size_bytes() + 256);
+            scheduler.ReserveRecordData(push_bytes + count * sizeof(vk::WriteDescriptorSet) +
+                                        alignof(vk::WriteDescriptorSet) +
+                                        vk_images.size_bytes() + alignof(vk::DescriptorImageInfo) +
+                                        vk_buffers.size_bytes() +
+                                        alignof(vk::DescriptorBufferInfo) + 256);
+            const auto pushed =
+                fuse_push ? scheduler.RecordData(push_constants) : std::span<const u8>{};
             const auto images = scheduler.RecordData(vk_images);
             const auto buffers = scheduler.RecordData(vk_buffers);
             auto* writes = scheduler.AllocateRecordData<vk::WriteDescriptorSet>(count);
@@ -527,15 +544,24 @@ void CommandRecorder::BindResources(const Backend::PipelineAllocation& pipeline,
                     writes[i].pBufferInfo = buffers.data() + (write.buffers - buffer_infos.data());
                 }
             }
-            RecordPushDescriptors(bind_point, layout, std::span{writes, count});
+            if (fuse_push) {
+                RecordPushConstantsAndDescriptors(bind_point, layout, record.push_stages, pushed,
+                                                  std::span{writes, count});
+            } else {
+                RecordPushDescriptors(bind_point, layout, std::span{writes, count});
+            }
             return;
         }
-        size_t bytes = count * sizeof(vk::WriteDescriptorSet) + 64;
+        size_t bytes =
+            push_bytes + count * sizeof(vk::WriteDescriptorSet) + alignof(vk::WriteDescriptorSet) +
+            64;
         for (const auto& write : set_writes) {
             bytes += write.count * (sizeof(vk::DescriptorBufferInfo) + sizeof(vk::DescriptorImageInfo)) +
                      32;
         }
         scheduler.ReserveRecordData(bytes);
+        const auto pushed =
+            fuse_push ? scheduler.RecordData(push_constants) : std::span<const u8>{};
         auto* writes = scheduler.AllocateRecordData<vk::WriteDescriptorSet>(count);
         for (size_t i = 0; i < count; ++i) {
             std::construct_at(&writes[i], ToVk(set_writes[i]));
@@ -549,7 +575,12 @@ void CommandRecorder::BindResources(const Backend::PipelineAllocation& pipeline,
                     scheduler.RecordData(std::span{write.pImageInfo, write.descriptorCount}).data();
             }
         }
-        RecordPushDescriptors(bind_point, layout, std::span{writes, count});
+        if (fuse_push) {
+            RecordPushConstantsAndDescriptors(bind_point, layout, record.push_stages, pushed,
+                                              std::span{writes, count});
+        } else {
+            RecordPushDescriptors(bind_point, layout, std::span{writes, count});
+        }
         return;
     }
 

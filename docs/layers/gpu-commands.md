@@ -59,7 +59,9 @@ In `BB_RENDER_BOUNDARY=direct` (Apple M6, `1024×720`, 40 FPS target, `BB_PREP_W
   `BB_HONEST_IDLE_MIN_US=1500` / `BB_HONEST_FLUSH_US=2000`): at `1500`/`2000`, `137.5%` vs
   `142.6%` CPU, `3.33` vs `3.68` µs/draw, `4.99` vs `5.13` submits/frame; with opt-in
   `6000`/`6000` µs, `94.0%` direct, `3.02` vs `5.13` submits/frame, `2.47` vs `3.68` µs/draw,
-  `109.5%` vs `142.6%` CPU, and `86.4%` vs `78.8%` GPU idle (iPhone A/B pending).
+  `109.5%` vs `142.6%` CPU, and `86.4%` vs `78.8%` GPU idle (`6000`/`6000` µs is now the iOS
+  default; `serious`-thermal iPhone Living Failures A/B vs `1500`/`2000` µs: `4.20` vs `8.56`
+  submits/frame, `257.8%` vs `312.0%` CPU, `+1.35 FPS`, `8.95 ms` max audio gap).
   `flat-check` equivalence reports `0` differing sharps in Central Yharnam (`13,084,625/0`),
   Cleric Beast (`7,913,201/0`), Living Failures (`9,421,618+/0`), and Laurence (`3,847,786/0`);
   Forbidden Woods was not run under `flat-check`.

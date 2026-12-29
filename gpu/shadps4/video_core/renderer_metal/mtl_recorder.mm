@@ -151,27 +151,53 @@ void Apply(MetalFrame::Owned& o, const DrawStateDelta& d) {
     }
 }
 
-thread_local u32 g_autorelease_pool_depth = 0;
+struct OwnedCache {
+    VkCommandBuffer cb{VK_NULL_HANDLE};
+    MetalFrame::Owned* owned{nullptr};
+    u64 release_gen{~0ull};
+    u32 pool_depth{0};
 
-MetalFrame::Owned* Encoder(vk::CommandBuffer cmdbuf) {
-    auto* o = MetalLayer::OwnedFor(static_cast<VkCommandBuffer>(cmdbuf));
+    void Invalidate() noexcept {
+        cb = VK_NULL_HANDLE;
+        owned = nullptr;
+        release_gen = ~0ull;
+    }
+};
+thread_local OwnedCache g_owned_cache{};
+
+MetalFrame::Owned* EncoderWithCache(vk::CommandBuffer cmdbuf, OwnedCache& cache) {
+    const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmdbuf);
+    const u64 gen = MetalLayer::OwnedGeneration();
+    if (cache.owned && cache.cb == cb && cache.release_gen == gen) {
+        return cache.owned;
+    }
+    auto* o = MetalLayer::OwnedFor(cb);
     if (!o) {
         static bool logged = false;
         if (!logged) {
             logged = true;
             std::printf("Metal recorder: a command buffer the Metal frame does not own (skipped)\n");
         }
+        return nullptr;
     }
+    cache.cb = cb;
+    cache.owned = o;
+    cache.release_gen = gen;
     return o;
+}
+
+MetalFrame::Owned* Encoder(vk::CommandBuffer cmdbuf) {
+    return EncoderWithCache(cmdbuf, g_owned_cache);
 }
 
 /// Runs `encode(owned)` as the layer runs its encodings: counted, relying on the recorder
 /// thread's per-chunk autorelease pool when active (or pushing a local one for direct callers).
 template <typename F>
 void Encode(vk::CommandBuffer cmdbuf, F&& encode) {
-    if (auto* o = Encoder(cmdbuf)) {
+    OwnedCache& cache = g_owned_cache;
+    if (auto* o = EncoderWithCache(cmdbuf, cache)) {
         ++o->commands;
-        if (g_autorelease_pool_depth > 0) {
+        if (cache.pool_depth > 0) {
             encode(*o);
         } else {
             @autoreleasepool {
@@ -975,55 +1001,78 @@ protected:
         });
     }
 
+    static void EncodePushConstants(MetalFrame::Owned& o, DeferPass* def,
+                                    std::span<const u8> data) {
+        if (def && def->active) {
+            const u32 size = u32(data.size());
+            if (size <= o.push.size() &&
+                std::memcmp(o.push.data(), data.data(), size) != 0) {
+                const u32 off = u32(def->push_bytes.size());
+                def->push_bytes.insert(def->push_bytes.end(), data.begin(), data.end());
+                def->ops.push_back({DeferPass::OpKind::PushConstants, 0, size, off});
+            }
+        }
+        MetalFrame::PushConstants(o, 0, u32(data.size()), data.data());
+    }
+
+    static void EncodePushDescriptors(MetalFrame::Owned& o, DeferPass* def,
+                                      VkPipelineBindPoint point,
+                                      std::span<const vk::WriteDescriptorSet> writes) {
+        static_assert(sizeof(vk::WriteDescriptorSet) == sizeof(VkWriteDescriptorSet));
+        MetalFrame::PushDescriptorSet(
+            o, point, 0, u32(writes.size()),
+            reinterpret_cast<const VkWriteDescriptorSet*>(writes.data()));
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && def && def->active) {
+            const u32 start = u32(def->desc_writes.size());
+            boost::container::static_vector<u32, 32> seen;
+            for (const auto& w : writes) {
+                const u32 key = w.dstBinding;
+                bool dup = false;
+                for (u32 sk : seen) {
+                    if (sk == key) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (seen.size() < seen.capacity()) seen.push_back(key);
+                if (const auto* b = o.graphics_bindings.find_ptr(key)) {
+                    def->desc_writes.emplace_back(key, b->elements);
+                }
+            }
+            const u32 n = u32(def->desc_writes.size()) - start;
+            if (n) {
+                def->ops.push_back({DeferPass::OpKind::PushDescriptors, start, n});
+            }
+        }
+    }
+
     void RecordPushConstants(vk::PipelineLayout, vk::ShaderStageFlags,
                              std::span<const u8> data) override {
         scheduler.Record([data](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
-                if (auto* def = FindDefer(o); def && def->active) {
-                    const u32 size = u32(data.size());
-                    if (size <= o.push.size() &&
-                        std::memcmp(o.push.data(), data.data(), size) != 0) {
-                        const u32 off = u32(def->push_bytes.size());
-                        def->push_bytes.insert(def->push_bytes.end(), data.begin(), data.end());
-                        def->ops.push_back({DeferPass::OpKind::PushConstants, 0, size, off});
-                    }
-                }
-                MetalFrame::PushConstants(o, 0, u32(data.size()), data.data());
+                EncodePushConstants(o, FindDefer(o), data);
             });
         });
     }
 
     void RecordPushDescriptors(vk::PipelineBindPoint bind_point, vk::PipelineLayout,
                                std::span<const vk::WriteDescriptorSet> writes) override {
-        static_assert(sizeof(vk::WriteDescriptorSet) == sizeof(VkWriteDescriptorSet));
         scheduler.Record([point = static_cast<VkPipelineBindPoint>(bind_point),
                           writes](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
-                MetalFrame::PushDescriptorSet(
-                    o, point, 0, u32(writes.size()),
-                    reinterpret_cast<const VkWriteDescriptorSet*>(writes.data()));
-                if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-                    if (auto* def = FindDefer(o); def && def->active) {
-                        const u32 start = u32(def->desc_writes.size());
-                        boost::container::static_vector<u32, 32> seen;
-                        for (const auto& w : writes) {
-                            const u32 key = w.dstBinding;
-                            bool dup = false;
-                            for (u32 sk : seen) {
-                                if (sk == key) { dup = true; break; }
-                            }
-                            if (dup) continue;
-                            if (seen.size() < seen.capacity()) seen.push_back(key);
-                            if (const auto* b = o.graphics_bindings.find_ptr(key)) {
-                                def->desc_writes.emplace_back(key, b->elements);
-                            }
-                        }
-                        const u32 n = u32(def->desc_writes.size()) - start;
-                        if (n) {
-                            def->ops.push_back({DeferPass::OpKind::PushDescriptors, start, n});
-                        }
-                    }
-                }
+                DeferPass* def = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? FindDefer(o) : nullptr;
+                EncodePushDescriptors(o, def, point, writes);
+            });
+        });
+    }
+
+    void RecordPushConstantsAndDescriptors(
+        vk::PipelineBindPoint bind_point, vk::PipelineLayout, vk::ShaderStageFlags,
+        std::span<const u8> data, std::span<const vk::WriteDescriptorSet> writes) override {
+        scheduler.Record([point = static_cast<VkPipelineBindPoint>(bind_point), data,
+                          writes](vk::CommandBuffer cmd) {
+            Encode(cmd, [&](MetalFrame::Owned& o) {
+                DeferPass* def = FindDefer(o);
+                EncodePushConstants(o, def, data);
+                EncodePushDescriptors(o, def, point, writes);
             });
         });
     }
@@ -1315,6 +1364,9 @@ void FlushHoistedPass(Owned& o) {
     Metal::FlushDeferImpl(o, Metal::FlushReason::Other, true);
 }
 void ReleaseOwnedDefer(Owned& o) {
+    if (Metal::g_owned_cache.owned == &o) {
+        Metal::g_owned_cache.Invalidate();
+    }
     o.defer_active = false;
     if (!o.defer_entry_present) {
         return;
@@ -1345,10 +1397,16 @@ const Vulkan::StreamEncoder& FrameStreamEncoder() {
 
 void WithAutoreleasePool(void (*fn)(void*), void* ctx) {
     @autoreleasepool {
-        ++g_autorelease_pool_depth;
+        OwnedCache& cache = g_owned_cache;
+        ++cache.pool_depth;
         struct Guard {
-            ~Guard() { --g_autorelease_pool_depth; }
-        } guard;
+            OwnedCache& cache;
+            ~Guard() {
+                if (--cache.pool_depth == 0) {
+                    cache.Invalidate();
+                }
+            }
+        } guard{cache};
         fn(ctx);
     }
 }
