@@ -814,6 +814,7 @@ private:
     /// handed to it before are in gpu_signals (or written).
     std::atomic<u64> signals_published_upto{0};
     std::atomic<bool> signal_flush_requested{false};
+    std::atomic<bool> signal_flush_owed{false};
     std::jthread gpu_signal_thread;
     void SubmitForSignalsNow();
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).

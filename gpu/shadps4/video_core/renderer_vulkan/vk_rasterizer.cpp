@@ -323,9 +323,38 @@ void Rasterizer::RequestSignalFlush() {
         [](Rasterizer& self, const u8*) {
             self.signal_flush_requested.store(false, std::memory_order_release);
             self.PublishSignals();
-            if (self.HasUnsubmittedSignals()) {
-                self.Flush();
+            if (!self.HasUnsubmittedSignals()) {
+                return;
             }
+            static const bool idle_flush = [] {
+                const char* env = std::getenv("BB_HONEST_IDLE_FLUSH");
+                return !env || env[0] != '0';
+            }();
+            static const u64 idle_backlog = [] {
+                const char* env = std::getenv("BB_HONEST_IDLE_BACKLOG");
+                return env ? std::strtoull(env, nullptr, 10) : u64(64 * 1024);
+            }();
+            static const bool coalesce_submits = [] {
+                const char* env = std::getenv("BB_COALESCE_SUBMITS");
+                return !env || env[0] != '0';
+            }();
+            const bool gpu_busy = !self.device.IsComplete(self.device.CurrentTick() - 1);
+            const bool backlog_heavy =
+                self.draw_pipe && DrawPipe::OnStageB() && self.draw_pipe->Backlog() >= idle_backlog;
+            const bool gpu_idle = idle_flush && !backlog_heavy && !gpu_busy;
+            // Deadlock safety: Liverpool::Process may sleep on CondvarWait right after calling
+            // RequestSignalFlush(). Only skip the flush when coalescing is enabled, the GPU is
+            // still busy, AND Stage B still has queued work (>= idle_backlog) that will reach
+            // SubmitForSignalsNow().
+            if (coalesce_submits && gpu_busy && backlog_heavy) {
+                self.signal_flush_owed.store(true, std::memory_order_release);
+                return;
+            }
+            self.signal_flush_owed.store(false, std::memory_order_release);
+            if (gpu_idle) {
+                BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
+            }
+            self.Flush();
         },
         &none, 0, BbToggle::PipelinedTasks, false);
 }
@@ -547,10 +576,11 @@ void Rasterizer::SubmitForSignalsNow() {
 #endif
         return us > 0 ? us : 0ll;
     }());
+    const bool owed = signal_flush_owed.exchange(false, std::memory_order_acq_rel);
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
-    if (since_flush < (gpu_idle ? idle_min_interval : interval)) {
+    if (!owed && since_flush < (gpu_idle ? idle_min_interval : interval)) {
         return;
     }
     if (gpu_idle) {

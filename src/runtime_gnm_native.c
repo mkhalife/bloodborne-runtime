@@ -7,16 +7,18 @@
  * 2. Gnm::DrawCommandBuffer::{drawIndexAuto, drawIndex, drawIndexOffset}
  *    (0x10741b0 / 0x1074360 / 0x1074420):
  *    Hash-verified opt-in native PM4 emitters (enabled when BB_NATIVE_GNM_DRAW=1, or automatically
- *    under BB_RENDER_BOUNDARY=bypass unless BB_NATIVE_GNM_DRAW=0). Avoids guest execution, the
+ *    under BB_RENDER_BOUNDARY=bypass or direct unless BB_NATIVE_GNM_DRAW=0). Avoids guest execution, the
  *    per-draw sceGnmIsUserPaEnabled() call + 2-dword PA NOP, and (when BbRenderBoundary registers
  *    a draw hook) eliminates the int3 guest trap on every draw.
  *
- * 3. CG::SurfaceOps::{copyBuffer, copyBuffers} (0x26b2670 / 0x26b2810):
+ * 3. CG::SurfaceOps::{copyBuffer, copyBuffers, copyBufferByCompute, fillBuffer}
+ *    (0x26b2670 / 0x26b2810 / 0x26b2d30 / 0x26b5380):
  *    Hash-verified opt-in native PM4 DMA_DATA emitters (enabled only when BB_NATIVE_SURFACE_OPS=1,
- *    default 0 until A/B verified). Replaces the dword-copy compute shader dispatches (58.1% of
- *    untagged libGnm dispatches on real hardware logs) with direct Memory->Memory PM4 DMA_DATA
- *    packets, eliminating ResourceBinder churn, staging-table alloc/free, and compute shader
- *    dispatches while preserving stream order via RunDmaData -> Rasterizer::CopyBuffer. */
+ *    default 0 until A/B verified; fillBuffer can be toggled separately with
+ *    BB_NATIVE_SURFACE_OPS_FILL). Replaces the dword-copy/fill compute shader dispatches with
+ *    direct Memory->Memory and Data->Memory PM4 DMA_DATA packets, eliminating ResourceBinder
+ *    churn, staging-table alloc/free, and compute shader dispatches while preserving stream order
+ *    via RunDmaData -> Rasterizer::{CopyBuffer, FillBuffer}. */
 #include "runtime.h"
 #include "cpu/bbcpu.h"
 
@@ -45,6 +47,12 @@ enum {
 
     SURFACE_COPY_BUFFERS_OFFSET = 0x26b2810,
     SURFACE_COPY_BUFFERS_SIZE = 0x51b, /* 1307 bytes through __stack_chk_fail call */
+
+    SURFACE_COPY_BUFFER_BY_COMPUTE_OFFSET = 0x26b2d30,
+    SURFACE_COPY_BUFFER_BY_COMPUTE_SIZE = 0x20b, /* 523 bytes */
+
+    SURFACE_FILL_BUFFER_OFFSET = 0x26b5380,
+    SURFACE_FILL_BUFFER_SIZE = 0x21b, /* 539 bytes */
 };
 
 static const uint64_t PREFETCH_FNV1A = 0x3e576291e92e57a1ull;
@@ -53,6 +61,8 @@ static const uint64_t DRAW_INDEX_FNV1A = 0x4aa8b818e48cc960ull;
 static const uint64_t DRAW_INDEX_OFFSET_FNV1A = 0x80f048e25d7b79a8ull;
 static const uint64_t SURFACE_COPY_BUFFER_FNV1A = 0x3bedf9b7c87e9f13ull;
 static const uint64_t SURFACE_COPY_BUFFERS_FNV1A = 0xd454e44f1673c98aull;
+static const uint64_t SURFACE_COPY_BUFFER_BY_COMPUTE_FNV1A = 0x74fa3ef9e83483faull;
+static const uint64_t SURFACE_FILL_BUFFER_FNV1A = 0x2baf6f607be87207ull;
 
 typedef struct {
     uint64_t dst;
@@ -327,9 +337,111 @@ static void native_surface_copy_buffers_rc(BbCpu *cpu) {
     regs->rip = ret;
 }
 
+static ABI void native_surface_copy_buffer_by_compute(void *ctx, const void *dst_buf,
+                                                      const void *src_buf, uint64_t dst_offset,
+                                                      uint64_t src_offset, uint64_t size_bytes) {
+    if (!ctx || !dst_buf || !src_buf || !size_bytes) return;
+    uint64_t dst_base = 0, src_base = 0;
+    memcpy(&dst_base, (const uint8_t *)dst_buf + 0x08, sizeof(dst_base));
+    memcpy(&src_base, (const uint8_t *)src_buf + 0x08, sizeof(src_base));
+    if (dst_offset > UINT64_MAX - dst_base || src_offset > UINT64_MAX - src_base) return;
+    emit_dma_copy((uint8_t *)ctx + 0x10, dst_base + dst_offset, src_base + src_offset, size_bytes);
+}
+
+static void native_surface_copy_buffer_by_compute_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t ret = pop_ret_rc(regs);
+    native_surface_copy_buffer_by_compute((void *)(uintptr_t)regs->r[7],
+                                          (const void *)(uintptr_t)regs->r[6],
+                                          (const void *)(uintptr_t)regs->r[2], regs->r[1],
+                                          regs->r[8], regs->r[9]);
+    regs->rip = ret;
+}
+
+/* Emit PM4 IT_DMA_DATA (Data->Memory): count=5 (7 dwords), engine=0, src_cache_policy=2,
+ * dst_sel=0 (Memory), dst_cache_policy=2, src_sel=2 (Data), cp_sync=0.
+ * Chunk size is capped at 0x1ffff0u (largest 16-byte-aligned multiple <= 0x1ffffcu). */
+static inline void emit_dma_fill(void *cmdbuf, uint64_t dst, uint64_t num_bytes,
+                                 uint32_t value_u32) {
+    uint64_t remaining = num_bytes;
+    if (!remaining) return;
+    const uint32_t pred = cmdbuf_predicate(cmdbuf);
+    const uint64_t max_chunk = 0x1ffff0u;
+    while (remaining > 0) {
+        const uint32_t chunk = remaining > max_chunk ? (uint32_t)max_chunk : (uint32_t)remaining;
+        uint32_t *at = cmdbuf_reserve(cmdbuf, 7u);
+        if (!at) return;
+        at[0] = 0xc0055000u | pred;
+        at[1] = 0x44004000u;
+        at[2] = value_u32;
+        at[3] = 0u;
+        at[4] = (uint32_t)dst;
+        at[5] = (uint32_t)(dst >> 32);
+        at[6] = chunk;
+        cmdbuf_advance(cmdbuf, at, 7u);
+        dst += chunk;
+        remaining -= chunk;
+    }
+}
+
+static ABI void native_surface_fill_buffer(void *ctx, const void *dst_buf, uint64_t dst_offset,
+                                           uint64_t num_bytes, const uint32_t *value) {
+    if (!ctx || !dst_buf || !value || !num_bytes) return;
+    if (num_bytes > UINT64_MAX - 15ull) return;
+    uint64_t dst_base = 0;
+    memcpy(&dst_base, (const uint8_t *)dst_buf + 0x08, sizeof(dst_base));
+    if (dst_offset > UINT64_MAX - dst_base) return;
+    const uint64_t dst = dst_base + dst_offset;
+    uint32_t pat[4];
+    memcpy(pat, value, sizeof(pat));
+    if ((dst & 3u) != 0) {
+        static int warned = 0;
+        if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
+            printf("GNM native: SurfaceOps::fillBuffer skipped unaligned dst=0x%llx bytes=%llu\n",
+                   (unsigned long long)dst, (unsigned long long)num_bytes);
+        }
+        return;
+    }
+    const uint64_t rounded = (num_bytes + 15ull) & ~(uint64_t)15ull;
+    void *cmdbuf = (uint8_t *)ctx + 0x10;
+    if (pat[0] == pat[1] && pat[0] == pat[2] && pat[0] == pat[3]) {
+        emit_dma_fill(cmdbuf, dst, rounded, pat[0]);
+        return;
+    }
+    /* Non-uniform 4-dword pattern (e.g. float4 clear): seed the first 16 bytes with four
+     * predicated 4-byte fills, then replicate via non-overlapping doubling DMA copies. */
+    emit_dma_fill(cmdbuf, dst + 0u, 4u, pat[0]);
+    emit_dma_fill(cmdbuf, dst + 4u, 4u, pat[1]);
+    emit_dma_fill(cmdbuf, dst + 8u, 4u, pat[2]);
+    emit_dma_fill(cmdbuf, dst + 12u, 4u, pat[3]);
+    for (uint64_t off = 16u; off < rounded; ) {
+        const uint64_t rem = rounded - off;
+        const uint64_t chunk = off < rem ? off : rem;
+        emit_dma_copy(cmdbuf, dst + off, dst, chunk);
+        off += chunk;
+    }
+}
+
+static void native_surface_fill_buffer_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const uint64_t ret = pop_ret_rc(regs);
+    native_surface_fill_buffer((void *)(uintptr_t)regs->r[7],
+                               (const void *)(uintptr_t)regs->r[6], regs->r[2], regs->r[1],
+                               (const uint32_t *)(uintptr_t)regs->r[8]);
+    regs->rip = ret;
+}
+
 static int want_native_surface_ops(void) {
     const char *env = getenv("BB_NATIVE_SURFACE_OPS");
     return env && *env == '1';
+}
+
+static int want_native_surface_ops_fill(void) {
+    const char *env = getenv("BB_NATIVE_SURFACE_OPS_FILL");
+    if (env && *env) return *env != '0';
+    return want_native_surface_ops();
 }
 
 void runtime_gnm_native_set_draw_hook(RuntimeGnmDrawHook hook) {
@@ -347,7 +459,7 @@ static int want_native_gnm_draw(void) {
     const char *env = getenv("BB_NATIVE_GNM_DRAW");
     if (env && *env) return *env != '0';
     const char *rb = getenv("BB_RENDER_BOUNDARY");
-    if (rb && strcmp(rb, "bypass") == 0) return 1;
+    if (rb && (strcmp(rb, "bypass") == 0 || strcmp(rb, "direct") == 0)) return 1;
     return 0;
 }
 
@@ -366,34 +478,67 @@ void runtime_gnm_native_load(uint64_t image_base) {
         }
     }
 
-    if (want_native_surface_ops()) {
+    const int sops_copy = want_native_surface_ops();
+    const int sops_fill = want_native_surface_ops_fill();
+    if (sops_copy || sops_fill) {
         int sops = 0;
-        if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SURFACE_COPY_BUFFER_OFFSET),
-                        SURFACE_COPY_BUFFER_SIZE) == SURFACE_COPY_BUFFER_FNV1A) {
-            bbcpu_set_native(image_base + SURFACE_COPY_BUFFER_OFFSET,
-                             (const void *)native_surface_copy_buffer);
-            bbcpu_set_native_rc(image_base + SURFACE_COPY_BUFFER_OFFSET,
-                                native_surface_copy_buffer_rc);
-            bbcpu_recomp_exclude(image_base + SURFACE_COPY_BUFFER_OFFSET,
-                                 SURFACE_COPY_BUFFER_SIZE);
-            ++sops;
-        } else {
-            printf("GNM native: unexpected SurfaceOps::copyBuffer code, left to the game\n");
+        if (sops_copy) {
+            if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SURFACE_COPY_BUFFER_OFFSET),
+                            SURFACE_COPY_BUFFER_SIZE) == SURFACE_COPY_BUFFER_FNV1A) {
+                bbcpu_set_native(image_base + SURFACE_COPY_BUFFER_OFFSET,
+                                 (const void *)native_surface_copy_buffer);
+                bbcpu_set_native_rc(image_base + SURFACE_COPY_BUFFER_OFFSET,
+                                    native_surface_copy_buffer_rc);
+                bbcpu_recomp_exclude(image_base + SURFACE_COPY_BUFFER_OFFSET,
+                                     SURFACE_COPY_BUFFER_SIZE);
+                ++sops;
+            } else {
+                printf("GNM native: unexpected SurfaceOps::copyBuffer code, left to the game\n");
+            }
+            if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SURFACE_COPY_BUFFERS_OFFSET),
+                            SURFACE_COPY_BUFFERS_SIZE) == SURFACE_COPY_BUFFERS_FNV1A) {
+                bbcpu_set_native(image_base + SURFACE_COPY_BUFFERS_OFFSET,
+                                 (const void *)native_surface_copy_buffers);
+                bbcpu_set_native_rc(image_base + SURFACE_COPY_BUFFERS_OFFSET,
+                                    native_surface_copy_buffers_rc);
+                bbcpu_recomp_exclude(image_base + SURFACE_COPY_BUFFERS_OFFSET,
+                                     SURFACE_COPY_BUFFERS_SIZE);
+                ++sops;
+            } else {
+                printf("GNM native: unexpected SurfaceOps::copyBuffers code, left to the game\n");
+            }
+            if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base +
+                                                         SURFACE_COPY_BUFFER_BY_COMPUTE_OFFSET),
+                            SURFACE_COPY_BUFFER_BY_COMPUTE_SIZE) ==
+                SURFACE_COPY_BUFFER_BY_COMPUTE_FNV1A) {
+                bbcpu_set_native(image_base + SURFACE_COPY_BUFFER_BY_COMPUTE_OFFSET,
+                                 (const void *)native_surface_copy_buffer_by_compute);
+                bbcpu_set_native_rc(image_base + SURFACE_COPY_BUFFER_BY_COMPUTE_OFFSET,
+                                    native_surface_copy_buffer_by_compute_rc);
+                bbcpu_recomp_exclude(image_base + SURFACE_COPY_BUFFER_BY_COMPUTE_OFFSET,
+                                     SURFACE_COPY_BUFFER_BY_COMPUTE_SIZE);
+                ++sops;
+            } else {
+                printf("GNM native: unexpected SurfaceOps::copyBufferByCompute code, "
+                       "left to the game\n");
+            }
         }
-        if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SURFACE_COPY_BUFFERS_OFFSET),
-                        SURFACE_COPY_BUFFERS_SIZE) == SURFACE_COPY_BUFFERS_FNV1A) {
-            bbcpu_set_native(image_base + SURFACE_COPY_BUFFERS_OFFSET,
-                             (const void *)native_surface_copy_buffers);
-            bbcpu_set_native_rc(image_base + SURFACE_COPY_BUFFERS_OFFSET,
-                                native_surface_copy_buffers_rc);
-            bbcpu_recomp_exclude(image_base + SURFACE_COPY_BUFFERS_OFFSET,
-                                 SURFACE_COPY_BUFFERS_SIZE);
-            ++sops;
-        } else {
-            printf("GNM native: unexpected SurfaceOps::copyBuffers code, left to the game\n");
+        if (sops_fill) {
+            if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SURFACE_FILL_BUFFER_OFFSET),
+                            SURFACE_FILL_BUFFER_SIZE) == SURFACE_FILL_BUFFER_FNV1A) {
+                bbcpu_set_native(image_base + SURFACE_FILL_BUFFER_OFFSET,
+                                 (const void *)native_surface_fill_buffer);
+                bbcpu_set_native_rc(image_base + SURFACE_FILL_BUFFER_OFFSET,
+                                    native_surface_fill_buffer_rc);
+                bbcpu_recomp_exclude(image_base + SURFACE_FILL_BUFFER_OFFSET,
+                                     SURFACE_FILL_BUFFER_SIZE);
+                ++sops;
+            } else {
+                printf("GNM native: unexpected SurfaceOps::fillBuffer code, left to the game\n");
+            }
         }
         if (sops) {
-            printf("GNM native: %d of 2 SurfaceOps DMA copy bypasses enabled\n", sops);
+            printf("GNM native: %d of 4 SurfaceOps DMA bypasses enabled\n", sops);
         }
     }
 

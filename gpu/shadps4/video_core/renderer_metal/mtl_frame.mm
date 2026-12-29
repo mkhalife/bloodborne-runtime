@@ -2725,19 +2725,105 @@ void CopyBuffer(Owned& o, VkBuffer src, VkBuffer dst, u32 count, const VkBufferC
     }
 }
 
+// Always runs (independent of BB_COPIES_AS_COMPUTE) for non-byte-repeating 32-bit fills such as
+// HTILE fast clears, where MTLBlitCommandEncoder fillBuffer:value: would truncate to one byte.
+static bool FillBufferU32(Owned& o, __unsafe_unretained id<MTLBuffer> dst, u64 base, u64 length,
+                          u32 value) {
+    if ((base & 3u) != 0 || (length & 3u) != 0) {
+        return false;
+    }
+    if (length == 0) {
+        return true;
+    }
+    struct FillU32Args {
+        u64 byte_offset;
+        u32 count;
+        u32 value;
+        u32 vec4;
+        u32 pad;
+    };
+    static_assert(sizeof(FillU32Args) == 24);
+    static id<MTLComputePipelineState> pipeline;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NSString* source = @R"msl(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { ulong byte_offset; uint count; uint value; uint vec4; uint pad; };
+kernel void fill_u32(device uchar* dst [[buffer(0)]],
+                     constant Args& a [[buffer(1)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= a.count) return;
+    if (a.vec4) {
+        *((device uint4*)(dst + a.byte_offset + ulong(i) * 16ul)) = uint4(a.value);
+    } else {
+        *((device uint*)(dst + a.byte_offset + ulong(i) * 4ul)) = a.value;
+    }
+}
+)msl";
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLFunction> function = [library newFunctionWithName:@"fill_u32"];
+        if (function) {
+            pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        }
+        if (!pipeline) {
+            std::printf("Metal fill_u32 kernel: %s\n", error.localizedDescription.UTF8String);
+        }
+    });
+    if (!pipeline) {
+        return false;
+    }
+    if (!o.pending.empty()) {
+        EndEncoders(o);
+    }
+    id<MTLComputeCommandEncoder> enc = ComputeEncoder(o);
+    if (!enc) {
+        return false;
+    }
+    o.compute_cache = {};
+    [enc useResource:dst usage:MTLResourceUsageWrite];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:dst offset:0 atIndex:0];
+    const bool vec4 = ((base | length) & 15u) == 0;
+    const u64 elem_size = vec4 ? 16u : 4u;
+    const NSUInteger tg = std::min<NSUInteger>(256, pipeline.maxTotalThreadsPerThreadgroup);
+    u64 remaining = length / elem_size;
+    u64 cur_offset = base;
+    while (remaining > 0) {
+        const u32 chunk = static_cast<u32>(std::min<u64>(remaining, u64{1} << 30));
+        const FillU32Args args{cur_offset, chunk, value, vec4 ? 1u : 0u, 0u};
+        [enc setBytes:&args length:sizeof(args) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        cur_offset += u64{chunk} * elem_size;
+        remaining -= chunk;
+    }
+    return true;
+}
+
 void FillBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, u32 data) {
     const BufferRef d = ResolveBuffer(dst);
     if (!d.buffer) {
         return;
     }
+    const u64 base = d.offset + offset;
+    if (base >= d.buffer.length) {
+        return;
+    }
+    const u64 length = size == VK_WHOLE_SIZE ? d.buffer.length - base : size;
+    if (length == 0) {
+        return;
+    }
     const u8 b = u8(data);
     if (data != u32(b) * 0x01010101u) {
+        if (FillBufferU32(o, d.buffer, base, length, data)) {
+            return;
+        }
         Log("vkCmdFillBuffer with a pattern of different bytes (filled with its low byte)");
     }
-    const u64 length = size == VK_WHOLE_SIZE ? d.buffer.length - d.offset - offset : size;
     const VkBufferCopy region{0, 0, length};
-    if (BufferAsCompute(o, nil, 0, d.buffer, d.offset + offset, 1, &region, b)) return;
-    [BlitEncoder(o) fillBuffer:d.buffer range:NSMakeRange(d.offset + offset, length) value:b];
+    if (BufferAsCompute(o, nil, 0, d.buffer, base, 1, &region, b)) return;
+    [BlitEncoder(o) fillBuffer:d.buffer range:NSMakeRange(base, length) value:b];
 }
 
 void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size,
