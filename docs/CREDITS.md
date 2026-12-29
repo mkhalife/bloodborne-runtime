@@ -130,6 +130,7 @@ encoders ordered by fences, small copies as compute on Metal (runtime PR #12).
 
 - [MoltenVK](https://github.com/KhronosGroup/MoltenVK) (Apache-2.0). The Metal backend's answers to the renderer's start-up Vulkan queries (`renderer_metal/mtl_vk_caps_profile.inc`) are MoltenVK 1.4.2's answers on an Apple M3 Pro, recorded with `BB_METAL_CAPS=compare` (`tools/vk_caps_profile.py`).
 - [Zydis](https://github.com/zyantific/zydis) (MIT), the x86 decoder of [bbcpu](https://github.com/bloodborne-native/bbcpu)
+- [zlib](https://zlib.net/) by Jean-loup Gailly and Mark Adler (zlib license): `src/runtime_zlib_native.c` contains an altered version of `inflate_fast` (`inffast.c`) and `adler32` matched to the game binary's ABI and struct layout
 - [SDL3](https://www.libsdl.org/) (zlib)
 - [FFmpeg](https://ffmpeg.org/) (LGPL)
 - [Mesa](https://www.mesa3d.org/) KosmicKrisp (MIT, optional)
