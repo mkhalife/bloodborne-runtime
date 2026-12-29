@@ -382,6 +382,28 @@ if (BUILD_TESTING)
         target_include_directories(fmod-native-test PRIVATE src bbcpu/src)
         target_link_libraries(fmod-native-test PRIVATE m)
         list(APPEND BB_TESTS fmod-native-test)
+
+        add_executable(zlib-native-test EXCLUDE_FROM_ALL
+            tests/test_zlib_native.cpp src/runtime_zlib_native.c)
+        target_compile_definitions(zlib-native-test PRIVATE
+            BB_HAVE_BBCPU BB_ZLIB_NATIVE_TEST_EXPORTS)
+        target_compile_options(zlib-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(zlib-native-test PRIVATE src bbcpu/src)
+        list(APPEND BB_TESTS zlib-native-test)
+
+        add_executable(engine-native-test EXCLUDE_FROM_ALL
+            tests/test_engine_native.cpp src/runtime_engine_native.c)
+        target_compile_definitions(engine-native-test PRIVATE
+            BB_HAVE_BBCPU BB_ENGINE_NATIVE_TEST_EXPORTS)
+        target_compile_options(engine-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(engine-native-test PRIVATE src bbcpu/src)
+        list(APPEND BB_TESTS engine-native-test)
     endif()
     if (APPLE AND BB_ARCH STREQUAL "arm64")
         add_executable(native-rc-test EXCLUDE_FROM_ALL tests/test_native_rc.c)

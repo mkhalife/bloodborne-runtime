@@ -129,6 +129,8 @@ void runtime_report(void) {
     runtime_pad_report();
     runtime_savedata_report();
     runtime_file_report();
+    runtime_zlib_native_report();
+    runtime_engine_native_report();
     if (memory_calls_local) {
         atomic_fetch_add_explicit(&memory_calls, memory_calls_local, memory_order_relaxed);
         memory_calls_local = 0;

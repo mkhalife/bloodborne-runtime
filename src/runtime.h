@@ -134,6 +134,12 @@ void runtime_fmod_native_load(uint64_t image_base);
 void runtime_havok_native_load(uint64_t image_base);
 /* Opt-in native FD4::Skeleton bone-matrix kernels (runtime_skel_native.c, BB_NATIVE_SKEL=1). */
 void runtime_skel_native_load(uint64_t image_base);
+/* Native zlib pure-leaf kernels (runtime_zlib_native.c, default enabled, BB_NATIVE_ZLIB=0 opts out). */
+void runtime_zlib_native_load(uint64_t image_base);
+void runtime_zlib_native_report(void);
+/* Native engine hot functions (runtime_engine_native.c, default enabled, BB_NATIVE_ENGINE=0 opts out). */
+void runtime_engine_native_load(uint64_t image_base);
+void runtime_engine_native_report(void);
 #ifdef __APPLE__
 void runtime_flush_pgo_profiles(void);
 #endif
