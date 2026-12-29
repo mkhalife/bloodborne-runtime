@@ -1,18 +1,28 @@
-/* Native replacement for FMOD's 8-line FDN SFXReverb core (0xe106d0, 3463 bytes).
+/* Native ARM64/NEON replacements for hot FMOD mixer & DSP kernels:
  *
- * Signature (SysV x86-64 / bridged ARM64 hostcall):
- *   void fmod_sfx_reverb(void *self, const float *inbuf, float *outbuf,
- *                        int32_t in_channels, uint32_t length, uint32_t speakermask,
- *                        float unused_wet, float drylevel)
+ *   0xdc54a0 (0x0b7 B,  183 B): mono -> stereo gain-accumulate (xmm0, xmm1)
+ *   0xdc5560 (0x0a8 B,  168 B): stereo -> stereo diagonal gain-accumulate (xmm0, xmm1)
+ *   0xdc5610 (0x13c B,  316 B): mono -> 6ch gain-accumulate
+ *   0xdc5750 (0x11a B,  282 B): 6ch -> 6ch diagonal gain-accumulate
+ *   0xdc5870 (0x11c B,  284 B): mono -> 8ch gain-accumulate
+ *   0xdc5990 (0x15a B,  346 B): stereo -> 8ch mix-matrix gain-accumulate (7th arg on stack)
+ *   0xdc5af0 (0x038 B,   56 B): 8ch -> 8ch diagonal gain-accumulate
+ *   0xd84120 (0x2de B,  734 B): MixMatrix linear gain ramp
+ *   0xd82910 (0x1802 B, 6146 B): MixMatrix processor (inlines ramp + all 7 0xdc5* loops)
+ *   0xd921e0 (0xb03 B, 2819 B): 2-pole cascaded one-pole lowpass filter
+ *   0xd88290 (0xce2 B, 3298 B): Echo int16 ring-buffer DSP
+ *   0xe106d0 (0xd87 B, 3463 B): 8-line FDN SFXReverb core (inlines helper 0xe11460)
  *
- * Only internal helper called by the original is 0xe11460 (channel downmix into self+0x08),
- * inlined here directly. Preserves exact IEEE-754 operation order (0 ULP vs guest code),
- * including the +/-1e-15 anti-denormal bias and parameter-smoothing state updates.
+ * All twelve functions are hash-verified against eboot.elf via FNV-1a (the eleven mixer/DSP
+ * functions contain zero fs-relative TLS loads, so raw and post-patch_fs_loads hashes match).
+ * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse, preserving exact
+ * IEEE-754 operation order and rounding (0 ULP vs guest code).
  *
- * Registered via bbcpu_set_native + bbcpu_recomp_exclude (no RcFn since xmm1 carries drylevel
- * and BbGuestRegs does not expose vector registers; FMOD calls this once per mix block).
+ * The eleven mixer/DSP kernels register bbcpu_set_native, bbcpu_set_native_rc, and
+ * bbcpu_recomp_exclude. SFXReverb uses bbcpu_set_native + bbcpu_recomp_exclude (no RcFn since
+ * xmm1 carries drylevel and SFXReverb runs once per mix block).
  *
- * BB_NATIVE_FMOD=1 enables this replacement (default 0 for A/B verification). */
+ * BB_NATIVE_FMOD=1 enables all hash-verified replacements (default 0 for A/B verification). */
 #include "runtime.h"
 #include "cpu/bbcpu.h"
 
@@ -23,22 +33,102 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define BB_FMOD_NEON 1
+#else
+#define BB_FMOD_NEON 0
+#endif
+
 #pragma STDC FP_CONTRACT OFF
 
 #ifdef BB_HAVE_BBCPU
 enum {
+    FMOD_DC54A0_OFFSET = 0xdc54a0u,
+    FMOD_DC54A0_SIZE = 0x0b7u, /* 183 bytes */
+    FMOD_DC5560_OFFSET = 0xdc5560u,
+    FMOD_DC5560_SIZE = 0x0a8u, /* 168 bytes */
+    FMOD_DC5610_OFFSET = 0xdc5610u,
+    FMOD_DC5610_SIZE = 0x13cu, /* 316 bytes */
+    FMOD_DC5750_OFFSET = 0xdc5750u,
+    FMOD_DC5750_SIZE = 0x11au, /* 282 bytes */
+    FMOD_DC5870_OFFSET = 0xdc5870u,
+    FMOD_DC5870_SIZE = 0x11cu, /* 284 bytes */
+    FMOD_DC5990_OFFSET = 0xdc5990u,
+    FMOD_DC5990_SIZE = 0x15au, /* 346 bytes */
+    FMOD_DC5AF0_OFFSET = 0xdc5af0u,
+    FMOD_DC5AF0_SIZE = 0x038u, /* 56 bytes */
+
+    FMOD_MIX_RAMP_OFFSET = 0xd84120u,
+    FMOD_MIX_RAMP_SIZE = 0x2deu, /* 734 bytes */
+    FMOD_MIX_MATRIX_OFFSET = 0xd82910u,
+    FMOD_MIX_MATRIX_SIZE = 0x1802u, /* 6146 bytes */
+
+    FMOD_LOWPASS_OFFSET = 0xd921e0u,
+    FMOD_LOWPASS_SIZE = 0xb03u, /* 2819 bytes */
+    FMOD_ECHO_OFFSET = 0xd88290u,
+    FMOD_ECHO_SIZE = 0xce2u, /* 3298 bytes */
+
     FMOD_SFX_REVERB_OFFSET = 0xe106d0u,
     FMOD_SFX_REVERB_SIZE = 0xd87u, /* 3463 bytes */
     FMOD_DOWNMIX_OFFSET = 0xe11460u,
     FMOD_DOWNMIX_SIZE = 0x221u, /* 545 bytes */
+
+    /* Mutable anti-denormal DC bias global used by 0xd921e0 (0x1e3ce508 initial value). */
+    FMOD_DENORM_BIAS_OFFSET = 0x511d1a4u,
+
+    /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
+    BBCPU_OFF_V0_F0 = 0x90u,
+    BBCPU_OFF_V1_F0 = 0xb0u,
 };
 
+static const uint64_t FMOD_DC54A0_FNV1A = 0xd9affe1247d2072aull;
+static const uint64_t FMOD_DC5560_FNV1A = 0x1fef8b5fcd9eb4d9ull;
+static const uint64_t FMOD_DC5610_FNV1A = 0x51afe7b31b11b835ull;
+static const uint64_t FMOD_DC5750_FNV1A = 0xcf69984e4347138dull;
+static const uint64_t FMOD_DC5870_FNV1A = 0x1623898e6787169aull;
+static const uint64_t FMOD_DC5990_FNV1A = 0xea903817ddebd10eull;
+static const uint64_t FMOD_DC5AF0_FNV1A = 0x28e0afda053386fdull;
+static const uint64_t FMOD_MIX_RAMP_FNV1A = 0x22262f3a869d0b91ull;
+static const uint64_t FMOD_MIX_MATRIX_FNV1A = 0x3462fbdcf66b48f1ull;
+static const uint64_t FMOD_LOWPASS_FNV1A = 0x40721f52802ee252ull;
+static const uint64_t FMOD_ECHO_FNV1A = 0xb9c546e047277b86ull;
 static const uint64_t FMOD_SFX_REVERB_FNV1A = 0xf741033c10df2dfeull;
 static const uint64_t FMOD_DOWNMIX_FNV1A = 0xc6a711c2bb66f710ull;
 
 /* Anti-denormal alternating DC bias constants (0x26901d7d / 0xa6901d7d). */
 static const float FMOD_DENORM_POS = 1.0000000036274937e-15f;
 static const float FMOD_DENORM_NEG = -1.0000000036274937e-15f;
+
+/* MixMatrix near-zero threshold (0x4885580 = 0x37a7c5ac). */
+static const float FMOD_MIX_EPS = 1.9999999494757503e-5f;
+
+/* Lowpass coefficient constants (0x4886608..0x4886620). */
+static const float FMOD_LPF_MAX_CUTOFF = 22000.0f;         /* 0x46abe000 */
+static const float FMOD_LPF_INV_PI = 0.31830987334251404f; /* 0x3ea2f983 */
+static const float FMOD_LPF_INV_2PI = 0.15915493667125702f;/* 0x3e22f983 */
+static const float FMOD_LPF_NEG_3PI = -0.9549295902252197f;/* 0xbf747644 */
+static const float FMOD_LPF_BIAS_HZ = 66000.0f;            /* 0x4780e800 */
+static const float FMOD_LPF_TWO_THIRDS = 0.6666666865348816f; /* 0x3f2aaaab */
+
+/* Echo int16 conversion constants (0x4885a48 / 0x4885a54). */
+static const float FMOD_ECHO_INV_32767 = 3.0518509447574615e-5f; /* 0x38000100 */
+static const float FMOD_ECHO_SCALE_32767 = 32767.0f;             /* 0x46fffe00 */
+
+static uint32_t g_local_denorm_bias = 0x1e3ce508u; /* 9.999999682655225e-21f */
+static uint32_t *g_denorm_bias_ptr = &g_local_denorm_bias;
+
+static inline uint16_t fmod_load_u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline int16_t fmod_load_i16(const uint8_t *p) {
+    int16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 
 static inline uint32_t fmod_load_u32(const uint8_t *p) {
     uint32_t v;
@@ -64,13 +154,76 @@ static inline float fmod_load_f32(const uint8_t *p) {
     return v;
 }
 
+static inline float fmod_bits_f32(uint32_t u) {
+    float v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static inline void fmod_store_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void fmod_store_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void fmod_store_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void fmod_store_f32(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
 
 /* Matches x86 vucomiss a, b; jnz (true iff ordered and unequal). */
 static inline int fmod_ordered_neq(float a, float b) {
     return !isnan(a) && !isnan(b) && a != b;
 }
+
+/* Matches x86 vucomiss a, b; je (true iff equal or unordered/NaN). */
+static inline int fmod_vucomiss_eq(float a, float b) {
+    return isnan(a) || isnan(b) || a == b;
+}
+
+/* Matches x86 vandps |x|, 0x7fffffff; vucomiss |x|, eps; jae (false for < eps or NaN). */
+static inline int fmod_abs_ge_eps(float x) {
+    return fabsf(x) >= FMOD_MIX_EPS;
+}
+
+static inline uint64_t fmod_pop_ret_rc(BbGuestRegs *regs) {
+    uint64_t ret = 0;
+    memcpy(&ret, (const void *)(uintptr_t)regs->r[4], sizeof(ret));
+    regs->r[4] += 8;
+    return ret;
+}
+
+static inline float fmod_cpu_read_xmm0_f32(const BbCpu *cpu) {
+    float v = 0.0f;
+    memcpy(&v, (const uint8_t *)cpu + BBCPU_OFF_V0_F0, sizeof(v));
+    return v;
+}
+
+static inline float fmod_cpu_read_xmm1_f32(const BbCpu *cpu) {
+    float v = 0.0f;
+    memcpy(&v, (const uint8_t *)cpu + BBCPU_OFF_V1_F0, sizeof(v));
+    return v;
+}
+
+#if BB_FMOD_NEON
+static inline float32x4_t fmod_load_f32x4(const float *p) {
+    float32x4_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void fmod_store_f32x4(float *p, float32x4_t v) { memcpy(p, &v, sizeof(v)); }
+
+static inline float32x2_t fmod_load_f32x2(const float *p) {
+    float32x2_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void fmod_store_f32x2(float *p, float32x2_t v) { memcpy(p, &v, sizeof(v)); }
+
+static inline int16x4_t fmod_load_i16x4(const int16_t *p) {
+    int16x4_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void fmod_store_i16x4(int16_t *p, int16x4_t v) { memcpy(p, &v, sizeof(v)); }
+#endif
 
 static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -80,11 +233,1318 @@ static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
     return hash;
 }
 
+/* ============================================================================
+ * 0xdc54a0..0xdc5af0: 7 pure-leaf gain-accumulate inner loops
+ * ============================================================================ */
+
+/* 0xdc54a0: mono -> stereo gain-accumulate. */
+static void fmod_dc54a0_core(const float *in, float *out, uint32_t count, float g0, float g1) {
+    uint32_t blocks = count >> 2;
+#if BB_FMOD_NEON
+    if (blocks) {
+        const float32x4_t g = {g0, g1, g0, g1};
+        do {
+            const float32x4_t s = fmod_load_f32x4(in);
+            const float32x4_t lo = __builtin_shufflevector(s, s, 0, 0, 1, 1);
+            const float32x4_t hi = __builtin_shufflevector(s, s, 2, 2, 3, 3);
+            const float32x4_t o0 = vaddq_f32(vmulq_f32(g, lo), fmod_load_f32x4(out));
+            const float32x4_t o1 = vaddq_f32(vmulq_f32(g, hi), fmod_load_f32x4(out + 4));
+            fmod_store_f32x4(out, o0);
+            fmod_store_f32x4(out + 4, o1);
+            in += 4;
+            out += 8;
+        } while (--blocks);
+    }
+#else
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const float s0 = in[0], s1 = in[1], s2 = in[2], s3 = in[3];
+        out[0] = (g0 * s0) + out[0];
+        out[1] = (g1 * s0) + out[1];
+        out[2] = (g0 * s1) + out[2];
+        out[3] = (g1 * s1) + out[3];
+        out[4] = (g0 * s2) + out[4];
+        out[5] = (g1 * s2) + out[5];
+        out[6] = (g0 * s3) + out[6];
+        out[7] = (g1 * s3) + out[7];
+        in += 4;
+        out += 8;
+    }
+#endif
+    uint32_t tail = count & 3u;
+    while (tail--) {
+        const float s = in[0];
+        out[0] = (g0 * s) + out[0];
+        out[1] = (g1 * s) + out[1];
+        in += 1;
+        out += 2;
+    }
+}
+
+/* 0xdc5560: stereo -> stereo diagonal gain-accumulate. */
+static void fmod_dc5560_core(const float *in, float *out, uint32_t count, float g0, float g1) {
+    uint32_t blocks = count >> 2;
+#if BB_FMOD_NEON
+    if (blocks) {
+        const float32x4_t g = {g0, g1, g0, g1};
+        do {
+            const float32x4_t o0 = vaddq_f32(vmulq_f32(g, fmod_load_f32x4(in)),
+                                             fmod_load_f32x4(out));
+            const float32x4_t o1 = vaddq_f32(vmulq_f32(g, fmod_load_f32x4(in + 4)),
+                                             fmod_load_f32x4(out + 4));
+            fmod_store_f32x4(out, o0);
+            fmod_store_f32x4(out + 4, o1);
+            in += 8;
+            out += 8;
+        } while (--blocks);
+    }
+#else
+    for (uint32_t b = 0; b < blocks; ++b) {
+        out[0] = (g0 * in[0]) + out[0];
+        out[1] = (g1 * in[1]) + out[1];
+        out[2] = (g0 * in[2]) + out[2];
+        out[3] = (g1 * in[3]) + out[3];
+        out[4] = (g0 * in[4]) + out[4];
+        out[5] = (g1 * in[5]) + out[5];
+        out[6] = (g0 * in[6]) + out[6];
+        out[7] = (g1 * in[7]) + out[7];
+        in += 8;
+        out += 8;
+    }
+#endif
+    uint32_t tail = count & 3u;
+    while (tail--) {
+        out[0] = (g0 * in[0]) + out[0];
+        out[1] = (g1 * in[1]) + out[1];
+        in += 2;
+        out += 2;
+    }
+}
+
+/* 0xdc5610: mono -> 6ch gain-accumulate. */
+static void fmod_dc5610_core(const float *in, float *out, uint32_t count,
+                             const float *g0, const float *g1) {
+    if (count == 0u) return;
+    const float a0 = g0[0], a1 = g0[1], a2 = g0[2], a3 = g0[3];
+    const float b0 = g1[0], b1 = g1[1];
+    uint32_t blocks = count >> 2;
+#if BB_FMOD_NEON
+    const float32x4_t v0 = {a0, a1, a2, a3};
+    const float32x4_t v1 = {b0, b1, a0, a1};
+    if (blocks) {
+        const float32x4_t v2 = {a2, a3, b0, b1};
+        do {
+            const float32x4_t s = fmod_load_f32x4(in);
+            const float32x4_t s0 = vdupq_laneq_f32(s, 0);
+            const float32x4_t s01 = __builtin_shufflevector(s, s, 0, 0, 1, 1);
+            const float32x4_t s1 = vdupq_laneq_f32(s, 1);
+            const float32x4_t s2 = vdupq_laneq_f32(s, 2);
+            const float32x4_t s23 = __builtin_shufflevector(s, s, 2, 2, 3, 3);
+            const float32x4_t s3 = vdupq_laneq_f32(s, 3);
+
+            const float32x4_t o0 = vaddq_f32(vmulq_f32(v0, s0), fmod_load_f32x4(out));
+            const float32x4_t o1 = vaddq_f32(vmulq_f32(v1, s01), fmod_load_f32x4(out + 4));
+            const float32x4_t o2 = vaddq_f32(vmulq_f32(v2, s1), fmod_load_f32x4(out + 8));
+            const float32x4_t o3 = vaddq_f32(vmulq_f32(v0, s2), fmod_load_f32x4(out + 12));
+            const float32x4_t o4 = vaddq_f32(vmulq_f32(v1, s23), fmod_load_f32x4(out + 16));
+            const float32x4_t o5 = vaddq_f32(vmulq_f32(v2, s3), fmod_load_f32x4(out + 20));
+
+            fmod_store_f32x4(out, o0);
+            fmod_store_f32x4(out + 4, o1);
+            fmod_store_f32x4(out + 8, o2);
+            fmod_store_f32x4(out + 12, o3);
+            fmod_store_f32x4(out + 16, o4);
+            fmod_store_f32x4(out + 20, o5);
+            in += 4;
+            out += 24;
+        } while (--blocks);
+    }
+    uint32_t tail = count & 3u;
+    if (tail) {
+        const float32x2_t v1_lo = {b0, b1};
+        do {
+            const float32x4_t s0 = vdupq_n_f32(in[0]);
+            const float32x2_t s0_lo = vdup_n_f32(in[0]);
+            fmod_store_f32x4(out, vaddq_f32(vmulq_f32(v0, s0), fmod_load_f32x4(out)));
+            fmod_store_f32x2(out + 4, vadd_f32(vmul_f32(v1_lo, s0_lo), fmod_load_f32x2(out + 4)));
+            in += 1;
+            out += 6;
+        } while (--tail);
+    }
+#else
+    const uint32_t total = count;
+    for (uint32_t i = 0; i < total; ++i) {
+        const float s = in[i];
+        out[0] = (a0 * s) + out[0];
+        out[1] = (a1 * s) + out[1];
+        out[2] = (a2 * s) + out[2];
+        out[3] = (a3 * s) + out[3];
+        out[4] = (b0 * s) + out[4];
+        out[5] = (b1 * s) + out[5];
+        out += 6;
+    }
+    (void)blocks;
+#endif
+}
+
+/* 0xdc5750: 6ch -> 6ch diagonal gain-accumulate. */
+static void fmod_dc5750_core(const float *in, float *out, uint32_t count,
+                             const float *g0, const float *g1) {
+    if (count == 0u) return;
+    const float a0 = g0[0], a1 = g0[1], a2 = g0[2], a3 = g0[3];
+    const float b0 = g1[0], b1 = g1[1];
+    uint32_t blocks = count >> 2;
+#if BB_FMOD_NEON
+    const float32x4_t v0 = {a0, a1, a2, a3};
+    const float32x4_t v1 = {b0, b1, a0, a1};
+    if (blocks) {
+        const float32x4_t v2 = {a2, a3, b0, b1};
+        do {
+            const float32x4_t o0 = vaddq_f32(vmulq_f32(v0, fmod_load_f32x4(in)),
+                                             fmod_load_f32x4(out));
+            const float32x4_t o1 = vaddq_f32(vmulq_f32(v1, fmod_load_f32x4(in + 4)),
+                                             fmod_load_f32x4(out + 4));
+            const float32x4_t o2 = vaddq_f32(vmulq_f32(v2, fmod_load_f32x4(in + 8)),
+                                             fmod_load_f32x4(out + 8));
+            const float32x4_t o3 = vaddq_f32(vmulq_f32(v0, fmod_load_f32x4(in + 12)),
+                                             fmod_load_f32x4(out + 12));
+            const float32x4_t o4 = vaddq_f32(vmulq_f32(v1, fmod_load_f32x4(in + 16)),
+                                             fmod_load_f32x4(out + 16));
+            const float32x4_t o5 = vaddq_f32(vmulq_f32(v2, fmod_load_f32x4(in + 20)),
+                                             fmod_load_f32x4(out + 20));
+            fmod_store_f32x4(out, o0);
+            fmod_store_f32x4(out + 4, o1);
+            fmod_store_f32x4(out + 8, o2);
+            fmod_store_f32x4(out + 12, o3);
+            fmod_store_f32x4(out + 16, o4);
+            fmod_store_f32x4(out + 20, o5);
+            in += 24;
+            out += 24;
+        } while (--blocks);
+    }
+    uint32_t tail = count & 3u;
+    if (tail) {
+        const float32x2_t v1_lo = {b0, b1};
+        do {
+            fmod_store_f32x4(out, vaddq_f32(vmulq_f32(v0, fmod_load_f32x4(in)),
+                                            fmod_load_f32x4(out)));
+            fmod_store_f32x2(out + 4, vadd_f32(vmul_f32(v1_lo, fmod_load_f32x2(in + 4)),
+                                               fmod_load_f32x2(out + 4)));
+            in += 6;
+            out += 6;
+        } while (--tail);
+    }
+#else
+    for (uint32_t i = 0; i < count; ++i) {
+        out[0] = (a0 * in[0]) + out[0];
+        out[1] = (a1 * in[1]) + out[1];
+        out[2] = (a2 * in[2]) + out[2];
+        out[3] = (a3 * in[3]) + out[3];
+        out[4] = (b0 * in[4]) + out[4];
+        out[5] = (b1 * in[5]) + out[5];
+        in += 6;
+        out += 6;
+    }
+    (void)blocks;
+#endif
+}
+
+/* 0xdc5870: mono -> 8ch gain-accumulate. */
+static void fmod_dc5870_core(const float *in, float *out, uint32_t count,
+                             const float *g0, const float *g1) {
+    if (count == 0u) return;
+#if BB_FMOD_NEON
+    const float32x4_t v0 = fmod_load_f32x4(g0);
+    const float32x4_t v1 = fmod_load_f32x4(g1);
+    uint32_t blocks = count >> 2;
+    if (blocks) {
+        do {
+            const float32x4_t s = fmod_load_f32x4(in);
+            const float32x4_t s0 = vdupq_laneq_f32(s, 0);
+            const float32x4_t s1 = vdupq_laneq_f32(s, 1);
+            const float32x4_t s2 = vdupq_laneq_f32(s, 2);
+            const float32x4_t s3 = vdupq_laneq_f32(s, 3);
+            const float32x4_t o0 = vaddq_f32(vmulq_f32(v0, s0), fmod_load_f32x4(out));
+            const float32x4_t o1 = vaddq_f32(vmulq_f32(v1, s0), fmod_load_f32x4(out + 4));
+            const float32x4_t o2 = vaddq_f32(vmulq_f32(v0, s1), fmod_load_f32x4(out + 8));
+            const float32x4_t o3 = vaddq_f32(vmulq_f32(v1, s1), fmod_load_f32x4(out + 12));
+            const float32x4_t o4 = vaddq_f32(vmulq_f32(v0, s2), fmod_load_f32x4(out + 16));
+            const float32x4_t o5 = vaddq_f32(vmulq_f32(v1, s2), fmod_load_f32x4(out + 20));
+            const float32x4_t o6 = vaddq_f32(vmulq_f32(v0, s3), fmod_load_f32x4(out + 24));
+            const float32x4_t o7 = vaddq_f32(vmulq_f32(v1, s3), fmod_load_f32x4(out + 28));
+            fmod_store_f32x4(out, o0);
+            fmod_store_f32x4(out + 4, o1);
+            fmod_store_f32x4(out + 8, o2);
+            fmod_store_f32x4(out + 12, o3);
+            fmod_store_f32x4(out + 16, o4);
+            fmod_store_f32x4(out + 20, o5);
+            fmod_store_f32x4(out + 24, o6);
+            fmod_store_f32x4(out + 28, o7);
+            in += 4;
+            out += 32;
+        } while (--blocks);
+    }
+    uint32_t tail = count & 3u;
+    while (tail--) {
+        const float32x4_t s = vdupq_n_f32(in[0]);
+        fmod_store_f32x4(out, vaddq_f32(vmulq_f32(v0, s), fmod_load_f32x4(out)));
+        fmod_store_f32x4(out + 4, vaddq_f32(vmulq_f32(v1, s), fmod_load_f32x4(out + 4)));
+        in += 1;
+        out += 8;
+    }
+#else
+    const float a0 = g0[0], a1 = g0[1], a2 = g0[2], a3 = g0[3];
+    const float b0 = g1[0], b1 = g1[1], b2 = g1[2], b3 = g1[3];
+    for (uint32_t i = 0; i < count; ++i) {
+        const float s = in[i];
+        out[0] = (a0 * s) + out[0];
+        out[1] = (a1 * s) + out[1];
+        out[2] = (a2 * s) + out[2];
+        out[3] = (a3 * s) + out[3];
+        out[4] = (b0 * s) + out[4];
+        out[5] = (b1 * s) + out[5];
+        out[6] = (b2 * s) + out[6];
+        out[7] = (b3 * s) + out[7];
+        out += 8;
+    }
+#endif
+}
+
+/* 0xdc5990: stereo -> 8ch mix-matrix gain-accumulate.
+ * Matches exact vaddps order: (ch1_gain * in1) + ((ch0_gain * in0) + out). */
+static void fmod_dc5990_core(const float *in, float *out, uint32_t count,
+                             const float *g00, const float *g01,
+                             const float *g10, const float *g11) {
+    if (count == 0u) return;
+#if BB_FMOD_NEON
+    const float32x4_t c0_lo = fmod_load_f32x4(g00);
+    const float32x4_t c0_hi = fmod_load_f32x4(g10);
+    const float32x4_t c1_lo = fmod_load_f32x4(g01);
+    const float32x4_t c1_hi = fmod_load_f32x4(g11);
+    do {
+        const float32x4_t s0 = vdupq_n_f32(in[0]);
+        const float32x4_t s1 = vdupq_n_f32(in[1]);
+        const float32x4_t p0_lo = vmulq_f32(c0_lo, s0);
+        const float32x4_t p0_hi = vmulq_f32(c0_hi, s0);
+        const float32x4_t p1_lo = vmulq_f32(c1_lo, s1);
+        const float32x4_t p1_hi = vmulq_f32(c1_hi, s1);
+        const float32x4_t o0 = vaddq_f32(p1_lo, vaddq_f32(p0_lo, fmod_load_f32x4(out)));
+        const float32x4_t o1 = vaddq_f32(p1_hi, vaddq_f32(p0_hi, fmod_load_f32x4(out + 4)));
+        fmod_store_f32x4(out, o0);
+        fmod_store_f32x4(out + 4, o1);
+        in += 2;
+        out += 8;
+    } while (--count);
+#else
+    const float a0[8] = {g00[0], g00[1], g00[2], g00[3], g10[0], g10[1], g10[2], g10[3]};
+    const float a1[8] = {g01[0], g01[1], g01[2], g01[3], g11[0], g11[1], g11[2], g11[3]};
+    for (uint32_t i = 0; i < count; ++i) {
+        const float s0 = in[0], s1 = in[1];
+        for (int c = 0; c < 8; ++c) {
+            out[c] = (a1[c] * s1) + ((a0[c] * s0) + out[c]);
+        }
+        in += 2;
+        out += 8;
+    }
+#endif
+}
+
+/* 0xdc5af0: 8ch -> 8ch diagonal gain-accumulate. */
+static void fmod_dc5af0_core(const float *in, float *out, uint32_t count,
+                             const float *g0, const float *g1) {
+    if (count == 0u) return;
+#if BB_FMOD_NEON
+    const float32x4_t v0 = fmod_load_f32x4(g0);
+    const float32x4_t v1 = fmod_load_f32x4(g1);
+    do {
+        const float32x4_t o0 = vaddq_f32(vmulq_f32(v0, fmod_load_f32x4(in)),
+                                         fmod_load_f32x4(out));
+        const float32x4_t o1 = vaddq_f32(vmulq_f32(v1, fmod_load_f32x4(in + 4)),
+                                         fmod_load_f32x4(out + 4));
+        fmod_store_f32x4(out, o0);
+        fmod_store_f32x4(out + 4, o1);
+        in += 8;
+        out += 8;
+    } while (--count);
+#else
+    const float a0 = g0[0], a1 = g0[1], a2 = g0[2], a3 = g0[3];
+    const float b0 = g1[0], b1 = g1[1], b2 = g1[2], b3 = g1[3];
+    do {
+        out[0] = (a0 * in[0]) + out[0];
+        out[1] = (a1 * in[1]) + out[1];
+        out[2] = (a2 * in[2]) + out[2];
+        out[3] = (a3 * in[3]) + out[3];
+        out[4] = (b0 * in[4]) + out[4];
+        out[5] = (b1 * in[5]) + out[5];
+        out[6] = (b2 * in[6]) + out[6];
+        out[7] = (b3 * in[7]) + out[7];
+        in += 8;
+        out += 8;
+    } while (--count);
+#endif
+}
+
+/* ============================================================================
+ * 0xd84120: MixMatrix linear gain ramp
+ * ============================================================================ */
+
+static int32_t fmod_mix_ramp_core(void *self_ptr, float *out, const float *in,
+                                  int32_t out_ch, int32_t in_ch, uint32_t ramp_frames) {
+    uint8_t *const s = (uint8_t *)self_ptr;
+    const uint32_t out_stride = (uint32_t)out_ch;
+    const int64_t in_stride = (int64_t)in_ch;
+    const uint32_t in_cnt = (uint32_t)in_ch;
+
+    for (uint32_t f = 0; f < ramp_frames; ++f) {
+        if (out_ch > 0) {
+            const float *const in_frame = in + (int64_t)f * in_stride;
+            float *out_p = out;
+            for (int32_t oc = 0; oc < out_ch; ++oc) {
+                const float out_val = out_p[0];
+                float acc = 0.0f;
+                if (in_ch > 0) {
+                    float *const cur = (float *)(uintptr_t)fmod_load_u64(s + 0x90 + (size_t)oc * 8u);
+                    const float *const delta =
+                        (const float *)(uintptr_t)fmod_load_u64(s + 0xd0 + (size_t)oc * 8u);
+                    uint32_t k = 0;
+                    const uint32_t vec_end = in_cnt & ~15u;
+                    if (vec_end) {
+                        const uintptr_t cur_lo = (uintptr_t)cur;
+                        const uintptr_t cur_hi = (uintptr_t)(cur + (in_cnt - 1u));
+                        const uintptr_t d_lo = (uintptr_t)delta;
+                        const uintptr_t d_hi = (uintptr_t)(delta + (in_cnt - 1u));
+                        const uintptr_t i_lo = (uintptr_t)in_frame;
+                        const uintptr_t i_hi = (uintptr_t)(in_frame + (in_cnt - 1u));
+                        const int overlap_d = (d_lo <= cur_hi) && (cur_lo <= d_hi);
+                        const int overlap_i = (i_lo <= cur_hi) && (cur_lo <= i_hi);
+                        if (!overlap_d && !overlap_i) {
+                            float s1[8] = {0};
+                            float s2[8] = {0};
+#if BB_FMOD_NEON
+                            float32x4_t s1_lo = vdupq_n_f32(0.0f), s1_hi = vdupq_n_f32(0.0f);
+                            float32x4_t s2_lo = vdupq_n_f32(0.0f), s2_hi = vdupq_n_f32(0.0f);
+                            for (; k < vec_end; k += 16u) {
+                                const float32x4_t i0 = fmod_load_f32x4(in_frame + k);
+                                const float32x4_t i1 = fmod_load_f32x4(in_frame + k + 4);
+                                const float32x4_t i2 = fmod_load_f32x4(in_frame + k + 8);
+                                const float32x4_t i3 = fmod_load_f32x4(in_frame + k + 12);
+                                const float32x4_t c0 = fmod_load_f32x4(cur + k);
+                                const float32x4_t c1 = fmod_load_f32x4(cur + k + 4);
+                                const float32x4_t c2 = fmod_load_f32x4(cur + k + 8);
+                                const float32x4_t c3 = fmod_load_f32x4(cur + k + 12);
+                                s1_lo = vaddq_f32(s1_lo, vmulq_f32(i0, c0));
+                                s1_hi = vaddq_f32(s1_hi, vmulq_f32(i1, c1));
+                                s2_lo = vaddq_f32(s2_lo, vmulq_f32(i2, c2));
+                                s2_hi = vaddq_f32(s2_hi, vmulq_f32(i3, c3));
+                                fmod_store_f32x4(cur + k, vaddq_f32(c0, fmod_load_f32x4(delta + k)));
+                                fmod_store_f32x4(cur + k + 4,
+                                                 vaddq_f32(c1, fmod_load_f32x4(delta + k + 4)));
+                                fmod_store_f32x4(cur + k + 8,
+                                                 vaddq_f32(c2, fmod_load_f32x4(delta + k + 8)));
+                                fmod_store_f32x4(cur + k + 12,
+                                                 vaddq_f32(c3, fmod_load_f32x4(delta + k + 12)));
+                            }
+                            fmod_store_f32x4(s1, s1_lo);
+                            fmod_store_f32x4(s1 + 4, s1_hi);
+                            fmod_store_f32x4(s2, s2_lo);
+                            fmod_store_f32x4(s2 + 4, s2_hi);
+#else
+                            for (; k < vec_end; k += 16u) {
+                                for (uint32_t j = 0; j < 8u; ++j) {
+                                    const float c = cur[k + j];
+                                    s1[j] = s1[j] + (in_frame[k + j] * c);
+                                    cur[k + j] = c + delta[k + j];
+                                }
+                                for (uint32_t j = 0; j < 8u; ++j) {
+                                    const float c = cur[k + 8u + j];
+                                    s2[j] = s2[j] + (in_frame[k + 8u + j] * c);
+                                    cur[k + 8u + j] = c + delta[k + 8u + j];
+                                }
+                            }
+#endif
+                            /* Exact AVX reduction: vaddps(s2,s1), fold hi->lo, shuf+add, vhaddps. */
+                            float lo4[4];
+                            for (int j = 0; j < 4; ++j) {
+                                const float v_lo = s2[j] + s1[j];
+                                const float v_hi = s2[j + 4] + s1[j + 4];
+                                lo4[j] = v_lo + v_hi;
+                            }
+                            acc = (lo4[0] + lo4[2]) + (lo4[1] + lo4[3]);
+                        }
+                    }
+                    for (; k < in_cnt; ++k) {
+                        const float c = cur[k];
+                        acc = acc + (c * in_frame[k]);
+                        cur[k] = c + delta[k];
+                    }
+                }
+                out_p[0] = out_val + acc;
+                out_p += 1;
+            }
+            out += out_stride;
+        }
+    }
+
+    const uint16_t rem = (uint16_t)(fmod_load_u16(s + 0x120) - (uint16_t)ramp_frames);
+    fmod_store_u16(s + 0x120, rem);
+    if (rem == 0u) {
+        const int32_t nout = (int32_t)fmod_load_i16(s + 0x48);
+        const int32_t nin = (int32_t)fmod_load_i16(s + 0x4a);
+        const float overall = fmod_load_f32(s + 0x124);
+        for (int32_t oc = 0; oc < nout; ++oc) {
+            if (nin > 0) {
+                const float *const tgt =
+                    (const float *)(uintptr_t)fmod_load_u64(s + 0x50 + (size_t)oc * 8u);
+                float *const cur = (float *)(uintptr_t)fmod_load_u64(s + 0x90 + (size_t)oc * 8u);
+                for (int32_t ic = 0; ic < nin; ++ic) {
+                    cur[ic] = tgt[ic] * overall;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 0xd82910: MixMatrix processor
+ * ============================================================================ */
+
+static int fmod_mix_is_identity(const uint8_t *s, float overall, int dim) {
+    if (fmod_load_u16(s + 0x120) != 0u) return 0;
+    if (!fmod_vucomiss_eq(overall, 1.0f)) return 0;
+    for (int r = 0; r < dim; ++r) {
+        const float *const row = (const float *)(uintptr_t)fmod_load_u64(s + 0x50 + (size_t)r * 8u);
+        for (int c = 0; c < dim; ++c) {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            if (!fmod_vucomiss_eq(row[c], expected)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int32_t fmod_mix_matrix_core(void *self_ptr, float *out, const float *in,
+                                    int32_t out_ch, int32_t in_ch, uint32_t length) {
+    float mat[8][16];
+    memset(mat, 0, sizeof(mat));
+    if (!in) return 0;
+
+    uint8_t *const s = (uint8_t *)self_ptr;
+    const uint32_t rem = (uint32_t)(int32_t)fmod_load_i16(s + 0x120);
+    if (rem != 0u) {
+        const uint32_t n = (rem > length) ? length : rem;
+        fmod_mix_ramp_core(self_ptr, out, in, out_ch, in_ch, n);
+        length -= n;
+        out += (uint32_t)((int32_t)n * out_ch);
+        in += (uint32_t)((int32_t)n * in_ch);
+    }
+    if (length == 0u) return 0;
+
+    const float overall = fmod_load_f32(s + 0x124);
+    if (!fmod_abs_ge_eps(overall)) return 0;
+
+    const int32_t nout_i = (int32_t)fmod_load_i16(s + 0x48);
+    const int32_t nin = (int32_t)fmod_load_i16(s + 0x4a);
+    if (nout_i < 0 || nout_i > 8 || nin > 16) return 0;
+    const uint32_t nout = (uint32_t)nout_i;
+    if (nout != 0u && nin > 0) {
+        for (uint32_t r = 0; r < nout; ++r) {
+            const float *const src =
+                (const float *)(uintptr_t)fmod_load_u64(s + 0x90 + (size_t)r * 8u);
+            if (!src) continue;
+            memcpy(mat[r], src, (size_t)nin * sizeof(float));
+        }
+    }
+
+    if (out_ch == 8 && in_ch == 8) {
+        if (fmod_mix_is_identity(s, overall, 8)) {
+            const float g0[4] = {mat[0][0], mat[1][1], mat[2][2], mat[3][3]};
+            const float g1[4] = {mat[4][4], mat[5][5], mat[6][6], mat[7][7]};
+            fmod_dc5af0_core(in, out, length, g0, g1);
+            return 0;
+        }
+        for (uint32_t f = 0; f < length; ++f) {
+            for (int r = 0; r < 8; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < 8; ++c) {
+                    acc = acc + (in[c] * mat[r][c]);
+                }
+                out[r] = out[r] + acc;
+            }
+            in += 8;
+            out += 8;
+        }
+        return 0;
+    }
+
+    if (out_ch == 8 && in_ch == 2) {
+        const int non_front =
+            fmod_abs_ge_eps(mat[0][1]) || fmod_abs_ge_eps(mat[1][0]) ||
+            fmod_abs_ge_eps(mat[2][0]) || fmod_abs_ge_eps(mat[2][1]) ||
+            fmod_abs_ge_eps(mat[3][0]) || fmod_abs_ge_eps(mat[3][1]) ||
+            fmod_abs_ge_eps(mat[4][0]) || fmod_abs_ge_eps(mat[4][1]) ||
+            fmod_abs_ge_eps(mat[5][0]) || fmod_abs_ge_eps(mat[5][1]) ||
+            fmod_abs_ge_eps(mat[6][0]) || fmod_abs_ge_eps(mat[6][1]) ||
+            fmod_abs_ge_eps(mat[7][0]) || fmod_abs_ge_eps(mat[7][1]);
+        if (non_front) {
+            const float g00[4] = {mat[0][0], mat[1][0], mat[2][0], mat[3][0]};
+            const float g01[4] = {mat[0][1], mat[1][1], mat[2][1], mat[3][1]};
+            const float g10[4] = {mat[4][0], mat[5][0], mat[6][0], mat[7][0]};
+            const float g11[4] = {mat[4][1], mat[5][1], mat[6][1], mat[7][1]};
+            fmod_dc5990_core(in, out, length, g00, g01, g10, g11);
+        } else {
+            const float m00 = mat[0][0], m11 = mat[1][1];
+            for (uint32_t f = 0; f < length; ++f) {
+                out[0] = (m00 * in[0]) + out[0];
+                out[1] = (m11 * in[1]) + out[1];
+                in += 2;
+                out += 8;
+            }
+        }
+        return 0;
+    }
+
+    if (out_ch == 8 && in_ch == 1) {
+        const float g0[4] = {mat[0][0], mat[1][0], mat[2][0], mat[3][0]};
+        const float g1[4] = {mat[4][0], mat[5][0], mat[6][0], mat[7][0]};
+        fmod_dc5870_core(in, out, length, g0, g1);
+        return 0;
+    }
+
+    if (out_ch == 6 && in_ch == 1) {
+        const float g0[4] = {mat[0][0], mat[1][0], mat[2][0], mat[3][0]};
+        const float g1[4] = {mat[4][0], mat[5][0], mat[0][0], mat[1][0]};
+        while (((uintptr_t)out & 15u) != 0u && length > 0u) {
+            const float x = in[0];
+            out[0] = (g0[0] * x) + out[0];
+            out[1] = (g0[1] * x) + out[1];
+            out[2] = (g0[2] * x) + out[2];
+            out[3] = (g0[3] * x) + out[3];
+            out[4] = (g1[0] * x) + out[4];
+            out[5] = (g1[1] * x) + out[5];
+            in += 1;
+            out += 6;
+            length -= 1u;
+        }
+        fmod_dc5610_core(in, out, length, g0, g1);
+        return 0;
+    }
+
+    if (out_ch == 6 && in_ch == 2) {
+        const int non_front =
+            fmod_abs_ge_eps(mat[0][1]) || fmod_abs_ge_eps(mat[1][0]) ||
+            fmod_abs_ge_eps(mat[2][0]) || fmod_abs_ge_eps(mat[2][1]) ||
+            fmod_abs_ge_eps(mat[3][0]) || fmod_abs_ge_eps(mat[3][1]) ||
+            fmod_abs_ge_eps(mat[4][0]) || fmod_abs_ge_eps(mat[4][1]) ||
+            fmod_abs_ge_eps(mat[5][0]) || fmod_abs_ge_eps(mat[5][1]);
+        if (non_front) {
+            const float c0[4] = {mat[0][0], mat[1][0], mat[2][0], mat[3][0]};
+            const float c1[4] = {mat[0][1], mat[1][1], mat[2][1], mat[3][1]};
+            const float m40 = mat[4][0], m41 = mat[4][1];
+            const float m50 = mat[5][0], m51 = mat[5][1];
+#if BB_FMOD_NEON
+            const float32x4_t vc0 = fmod_load_f32x4(c0);
+            const float32x4_t vc1 = fmod_load_f32x4(c1);
+            for (uint32_t f = 0; f < length; ++f) {
+                const float x0 = in[0], x1 = in[1];
+                const float32x4_t t0 = vaddq_f32(vmulq_f32(vc0, vdupq_n_f32(x0)),
+                                                 fmod_load_f32x4(out));
+                fmod_store_f32x4(out, vaddq_f32(t0, vmulq_f32(vc1, vdupq_n_f32(x1))));
+                out[4] = ((m40 * x0) + out[4]) + (m41 * x1);
+                out[5] = ((m50 * x0) + out[5]) + (m51 * x1);
+                in += 2;
+                out += 6;
+            }
+#else
+            for (uint32_t f = 0; f < length; ++f) {
+                const float x0 = in[0], x1 = in[1];
+                out[0] = ((c0[0] * x0) + out[0]) + (c1[0] * x1);
+                out[1] = ((c0[1] * x0) + out[1]) + (c1[1] * x1);
+                out[2] = ((c0[2] * x0) + out[2]) + (c1[2] * x1);
+                out[3] = ((c0[3] * x0) + out[3]) + (c1[3] * x1);
+                out[4] = ((m40 * x0) + out[4]) + (m41 * x1);
+                out[5] = ((m50 * x0) + out[5]) + (m51 * x1);
+                in += 2;
+                out += 6;
+            }
+#endif
+        } else {
+            const float m00 = mat[0][0], m11 = mat[1][1];
+            for (uint32_t f = 0; f < length; ++f) {
+                out[0] = (m00 * in[0]) + out[0];
+                out[1] = (m11 * in[1]) + out[1];
+                in += 2;
+                out += 6;
+            }
+        }
+        return 0;
+    }
+
+    if (out_ch == 6 && in_ch == 6) {
+        if (fmod_mix_is_identity(s, overall, 6)) {
+            const float g0[4] = {mat[0][0], mat[1][1], mat[2][2], mat[3][3]};
+            const float g1[4] = {mat[4][4], mat[5][5], mat[0][0], mat[1][1]};
+            while (((uintptr_t)out & 15u) != 0u && length > 0u) {
+                out[0] = (g0[0] * in[0]) + out[0];
+                out[1] = (g0[1] * in[1]) + out[1];
+                out[2] = (g0[2] * in[2]) + out[2];
+                out[3] = (g0[3] * in[3]) + out[3];
+                out[4] = (g1[0] * in[4]) + out[4];
+                out[5] = (g1[1] * in[5]) + out[5];
+                in += 6;
+                out += 6;
+                length -= 1u;
+            }
+            fmod_dc5750_core(in, out, length, g0, g1);
+            return 0;
+        }
+        for (uint32_t f = 0; f < length; ++f) {
+            const float x0 = in[0], x1 = in[1], x2 = in[2];
+            const float x3 = in[3], x4 = in[4], x5 = in[5];
+            for (int r = 0; r < 6; ++r) {
+                float acc = (x0 * mat[r][0]) + (x1 * mat[r][1]);
+                acc = acc + (x2 * mat[r][2]);
+                acc = acc + (x3 * mat[r][3]);
+                acc = acc + (x4 * mat[r][4]);
+                acc = acc + (x5 * mat[r][5]);
+                out[r] = acc + out[r];
+            }
+            in += 6;
+            out += 6;
+        }
+        return 0;
+    }
+
+    if (out_ch == 2 && in_ch == 2) {
+        const float m00 = mat[0][0], m01 = mat[0][1];
+        const float m10 = mat[1][0], m11 = mat[1][1];
+        if (!fmod_abs_ge_eps(m01) && !fmod_abs_ge_eps(m10)) {
+            while (((uintptr_t)out & 15u) != 0u && length > 0u) {
+                out[0] = (m00 * in[0]) + out[0];
+                out[1] = (m11 * in[1]) + out[1];
+                in += 2;
+                out += 2;
+                length -= 1u;
+            }
+            fmod_dc5560_core(in, out, length, m00, m11);
+        } else {
+#if BB_FMOD_NEON
+            const float32x4_t g0 = {m00, m10, m00, m10};
+            const float32x4_t g1 = {m01, m11, m01, m11};
+            uint32_t blocks = length >> 2;
+            while (blocks--) {
+                const float32x4_t a = fmod_load_f32x4(in);
+                const float32x4_t b = fmod_load_f32x4(in + 4);
+                const float32x4_t a0 = __builtin_shufflevector(a, a, 0, 0, 2, 2);
+                const float32x4_t a1 = __builtin_shufflevector(a, a, 1, 1, 3, 3);
+                const float32x4_t b0 = __builtin_shufflevector(b, b, 0, 0, 2, 2);
+                const float32x4_t b1 = __builtin_shufflevector(b, b, 1, 1, 3, 3);
+                const float32x4_t o0 = vaddq_f32(vaddq_f32(vmulq_f32(g0, a0), fmod_load_f32x4(out)),
+                                                 vmulq_f32(g1, a1));
+                const float32x4_t o1 = vaddq_f32(vaddq_f32(vmulq_f32(g0, b0),
+                                                           fmod_load_f32x4(out + 4)),
+                                                 vmulq_f32(g1, b1));
+                fmod_store_f32x4(out, o0);
+                fmod_store_f32x4(out + 4, o1);
+                in += 8;
+                out += 8;
+            }
+            uint32_t tail = length & 3u;
+            while (tail--) {
+                const float x0 = in[0], x1 = in[1];
+                out[0] = ((m00 * x0) + out[0]) + (m01 * x1);
+                out[1] = ((m10 * x0) + out[1]) + (m11 * x1);
+                in += 2;
+                out += 2;
+            }
+#else
+            for (uint32_t f = 0; f < length; ++f) {
+                const float x0 = in[0], x1 = in[1];
+                out[0] = ((m00 * x0) + out[0]) + (m01 * x1);
+                out[1] = ((m10 * x0) + out[1]) + (m11 * x1);
+                in += 2;
+                out += 2;
+            }
+#endif
+        }
+        return 0;
+    }
+
+    if (out_ch == 2 && in_ch == 1) {
+        const float m00 = mat[0][0], m10 = mat[1][0];
+        while ((((uintptr_t)out & 15u) != 0u || ((uintptr_t)in & 15u) != 0u) && length > 0u) {
+            const float x = in[0];
+            out[0] = (m00 * x) + out[0];
+            out[1] = (m10 * x) + out[1];
+            in += 1;
+            out += 2;
+            length -= 1u;
+        }
+        fmod_dc54a0_core(in, out, length, m00, m10);
+        return 0;
+    }
+
+    if (out_ch == 2 && in_ch != 1 && in_ch != 2) {
+        /* Matches d830bd..d830c3 falling through to generic path for non-1/2 in_ch. */
+    }
+
+    /* Generic matrix multiply (d83762..d83975). */
+    const uint32_t out_stride = (uint32_t)out_ch;
+    const int64_t in_stride = (int64_t)in_ch;
+    const uint32_t in_cnt = (uint32_t)in_ch;
+    for (uint32_t f = 0; f < length; ++f) {
+        if (out_ch > 0) {
+            const float *const in_frame = in + (int64_t)f * in_stride;
+            for (int32_t oc = 0; oc < out_ch; ++oc) {
+                const float out_val = out[oc];
+                float acc = 0.0f;
+                if (in_ch > 0) {
+                    const uint32_t vec_end = (in_cnt / 24u) * 24u;
+                    uint32_t k = 0;
+                    if (vec_end) {
+                        float s1[8] = {0}, s2[8] = {0}, s3[8] = {0};
+                        for (; k < vec_end; k += 24u) {
+                            for (uint32_t j = 0; j < 8u; ++j) {
+                                s1[j] = s1[j] + (in_frame[k + j] * mat[oc][k + j]);
+                                s2[j] = s2[j] + (in_frame[k + 8u + j] * mat[oc][k + 8u + j]);
+                                s3[j] = s3[j] + (in_frame[k + 16u + j] * mat[oc][k + 16u + j]);
+                            }
+                        }
+                        float lo4[4];
+                        for (int j = 0; j < 4; ++j) {
+                            const float v_lo = s3[j] + (s2[j] + s1[j]);
+                            const float v_hi = s3[j + 4] + (s2[j + 4] + s1[j + 4]);
+                            lo4[j] = v_lo + v_hi;
+                        }
+                        acc = (lo4[0] + lo4[2]) + (lo4[1] + lo4[3]);
+                    }
+                    for (; k < in_cnt; ++k) {
+                        acc = acc + (in_frame[k] * mat[oc][k]);
+                    }
+                }
+                out[oc] = out_val + acc;
+            }
+            out += out_stride;
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 0xd921e0: 2-pole cascaded one-pole lowpass filter
+ * ============================================================================ */
+
+static int32_t fmod_lowpass_core(void *self_ptr, const float *in, float *out,
+                                 uint32_t length, int32_t channels) {
+    if (!in) return 0;
+    uint8_t *const s = (uint8_t *)self_ptr;
+
+    const float last_cutoff = fmod_load_f32(s + 0x1d8);
+    const float cutoff = fmod_load_f32(s + 0x1dc);
+    float coeff;
+    if (fmod_ordered_neq(last_cutoff, cutoff)) {
+        fmod_store_f32(s + 0x1d8, cutoff);
+        if (cutoff >= FMOD_LPF_MAX_CUTOFF) {
+            coeff = 1.0f;
+            fmod_store_f32(s + 0x260, coeff);
+            const size_t bytes = (size_t)((int64_t)channels * (int64_t)length) * sizeof(float);
+            memmove(out, in, bytes);
+            return 0;
+        }
+        const uint8_t *const sys = (const uint8_t *)(uintptr_t)fmod_load_u64(s + 0x28);
+        const float fsr = (float)fmod_load_i32(sys + 0x7c8);
+        const float fc_thresh = fsr * FMOD_LPF_INV_2PI;
+        if (fc_thresh >= cutoff) {
+            const float w1 = 1.0f / fsr;
+            const float w2 = FMOD_LPF_INV_PI / cutoff;
+            coeff = w1 / (w1 + w2);
+        } else {
+            const float num = cutoff - fc_thresh;
+            const float den = (fsr * FMOD_LPF_NEG_3PI) + FMOD_LPF_BIAS_HZ;
+            coeff = (num / den) + FMOD_LPF_TWO_THIRDS;
+        }
+        fmod_store_f32(s + 0x260, coeff);
+    } else {
+        coeff = fmod_load_f32(s + 0x260);
+    }
+
+    const uint16_t mask = fmod_load_u16(s + 0x48);
+    const uint32_t ch_mask = (1u << ((uint32_t)channels & 31u)) - 1u;
+    if (fmod_vucomiss_eq(coeff, 1.0f) || (mask & ch_mask) == 0u) {
+        const size_t bytes = (size_t)((int64_t)channels * (int64_t)length) * sizeof(float);
+        memmove(out, in, bytes);
+        return 0;
+    }
+    if (fmod_vucomiss_eq(coeff, 0.0f)) {
+        const size_t bytes = (size_t)((int64_t)channels * (int64_t)length) * sizeof(float);
+        memset(out, 0, bytes);
+        for (int32_t ch = 0; ch < channels; ++ch) {
+            fmod_store_u64(s + 0x1e0 + (size_t)ch * 8u, 0u);
+        }
+        return 0;
+    }
+
+    uint32_t *const dp = g_denorm_bias_ptr;
+
+    if (channels == 1 && (mask & 1u) != 0u) {
+        float z1 = fmod_load_f32(s + 0x1e0);
+        float z2 = fmod_load_f32(s + 0x1e4);
+        for (uint32_t f = 0; f < length; ++f) {
+            const float dc = fmod_bits_f32(fmod_load_u32((const uint8_t *)dp));
+            const float x = in[f] + dc;
+            z1 = z1 + (coeff * (x - z1));
+            z2 = z2 + (coeff * (z1 - z2));
+            out[f] = z2;
+            fmod_store_u32((uint8_t *)dp, fmod_load_u32((const uint8_t *)dp) ^ 0x80000000u);
+        }
+        fmod_store_f32(s + 0x1e0, z1);
+        fmod_store_f32(s + 0x1e4, z2);
+        return 0;
+    }
+
+    if (channels == 8 && (mask & 0xffu) == 0xffu) {
+#if BB_FMOD_NEON
+        float32x4_t z1_lo = {fmod_load_f32(s + 0x1e0), fmod_load_f32(s + 0x1e8),
+                             fmod_load_f32(s + 0x1f0), fmod_load_f32(s + 0x1f8)};
+        float32x4_t z2_lo = {fmod_load_f32(s + 0x1e4), fmod_load_f32(s + 0x1ec),
+                             fmod_load_f32(s + 0x1f4), fmod_load_f32(s + 0x1fc)};
+        float32x4_t z1_hi = {fmod_load_f32(s + 0x200), fmod_load_f32(s + 0x208),
+                             fmod_load_f32(s + 0x210), fmod_load_f32(s + 0x218)};
+        float32x4_t z2_hi = {fmod_load_f32(s + 0x204), fmod_load_f32(s + 0x20c),
+                             fmod_load_f32(s + 0x214), fmod_load_f32(s + 0x21c)};
+        const float32x4_t cv = vdupq_n_f32(coeff);
+        for (uint32_t f = 0; f < length; ++f) {
+            const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+            const float32x4_t dv = vdupq_n_f32(fmod_bits_f32(du));
+            const float32x4_t x_lo = vaddq_f32(fmod_load_f32x4(in), dv);
+            const float32x4_t x_hi = vaddq_f32(fmod_load_f32x4(in + 4), dv);
+            z1_lo = vaddq_f32(z1_lo, vmulq_f32(cv, vsubq_f32(x_lo, z1_lo)));
+            z1_hi = vaddq_f32(z1_hi, vmulq_f32(cv, vsubq_f32(x_hi, z1_hi)));
+            z2_lo = vaddq_f32(z2_lo, vmulq_f32(cv, vsubq_f32(z1_lo, z2_lo)));
+            z2_hi = vaddq_f32(z2_hi, vmulq_f32(cv, vsubq_f32(z1_hi, z2_hi)));
+            fmod_store_f32x4(out, z2_lo);
+            fmod_store_f32x4(out + 4, z2_hi);
+            fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            in += 8;
+            out += 8;
+        }
+        float tmp1_lo[4], tmp2_lo[4], tmp1_hi[4], tmp2_hi[4];
+        fmod_store_f32x4(tmp1_lo, z1_lo);
+        fmod_store_f32x4(tmp2_lo, z2_lo);
+        fmod_store_f32x4(tmp1_hi, z1_hi);
+        fmod_store_f32x4(tmp2_hi, z2_hi);
+        for (int c = 0; c < 4; ++c) {
+            fmod_store_f32(s + 0x1e0 + (size_t)c * 8u, tmp1_lo[c]);
+            fmod_store_f32(s + 0x1e4 + (size_t)c * 8u, tmp2_lo[c]);
+            fmod_store_f32(s + 0x200 + (size_t)c * 8u, tmp1_hi[c]);
+            fmod_store_f32(s + 0x204 + (size_t)c * 8u, tmp2_hi[c]);
+        }
+#else
+        float z1[8], z2[8];
+        for (int c = 0; c < 8; ++c) {
+            z1[c] = fmod_load_f32(s + 0x1e0 + (size_t)c * 8u);
+            z2[c] = fmod_load_f32(s + 0x1e4 + (size_t)c * 8u);
+        }
+        for (uint32_t f = 0; f < length; ++f) {
+            const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+            const float dc = fmod_bits_f32(du);
+            for (int c = 0; c < 8; ++c) {
+                const float x = in[c] + dc;
+                z1[c] = z1[c] + (coeff * (x - z1[c]));
+            }
+            for (int c = 0; c < 8; ++c) {
+                z2[c] = z2[c] + (coeff * (z1[c] - z2[c]));
+                out[c] = z2[c];
+            }
+            fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            in += 8;
+            out += 8;
+        }
+        for (int c = 0; c < 8; ++c) {
+            fmod_store_f32(s + 0x1e0 + (size_t)c * 8u, z1[c]);
+            fmod_store_f32(s + 0x1e4 + (size_t)c * 8u, z2[c]);
+        }
+#endif
+        return 0;
+    }
+
+    if (channels == 6 && (mask & 0x3fu) == 0x3fu) {
+#if BB_FMOD_NEON
+        float32x4_t z1_lo = {fmod_load_f32(s + 0x1e0), fmod_load_f32(s + 0x1e8),
+                             fmod_load_f32(s + 0x1f0), fmod_load_f32(s + 0x1f8)};
+        float32x4_t z2_lo = {fmod_load_f32(s + 0x1e4), fmod_load_f32(s + 0x1ec),
+                             fmod_load_f32(s + 0x1f4), fmod_load_f32(s + 0x1fc)};
+        float32x2_t z1_hi = {fmod_load_f32(s + 0x200), fmod_load_f32(s + 0x208)};
+        float32x2_t z2_hi = {fmod_load_f32(s + 0x204), fmod_load_f32(s + 0x20c)};
+        const float32x4_t cv4 = vdupq_n_f32(coeff);
+        const float32x2_t cv2 = vdup_n_f32(coeff);
+        for (uint32_t f = 0; f < length; ++f) {
+            const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+            const float dc = fmod_bits_f32(du);
+            const float32x4_t dv4 = vdupq_n_f32(dc);
+            const float32x2_t dv2 = vdup_n_f32(dc);
+            const float32x4_t x_lo = vaddq_f32(fmod_load_f32x4(in), dv4);
+            const float32x2_t x_hi = vadd_f32(fmod_load_f32x2(in + 4), dv2);
+            z1_lo = vaddq_f32(z1_lo, vmulq_f32(cv4, vsubq_f32(x_lo, z1_lo)));
+            z1_hi = vadd_f32(z1_hi, vmul_f32(cv2, vsub_f32(x_hi, z1_hi)));
+            z2_lo = vaddq_f32(z2_lo, vmulq_f32(cv4, vsubq_f32(z1_lo, z2_lo)));
+            z2_hi = vadd_f32(z2_hi, vmul_f32(cv2, vsub_f32(z1_hi, z2_hi)));
+            fmod_store_f32x4(out, z2_lo);
+            fmod_store_f32x2(out + 4, z2_hi);
+            fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            in += 6;
+            out += 6;
+        }
+        float tmp1_lo[4], tmp2_lo[4], tmp1_hi[2], tmp2_hi[2];
+        fmod_store_f32x4(tmp1_lo, z1_lo);
+        fmod_store_f32x4(tmp2_lo, z2_lo);
+        fmod_store_f32x2(tmp1_hi, z1_hi);
+        fmod_store_f32x2(tmp2_hi, z2_hi);
+        for (int c = 0; c < 4; ++c) {
+            fmod_store_f32(s + 0x1e0 + (size_t)c * 8u, tmp1_lo[c]);
+            fmod_store_f32(s + 0x1e4 + (size_t)c * 8u, tmp2_lo[c]);
+        }
+        for (int c = 0; c < 2; ++c) {
+            fmod_store_f32(s + 0x200 + (size_t)c * 8u, tmp1_hi[c]);
+            fmod_store_f32(s + 0x204 + (size_t)c * 8u, tmp2_hi[c]);
+        }
+#else
+        float z1[6], z2[6];
+        for (int c = 0; c < 6; ++c) {
+            z1[c] = fmod_load_f32(s + 0x1e0 + (size_t)c * 8u);
+            z2[c] = fmod_load_f32(s + 0x1e4 + (size_t)c * 8u);
+        }
+        for (uint32_t f = 0; f < length; ++f) {
+            const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+            const float dc = fmod_bits_f32(du);
+            for (int c = 0; c < 6; ++c) {
+                const float x = in[c] + dc;
+                z1[c] = z1[c] + (coeff * (x - z1[c]));
+            }
+            for (int c = 0; c < 6; ++c) {
+                z2[c] = z2[c] + (coeff * (z1[c] - z2[c]));
+                out[c] = z2[c];
+            }
+            fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            in += 6;
+            out += 6;
+        }
+        for (int c = 0; c < 6; ++c) {
+            fmod_store_f32(s + 0x1e0 + (size_t)c * 8u, z1[c]);
+            fmod_store_f32(s + 0x1e4 + (size_t)c * 8u, z2[c]);
+        }
+#endif
+        return 0;
+    }
+
+    if (channels == 2 && (mask & 3u) == 3u) {
+        float z1_0 = fmod_load_f32(s + 0x1e0), z2_0 = fmod_load_f32(s + 0x1e4);
+        float z1_1 = fmod_load_f32(s + 0x1e8), z2_1 = fmod_load_f32(s + 0x1ec);
+        for (uint32_t f = 0; f < length; ++f) {
+            const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+            const float dc = fmod_bits_f32(du);
+            const float x0 = in[0] + dc;
+            const float x1 = in[1] + dc;
+            z1_0 = z1_0 + (coeff * (x0 - z1_0));
+            z1_1 = z1_1 + (coeff * (x1 - z1_1));
+            z2_0 = z2_0 + (coeff * (z1_0 - z2_0));
+            z2_1 = z2_1 + (coeff * (z1_1 - z2_1));
+            out[0] = z2_0;
+            out[1] = z2_1;
+            fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            in += 2;
+            out += 2;
+        }
+        fmod_store_f32(s + 0x1e0, z1_0);
+        fmod_store_f32(s + 0x1e4, z2_0);
+        fmod_store_f32(s + 0x1e8, z1_1);
+        fmod_store_f32(s + 0x1ec, z2_1);
+        return 0;
+    }
+
+    if (channels <= 0) return 0;
+
+    /* Generic per-channel path (d92a97..d92cde). */
+    const int64_t ch_stride = (int64_t)channels;
+    for (int32_t ch = 0; ch < channels; ++ch) {
+        if (((uint32_t)mask & (1u << (uint32_t)ch)) == 0u) {
+            for (uint32_t f = 0; f < length; ++f) {
+                const size_t idx = (size_t)((int64_t)f * ch_stride + ch);
+                out[idx] = in[idx];
+            }
+        } else {
+            float z1 = fmod_load_f32(s + 0x1e0 + (size_t)ch * 8u);
+            float z2 = fmod_load_f32(s + 0x1e4 + (size_t)ch * 8u);
+            for (uint32_t f = 0; f < length; ++f) {
+                const uint32_t du = fmod_load_u32((const uint8_t *)dp);
+                const float dc = fmod_bits_f32(du);
+                const size_t idx = (size_t)((int64_t)f * ch_stride + ch);
+                const float x = in[idx] + dc;
+                z1 = z1 + (coeff * (x - z1));
+                z2 = z2 + (coeff * (z1 - z2));
+                out[idx] = z2;
+                fmod_store_u32((uint8_t *)dp, du ^ 0x80000000u);
+            }
+            fmod_store_f32(s + 0x1e0 + (size_t)ch * 8u, z1);
+            fmod_store_f32(s + 0x1e4 + (size_t)ch * 8u, z2);
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 0xd88290: Echo int16 ring-buffer DSP
+ * ============================================================================ */
+
+static inline int16_t fmod_echo_clamp_i16(float w) {
+    /* Matches x86 vucomiss w, 1.0f; ja 32767; vucomiss w, -1.0f; jb -32768.
+     * NaN fails both ordered comparisons, so ja is false and jb is true -> -32768. */
+    if (w > 1.0f) return 32767;
+    if (!(w >= -1.0f)) return -32768;
+    return (int16_t)(int32_t)(w * FMOD_ECHO_SCALE_32767);
+}
+
+#if BB_FMOD_NEON
+static inline float32x4_t fmod_echo_step4(float32x4_t in_v, int16x4_t d_i16,
+                                          float32x4_t dry_v, float32x4_t wet_v,
+                                          float32x4_t fb_v, int16x4_t *d_out) {
+    const float32x4_t inv_s = vdupq_n_f32(FMOD_ECHO_INV_32767);
+    const float32x4_t scale_s = vdupq_n_f32(FMOD_ECHO_SCALE_32767);
+    const float32x4_t one_v = vdupq_n_f32(1.0f);
+    const float32x4_t neg_one_v = vdupq_n_f32(-1.0f);
+    const int32x4_t max_i = vdupq_n_s32(32767);
+    const int32x4_t min_i = vdupq_n_s32(-32768);
+
+    const float32x4_t d = vmulq_f32(vcvtq_f32_s32(vmovl_s16(d_i16)), inv_s);
+    const float32x4_t out_v = vaddq_f32(vmulq_f32(in_v, dry_v), vmulq_f32(d, wet_v));
+    const float32x4_t w = vaddq_f32(in_v, vmulq_f32(d, fb_v));
+
+    const uint32x4_t gt_one = vcgtq_f32(w, one_v);
+    const uint32x4_t ge_neg_one = vcgeq_f32(w, neg_one_v);
+    const int32x4_t trunc_v = vcvtq_s32_f32(vmulq_f32(w, scale_s));
+    const int32x4_t clamped_lo = vbslq_s32(ge_neg_one, trunc_v, min_i);
+    const int32x4_t clamped = vbslq_s32(gt_one, max_i, clamped_lo);
+    *d_out = vmovn_s32(clamped);
+    return out_v;
+}
+#endif
+
+static int32_t fmod_echo_core(void *self_ptr, const float *in, float *out,
+                              uint32_t length, int32_t channels) {
+    if (!in) return 0;
+    uint8_t *const s = (uint8_t *)self_ptr;
+
+    const uint16_t mask = fmod_load_u16(s + 0x48);
+    const uint16_t prev_mask = fmod_load_u16(s + 0x22c);
+    if (mask != prev_mask) {
+        if (channels != 0) {
+            const uint32_t diff = (uint32_t)(mask ^ prev_mask);
+            const int32_t total = (int32_t)(fmod_load_u32(s + 0x218) * (uint32_t)channels);
+            int16_t *const dbuf = (int16_t *)(uintptr_t)fmod_load_u64(s + 0x200);
+            for (int32_t ch = 0; ch < channels; ++ch) {
+                if ((diff & (1u << (uint32_t)ch)) != 0u) {
+                    for (int32_t idx = ch; idx < total; idx += channels) {
+                        dbuf[idx] = 0;
+                    }
+                }
+            }
+        }
+        fmod_store_u16(s + 0x22c, mask);
+    }
+
+    int16_t *const delay_buf = (int16_t *)(uintptr_t)fmod_load_u64(s + 0x200);
+    const uint32_t ch_mask = (1u << ((uint32_t)channels & 31u)) - 1u;
+    if (fmod_load_i32(s + 0x224) < channels || !delay_buf || (mask & ch_mask) == 0u) {
+        const size_t bytes = (size_t)((uint32_t)(channels * (int32_t)length)) * sizeof(float);
+        memmove(out, in, bytes);
+        return 0;
+    }
+    if (length == 0u) return 0;
+
+    uint32_t pos = fmod_load_u32(s + 0x214);
+    const uint32_t max_frames = fmod_load_u32(s + 0x218);
+    if (max_frames == 0u || pos >= max_frames) return 0;
+    const float feedback = fmod_load_f32(s + 0x1dc);
+    const float dry = fmod_load_f32(s + 0x1e0);
+    const float wet = fmod_load_f32(s + 0x1e4);
+#if BB_FMOD_NEON
+    const float32x4_t dry_v = vdupq_n_f32(dry);
+    const float32x4_t wet_v = vdupq_n_f32(wet);
+    const float32x4_t fb_v = vdupq_n_f32(feedback);
+#endif
+
+    uint32_t rem = length;
+    if (channels == 8 && (mask & 0xffu) == 0xffu) {
+        while (rem != 0u) {
+            const uint32_t chunk = ((uint32_t)(pos + rem) <= max_frames) ? rem : (max_frames - pos);
+            int16_t *db = delay_buf + (size_t)pos * 8u;
+            for (uint32_t f = 0; f < chunk; ++f) {
+#if BB_FMOD_NEON
+                int16x4_t d0_out, d1_out;
+                const float32x4_t o0 =
+                    fmod_echo_step4(fmod_load_f32x4(in), fmod_load_i16x4(db), dry_v, wet_v, fb_v,
+                                    &d0_out);
+                const float32x4_t o1 =
+                    fmod_echo_step4(fmod_load_f32x4(in + 4), fmod_load_i16x4(db + 4), dry_v, wet_v,
+                                    fb_v, &d1_out);
+                fmod_store_f32x4(out, o0);
+                fmod_store_f32x4(out + 4, o1);
+                fmod_store_i16x4(db, d0_out);
+                fmod_store_i16x4(db + 4, d1_out);
+#else
+                for (int c = 0; c < 8; ++c) {
+                    const float x = in[c];
+                    const float d = (float)db[c] * FMOD_ECHO_INV_32767;
+                    out[c] = (x * dry) + (d * wet);
+                    db[c] = fmod_echo_clamp_i16(x + (d * feedback));
+                }
+#endif
+                in += 8;
+                out += 8;
+                db += 8;
+            }
+            pos += chunk;
+            if (pos >= max_frames) pos = 0u;
+            rem -= chunk;
+        }
+    } else if (channels == 6 && (mask & 0x3fu) == 0x3fu) {
+        while (rem != 0u) {
+            const uint32_t chunk = ((uint32_t)(pos + rem) <= max_frames) ? rem : (max_frames - pos);
+            int16_t *db = delay_buf + (size_t)pos * 6u;
+            for (uint32_t f = 0; f < chunk; ++f) {
+#if BB_FMOD_NEON
+                int16x4_t d0_out;
+                const float32x4_t o0 =
+                    fmod_echo_step4(fmod_load_f32x4(in), fmod_load_i16x4(db), dry_v, wet_v, fb_v,
+                                    &d0_out);
+                const float x4 = in[4], x5 = in[5];
+                const float d4 = (float)db[4] * FMOD_ECHO_INV_32767;
+                const float d5 = (float)db[5] * FMOD_ECHO_INV_32767;
+                fmod_store_f32x4(out, o0);
+                out[4] = (x4 * dry) + (d4 * wet);
+                out[5] = (x5 * dry) + (d5 * wet);
+                fmod_store_i16x4(db, d0_out);
+                db[4] = fmod_echo_clamp_i16(x4 + (d4 * feedback));
+                db[5] = fmod_echo_clamp_i16(x5 + (d5 * feedback));
+#else
+                for (int c = 0; c < 6; ++c) {
+                    const float x = in[c];
+                    const float d = (float)db[c] * FMOD_ECHO_INV_32767;
+                    out[c] = (x * dry) + (d * wet);
+                    db[c] = fmod_echo_clamp_i16(x + (d * feedback));
+                }
+#endif
+                in += 6;
+                out += 6;
+                db += 6;
+            }
+            pos += chunk;
+            if (pos >= max_frames) pos = 0u;
+            rem -= chunk;
+        }
+    } else if (channels == 2 && (mask & 3u) == 3u) {
+        while (rem != 0u) {
+            const uint32_t chunk = ((uint32_t)(pos + rem) <= max_frames) ? rem : (max_frames - pos);
+            int16_t *db = delay_buf + (size_t)pos * 2u;
+            uint32_t n = chunk;
+#if BB_FMOD_NEON
+            while (n >= 2u) {
+                int16x4_t d_out;
+                const float32x4_t o =
+                    fmod_echo_step4(fmod_load_f32x4(in), fmod_load_i16x4(db), dry_v, wet_v, fb_v,
+                                    &d_out);
+                fmod_store_f32x4(out, o);
+                fmod_store_i16x4(db, d_out);
+                in += 4;
+                out += 4;
+                db += 4;
+                n -= 2u;
+            }
+#endif
+            while (n--) {
+                const float x0 = in[0], x1 = in[1];
+                const float d0 = (float)db[0] * FMOD_ECHO_INV_32767;
+                const float d1 = (float)db[1] * FMOD_ECHO_INV_32767;
+                out[0] = (x0 * dry) + (d0 * wet);
+                out[1] = (x1 * dry) + (d1 * wet);
+                db[0] = fmod_echo_clamp_i16(x0 + (d0 * feedback));
+                db[1] = fmod_echo_clamp_i16(x1 + (d1 * feedback));
+                in += 2;
+                out += 2;
+                db += 2;
+            }
+            pos += chunk;
+            if (pos >= max_frames) pos = 0u;
+            rem -= chunk;
+        }
+    } else if (channels == 1 && (mask & 1u) != 0u) {
+        while (rem != 0u) {
+            const uint32_t chunk = ((uint32_t)(pos + rem) <= max_frames) ? rem : (max_frames - pos);
+            int16_t *db = delay_buf + (size_t)pos;
+            uint32_t n = chunk;
+#if BB_FMOD_NEON
+            while (n >= 4u) {
+                int16x4_t d_out;
+                const float32x4_t o =
+                    fmod_echo_step4(fmod_load_f32x4(in), fmod_load_i16x4(db), dry_v, wet_v, fb_v,
+                                    &d_out);
+                fmod_store_f32x4(out, o);
+                fmod_store_i16x4(db, d_out);
+                in += 4;
+                out += 4;
+                db += 4;
+                n -= 4u;
+            }
+#endif
+            while (n--) {
+                const float x = in[0];
+                const float d = (float)db[0] * FMOD_ECHO_INV_32767;
+                out[0] = (x * dry) + (d * wet);
+                db[0] = fmod_echo_clamp_i16(x + (d * feedback));
+                in += 1;
+                out += 1;
+                db += 1;
+            }
+            pos += chunk;
+            if (pos >= max_frames) pos = 0u;
+            rem -= chunk;
+        }
+    } else {
+        while (rem != 0u) {
+            const uint32_t chunk = ((uint32_t)(pos + rem) <= max_frames) ? rem : (max_frames - pos);
+            int16_t *db = delay_buf + (size_t)pos * (size_t)(int64_t)channels;
+            for (uint32_t f = 0; f < chunk; ++f) {
+                for (int32_t ch = 0; ch < channels; ++ch) {
+                    const float x = in[ch];
+                    if (((uint32_t)mask & (1u << (uint32_t)ch)) == 0u) {
+                        out[ch] = x;
+                    } else {
+                        const float d = (float)db[ch] * FMOD_ECHO_INV_32767;
+                        out[ch] = (x * dry) + (d * wet);
+                        db[ch] = fmod_echo_clamp_i16(x + (d * feedback));
+                    }
+                }
+                in += (int64_t)channels;
+                out += (int64_t)channels;
+                db += (int64_t)channels;
+            }
+            pos += chunk;
+            if (pos >= max_frames) pos = 0u;
+            rem -= chunk;
+        }
+    }
+
+    fmod_store_u32(s + 0x214, pos);
+    return 0;
+}
+
+/* ============================================================================
+ * 0xe106d0: 8-line FDN SFXReverb core (inlines helper 0xe11460)
+ * ============================================================================ */
+
 /* Exact match for helper 0xe11460: downmixes `outbuf` into `mono` buffer at self + 0x08. */
 static void fmod_sfx_reverb_downmix(float *mono, uint32_t length, int32_t in_channels,
                                     const float *outbuf) {
     if (in_channels == 1) {
-        memcpy(mono, outbuf, (size_t)length * sizeof(float));
+        memmove(mono, outbuf, (size_t)length * sizeof(float));
         return;
     }
     if (in_channels == 6) {
@@ -290,6 +1750,7 @@ static ABI void native_fmod_sfx_reverb(void *self_ptr, const float *inbuf, float
 
     const uint16_t spk_mask = (uint16_t)speakermask;
     const int32_t num_ch = fmod_load_i32(s + 0x2ec);
+    if (num_ch < 0 || num_ch > 8 || in_channels > 8) return;
     const int biquad_on = fmod_ordered_neq(0.0f, fmod_load_f32(s + 0x50));
     const float b0 = fmod_load_f32(s + 0x3c);
     const float b1 = fmod_load_f32(s + 0x40);
@@ -721,21 +2182,290 @@ static ABI void native_fmod_sfx_reverb(void *self_ptr, const float *inbuf, float
     }
 }
 
+/* ============================================================================
+ * ABI and _rc wrappers
+ * ============================================================================ */
+
+static ABI void native_fmod_dc54a0(const float *in, float *out, uint32_t count,
+                                   float g0, float g1) {
+    fmod_dc54a0_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc54a0_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc54a0_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], fmod_cpu_read_xmm0_f32(cpu),
+                     fmod_cpu_read_xmm1_f32(cpu));
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5560(const float *in, float *out, uint32_t count,
+                                   float g0, float g1) {
+    fmod_dc5560_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc5560_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc5560_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], fmod_cpu_read_xmm0_f32(cpu),
+                     fmod_cpu_read_xmm1_f32(cpu));
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5610(const float *in, float *out, uint32_t count,
+                                   const float *g0, const float *g1) {
+    fmod_dc5610_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc5610_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc5610_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
+                     (const float *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5750(const float *in, float *out, uint32_t count,
+                                   const float *g0, const float *g1) {
+    fmod_dc5750_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc5750_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc5750_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
+                     (const float *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5870(const float *in, float *out, uint32_t count,
+                                   const float *g0, const float *g1) {
+    fmod_dc5870_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc5870_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc5870_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
+                     (const float *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5990(const float *in, float *out, uint32_t count,
+                                   const float *g00, const float *g01,
+                                   const float *g10, const float *g11) {
+    fmod_dc5990_core(in, out, count, g00, g01, g10, g11);
+}
+
+static void native_fmod_dc5990_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    const float *const g11 =
+        (const float *)(uintptr_t)fmod_load_u64((const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
+    fmod_dc5990_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
+                     (const float *)(uintptr_t)regs->r[8], (const float *)(uintptr_t)regs->r[9],
+                     g11);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI void native_fmod_dc5af0(const float *in, float *out, uint32_t count,
+                                   const float *g0, const float *g1) {
+    fmod_dc5af0_core(in, out, count, g0, g1);
+}
+
+static void native_fmod_dc5af0_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    fmod_dc5af0_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+                     (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
+                     (const float *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI int32_t native_fmod_mix_ramp(void *self_ptr, float *out, const float *in,
+                                        int32_t out_ch, int32_t in_ch, uint32_t ramp_frames) {
+    return fmod_mix_ramp_core(self_ptr, out, in, out_ch, in_ch, ramp_frames);
+}
+
+static void native_fmod_mix_ramp_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)fmod_mix_ramp_core(
+        (void *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+        (const float *)(uintptr_t)regs->r[2], (int32_t)regs->r[1], (int32_t)regs->r[8],
+        (uint32_t)regs->r[9]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI int32_t native_fmod_mix_matrix(void *self_ptr, float *out, const float *in,
+                                          int32_t out_ch, int32_t in_ch, uint32_t length) {
+    return fmod_mix_matrix_core(self_ptr, out, in, out_ch, in_ch, length);
+}
+
+static void native_fmod_mix_matrix_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)fmod_mix_matrix_core(
+        (void *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
+        (const float *)(uintptr_t)regs->r[2], (int32_t)regs->r[1], (int32_t)regs->r[8],
+        (uint32_t)regs->r[9]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI int32_t native_fmod_lowpass(void *self_ptr, const float *in, float *out,
+                                       uint32_t length, int32_t channels) {
+    return fmod_lowpass_core(self_ptr, in, out, length, channels);
+}
+
+static void native_fmod_lowpass_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)fmod_lowpass_core(
+        (void *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
+        (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1], (int32_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static ABI int32_t native_fmod_echo(void *self_ptr, const float *in, float *out,
+                                    uint32_t length, int32_t channels) {
+    return fmod_echo_core(self_ptr, in, out, length, channels);
+}
+
+static void native_fmod_echo_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    regs->r[0] = (uint64_t)(uint32_t)fmod_echo_core(
+        (void *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
+        (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1], (int32_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
+                       uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
+    const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
+    if (fnv1a_64(code, size) != expected_hash) return 0;
+    bbcpu_set_native(image_base + offset, native_fn);
+    if (rc_fn) bbcpu_set_native_rc(image_base + offset, rc_fn);
+    bbcpu_recomp_exclude(image_base + offset, size);
+    return 1;
+}
+
 void runtime_fmod_native_load(uint64_t image_base) {
     const char *env = getenv("BB_NATIVE_FMOD");
     if (!(env && *env == '1')) return;
     if (!bbcpu_enabled()) return;
-    const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + FMOD_SFX_REVERB_OFFSET);
-    const uint8_t *helper = (const uint8_t *)(uintptr_t)(image_base + FMOD_DOWNMIX_OFFSET);
-    if (fnv1a_64(code, FMOD_SFX_REVERB_SIZE) != FMOD_SFX_REVERB_FNV1A ||
-        fnv1a_64(helper, FMOD_DOWNMIX_SIZE) != FMOD_DOWNMIX_FNV1A) {
-        printf("FMOD: unexpected SFXReverb code, left to the game\n");
-        return;
+
+    const int g0 = install_one(image_base, FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, FMOD_DC54A0_FNV1A,
+                               (const void *)native_fmod_dc54a0, native_fmod_dc54a0_rc);
+    const int g1 = install_one(image_base, FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, FMOD_DC5560_FNV1A,
+                               (const void *)native_fmod_dc5560, native_fmod_dc5560_rc);
+    const int g2 = install_one(image_base, FMOD_DC5610_OFFSET, FMOD_DC5610_SIZE, FMOD_DC5610_FNV1A,
+                               (const void *)native_fmod_dc5610, native_fmod_dc5610_rc);
+    const int g3 = install_one(image_base, FMOD_DC5750_OFFSET, FMOD_DC5750_SIZE, FMOD_DC5750_FNV1A,
+                               (const void *)native_fmod_dc5750, native_fmod_dc5750_rc);
+    const int g4 = install_one(image_base, FMOD_DC5870_OFFSET, FMOD_DC5870_SIZE, FMOD_DC5870_FNV1A,
+                               (const void *)native_fmod_dc5870, native_fmod_dc5870_rc);
+    const int g5 = install_one(image_base, FMOD_DC5990_OFFSET, FMOD_DC5990_SIZE, FMOD_DC5990_FNV1A,
+                               (const void *)native_fmod_dc5990, native_fmod_dc5990_rc);
+    const int g6 = install_one(image_base, FMOD_DC5AF0_OFFSET, FMOD_DC5AF0_SIZE, FMOD_DC5AF0_FNV1A,
+                               (const void *)native_fmod_dc5af0, native_fmod_dc5af0_rc);
+    const int mr = install_one(image_base, FMOD_MIX_RAMP_OFFSET, FMOD_MIX_RAMP_SIZE,
+                               FMOD_MIX_RAMP_FNV1A, (const void *)native_fmod_mix_ramp,
+                               native_fmod_mix_ramp_rc);
+    const int mm = install_one(image_base, FMOD_MIX_MATRIX_OFFSET, FMOD_MIX_MATRIX_SIZE,
+                               FMOD_MIX_MATRIX_FNV1A, (const void *)native_fmod_mix_matrix,
+                               native_fmod_mix_matrix_rc);
+    const int lp = install_one(image_base, FMOD_LOWPASS_OFFSET, FMOD_LOWPASS_SIZE,
+                               FMOD_LOWPASS_FNV1A, (const void *)native_fmod_lowpass,
+                               native_fmod_lowpass_rc);
+    if (lp) {
+        g_denorm_bias_ptr = (uint32_t *)(uintptr_t)(image_base + FMOD_DENORM_BIAS_OFFSET);
     }
-    bbcpu_set_native(image_base + FMOD_SFX_REVERB_OFFSET, (const void *)native_fmod_sfx_reverb);
-    bbcpu_recomp_exclude(image_base + FMOD_SFX_REVERB_OFFSET, FMOD_SFX_REVERB_SIZE);
-    printf("FMOD: native SFXReverb (0xe106d0) enabled\n");
+    const int ec = install_one(image_base, FMOD_ECHO_OFFSET, FMOD_ECHO_SIZE, FMOD_ECHO_FNV1A,
+                               (const void *)native_fmod_echo, native_fmod_echo_rc);
+
+    int rev = 0;
+    const uint8_t *rev_code = (const uint8_t *)(uintptr_t)(image_base + FMOD_SFX_REVERB_OFFSET);
+    const uint8_t *rev_helper = (const uint8_t *)(uintptr_t)(image_base + FMOD_DOWNMIX_OFFSET);
+    if (fnv1a_64(rev_code, FMOD_SFX_REVERB_SIZE) == FMOD_SFX_REVERB_FNV1A &&
+        fnv1a_64(rev_helper, FMOD_DOWNMIX_SIZE) == FMOD_DOWNMIX_FNV1A) {
+        bbcpu_set_native(image_base + FMOD_SFX_REVERB_OFFSET, (const void *)native_fmod_sfx_reverb);
+        bbcpu_recomp_exclude(image_base + FMOD_SFX_REVERB_OFFSET, FMOD_SFX_REVERB_SIZE);
+        rev = 1;
+    }
+
+    if (!g0 || !g1 || !g2 || !g3 || !g4 || !g5 || !g6) {
+        printf("FMOD: unexpected dc5* helper code (%d/%d/%d/%d/%d/%d/%d), left to the game\n",
+               g0, g1, g2, g3, g4, g5, g6);
+    }
+    if (!mr) printf("FMOD: unexpected MixRamp (0xd84120) code, left to the game\n");
+    if (!mm) printf("FMOD: unexpected MixMatrix (0xd82910) code, left to the game\n");
+    if (!lp) printf("FMOD: unexpected Lowpass (0xd921e0) code, left to the game\n");
+    if (!ec) printf("FMOD: unexpected Echo (0xd88290) code, left to the game\n");
+    if (!rev) printf("FMOD: unexpected SFXReverb (0xe106d0) code, left to the game\n");
+
+    const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev;
+    if (total > 0) {
+        printf("FMOD: %d of 12 native kernels enabled "
+               "(dc5=%d/%d/%d/%d/%d/%d/%d, mixRamp=%d, mixMatrix=%d, lowpass=%d, echo=%d, "
+               "reverb=%d)\n",
+               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev);
+    }
 }
+
+#ifdef BB_FMOD_NATIVE_TEST_EXPORTS
+void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
+                                        uint64_t *out_offsets, size_t *out_sizes,
+                                        int max_count, int *out_count) {
+    struct Entry {
+        uint64_t offset;
+        size_t size;
+        const void *native_fn;
+        BbNativeRc rc_fn;
+    };
+    const struct Entry entries[11] = {
+        {FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, (const void *)native_fmod_dc54a0,
+         native_fmod_dc54a0_rc},
+        {FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, (const void *)native_fmod_dc5560,
+         native_fmod_dc5560_rc},
+        {FMOD_DC5610_OFFSET, FMOD_DC5610_SIZE, (const void *)native_fmod_dc5610,
+         native_fmod_dc5610_rc},
+        {FMOD_DC5750_OFFSET, FMOD_DC5750_SIZE, (const void *)native_fmod_dc5750,
+         native_fmod_dc5750_rc},
+        {FMOD_DC5870_OFFSET, FMOD_DC5870_SIZE, (const void *)native_fmod_dc5870,
+         native_fmod_dc5870_rc},
+        {FMOD_DC5990_OFFSET, FMOD_DC5990_SIZE, (const void *)native_fmod_dc5990,
+         native_fmod_dc5990_rc},
+        {FMOD_DC5AF0_OFFSET, FMOD_DC5AF0_SIZE, (const void *)native_fmod_dc5af0,
+         native_fmod_dc5af0_rc},
+        {FMOD_MIX_RAMP_OFFSET, FMOD_MIX_RAMP_SIZE, (const void *)native_fmod_mix_ramp,
+         native_fmod_mix_ramp_rc},
+        {FMOD_MIX_MATRIX_OFFSET, FMOD_MIX_MATRIX_SIZE, (const void *)native_fmod_mix_matrix,
+         native_fmod_mix_matrix_rc},
+        {FMOD_LOWPASS_OFFSET, FMOD_LOWPASS_SIZE, (const void *)native_fmod_lowpass,
+         native_fmod_lowpass_rc},
+        {FMOD_ECHO_OFFSET, FMOD_ECHO_SIZE, (const void *)native_fmod_echo, native_fmod_echo_rc},
+    };
+    const int n = max_count < 11 ? max_count : 11;
+    for (int i = 0; i < n; ++i) {
+        out_offsets[i] = entries[i].offset;
+        out_sizes[i] = entries[i].size;
+        out_native[i] = entries[i].native_fn;
+        out_rc[i] = entries[i].rc_fn;
+    }
+    if (out_count) *out_count = n;
+}
+
+void runtime_fmod_native_set_denorm_ptr(uint32_t *ptr) {
+    g_denorm_bias_ptr = ptr ? ptr : &g_local_denorm_bias;
+}
+#endif
 #else
 void runtime_fmod_native_load(uint64_t image_base) { (void)image_base; }
 #endif
