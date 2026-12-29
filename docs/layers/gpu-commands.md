@@ -44,22 +44,28 @@ the iOS app shell). Without it the hooks are not installed.
 
 In `BB_RENDER_BOUNDARY=direct` (Apple M6, `1024×720`, 40 FPS target, `BB_PREP_WORKERS=0`):
 
-- **Direct draw coverage** (`0` ring misses, `0` write faults, `0` unexpected Metal validation
-  errors across all four zones): Central Yharnam `68.6%` direct (`107%` CPU vs `155.7%` prior
-  baseline, `2.75` µs/draw, `85.8%` GPU idle, `4.2–4.4` submits/frame), Cleric Beast `62.2%`
-  (`84%` CPU, `2.83` µs/draw, `91.1%` idle), Living Failures `70.4%` (`110%` CPU, `2.66` µs/draw,
-  `85.7%` idle), Forbidden Woods `51.3%` (`72%` CPU, `3.13` µs/draw, `93.3%` idle).
-- **Alternating A/B (`bypass` vs `direct`, Apple M6):** Central Yharnam `108–109%` vs `109–110%`
-  CPU (`2.84–2.86` vs `2.80–2.81` µs/draw, `4.5` vs `4.3–4.4` submits/frame); Living Failures
-  `108–111%` vs `108–114%` CPU (`2.71` vs `2.62–2.68` µs/draw, `85.3–85.4%` vs `85.5–85.9%`
-  idle, `4.3–4.4` vs `4.0–4.2` submits/frame).
-- **Remaining fallbacks (Central Yharnam):** an un-planned vertex shader (`plan=198,302`), RT/DT
-  fast-clear/HTILE transitions (`rt_dt=47,062`, intentional), tessellation/GS (`tess=34,600`),
-  managed VBs (`mvb=23,651`), `drawIndexedIndirect`, `RectList`, and compute dispatches (including
-  direct `CG::SurfaceOps` dispatches bypassing `CG::GraphicsContext::dispatch`).
+- **Direct draw coverage** (`MTL_DEBUG_LAYER=1`, `0` ring misses, and `0` unexpected Metal
+  validation errors across all five zones; inline geometry-manager lookup resolves managed vertex
+  and index buffers and register-only shaders pass `safe_for_direct` with `spec_sig` learning in
+  `OnCommitVertexBuffers`): Central Yharnam `88.6%` direct (`sig=1,139`, `mvb=0`, `40,847` known
+  Metal validation entries), Cleric Beast `84.2%` (`sig=610`, `mvb=0`, `29,709` known), Living
+  Failures `92.5%` (`sig=1,303`, `mvb=0`, `35,670` known), Forbidden Woods `80.0%` (`sig=638`,
+  `mvb=0`, `31,088` known), and Laurence `82.9%` (`sig=386`, `mvb=0`, `37,435` known).
+  `flat-check` equivalence reports `0` differing sharps in Central Yharnam (`13,084,625/0`),
+  Cleric Beast (`7,913,201/0`), Living Failures (`9,421,618+/0`), and Laurence (`3,847,786/0`);
+  Forbidden Woods was not run under `flat-check`.
+- **Alternating A/B (`bypass` vs `direct`, without managed VB / register-only direct support):**
+  Central Yharnam `108–109%` vs `109–110%` CPU (`2.84–2.86` vs `2.80–2.81` µs/draw, `4.5` vs
+  `4.3–4.4` submits/frame); Living Failures `108–111%` vs `108–114%` CPU (`2.71` vs `2.62–2.68`
+  µs/draw, `85.3–85.4%` vs `85.5–85.9%` idle, `4.3–4.4` vs `4.0–4.2` submits/frame).
+- **Remaining fallbacks (Central Yharnam, `direct_fallback_draws=168,348`):** RT/DT
+  fast-clear/HTILE transitions (`rt_dt=95,270`, intentional), tessellation/GS (`tess=51,387`),
+  un-planned vertex/pixel shaders (`plan=18,662`), `prog=1,876`, `sig=1,139`, `drawIndexedIndirect`,
+  `RectList`, and compute dispatches (including direct `CG::SurfaceOps` dispatches bypassing
+  `CG::GraphicsContext::dispatch`).
 
 ## What is left
 
-Adding plans for the remaining un-planned vertex shaders, handling managed VBs and
-tessellation/GS directly, routing remaining `CG::SurfaceOps` dispatches through native paths,
-and enabling `direct` on macOS after extended play testing.
+Handling tessellation/GS directly, adding plans for the remaining small set of un-planned
+shaders, routing remaining `CG::SurfaceOps` dispatches through native paths, and enabling
+`direct` on macOS after extended play testing.

@@ -76,7 +76,7 @@ Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
 
 ## What is left
 
-`BB_RENDER_BOUNDARY=direct` now skips both the SRT walk and PM4 draw encoding/decoding for
-51.3%–70.4% of draws across the four benchmark zones (see [PS4 GPU commands](gpu-commands.md)).
-Remaining work: covering the un-planned vertex shaders, managed VBs, and tessellation/GS draws,
-then enabling `direct` on macOS by default after extended play testing.
+`BB_RENDER_BOUNDARY=direct` skips both the SRT walk and PM4 draw encoding/decoding for
+80.0%–92.5% of draws across the five benchmark zones (see [PS4 GPU commands](gpu-commands.md)).
+Remaining work: covering tessellation/GS draws and the remaining un-planned shaders, then
+enabling `direct` on macOS by default after extended play testing.

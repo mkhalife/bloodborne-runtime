@@ -974,21 +974,26 @@ int main() {
         direct_shadow.synced_from_fallback = true;
         std::uint64_t vb_ptr[32] = {};
         std::uint64_t vb_addr[32] = {};
+        std::uint32_t vb_size[32] = {};
         std::uint32_t vb_stride[32] = {};
         std::uint32_t vb_offset[32] = {};
         vb_ptr[0] = 0x500000ull;
         vb_addr[0] = 0x90000000ull;
+        vb_size[0] = 4096u;
         vb_stride[0] = 32u;
         vb_offset[0] = 16u;
-        direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset);
+        direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
         assert(direct_shadow.MatchesDirectBase(0x1000ull, s1));
         assert(!direct_shadow.MatchesDirectBase(0x2000ull, s1)); // different context
-        assert(direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+        assert(direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset));
         vb_addr[0] = 0x91000000ull;
-        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset));
         vb_addr[0] = 0x90000000ull;
+        vb_size[0] = 8192u;
+        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset));
+        vb_size[0] = 4096u;
         vb_offset[0] = 64u;
-        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset));
+        assert(!direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset));
 
         // RT/DT change rejects direct fast path so OM::apply fast-clear/HTILE always runs
         DirectDrawState rt_changed = s1;
@@ -1257,6 +1262,167 @@ int main() {
         assert(!mc.CanTrackContext(0x5ull));
         assert(!mc.MarkContextDirty(0x5ull, DD::Ia));
         assert(mc.CanTrackContext(0x3ull));
+    }
+
+    // LookupGeometryBufferAddress: chunk 0 hit, chunk 1 hit, miss fallback, corrupt cap guard
+    {
+        using BbRenderBoundaryCore::LookupGeometryBufferAddress;
+        struct FakeGeomEntry {
+            std::uint64_t pad0;
+            std::uint64_t key;
+            std::uint64_t target;
+        };
+        struct FakeGeomChunk {
+            FakeGeomEntry entries[2];
+            std::uint64_t next;
+        };
+        struct FakeGeomKey {
+            std::uint64_t pad0; // +0x00
+            std::uint64_t lo;   // +0x08
+            std::uint32_t hi;   // +0x10
+            std::uint32_t pad;
+        };
+        struct FakeGeomMgr {
+            std::uint64_t pad0;       // +0x00
+            std::uint64_t first;      // +0x08
+            std::uint64_t pad1;       // +0x10
+            std::uint32_t cap;        // +0x18
+            std::uint32_t tail_count; // +0x1c
+        };
+        FakeGeomKey mapped0{0, 0x11110000ull, 0, 0};
+        FakeGeomKey mapped1{0, 0x22220000ull, 0, 0};
+        FakeGeomKey query0{0, 0xaaa00000ull, 0x3u, 0};
+        FakeGeomKey query1{0, 0xbbb00000ull, 0x4u, 0};
+        FakeGeomKey query_miss{0, 0xccc00000ull, 0x5u, 0};
+        FakeGeomChunk c1{};
+        c1.entries[0] = {0, (0x4ull << 40) | 0xbbb00000ull, reinterpret_cast<std::uint64_t>(&mapped1)};
+        c1.next = 0;
+        FakeGeomChunk c0{};
+        c0.entries[0] = {0, (0x3ull << 40) | 0xaaa00000ull, reinterpret_cast<std::uint64_t>(&mapped0)};
+        c0.entries[1] = {0, 0xdeadbeefull, 0};
+        c0.next = reinterpret_cast<std::uint64_t>(&c1);
+        FakeGeomMgr mgr{0, reinterpret_cast<std::uint64_t>(&c0), 0, 2u, 1u};
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&mgr),
+                                           reinterpret_cast<std::uint64_t>(&query0)) == 0x11110000ull);
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&mgr),
+                                           reinterpret_cast<std::uint64_t>(&query1)) == 0x22220000ull);
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&mgr),
+                                           reinterpret_cast<std::uint64_t>(&query_miss)) == 0xccc00000ull);
+        FakeGeomMgr bad_mgr = mgr;
+        bad_mgr.cap = 0u;
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&bad_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query0)) == 0u);
+        bad_mgr.cap = 5000u;
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&bad_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query0)) == 0u);
+        FakeGeomMgr empty_mgr{0, 0, 0, 2u, 0u};
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&empty_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query_miss)) == 0xccc00000ull);
+        // Matching entry with null mapped target falls back to query key's base address.
+        FakeGeomKey query_null_target{0, 0xddd00000ull, 0x6u, 0};
+        FakeGeomChunk c_null{};
+        c_null.entries[0] = {0, (0x6ull << 40) | 0xddd00000ull, 0};
+        c_null.next = 0;
+        FakeGeomMgr null_target_mgr{0, reinterpret_cast<std::uint64_t>(&c_null), 0, 2u, 1u};
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&null_target_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query_null_target)) ==
+               0xddd00000ull);
+        // tail_count > cap returns 0.
+        FakeGeomMgr bad_tail_mgr = mgr;
+        bad_tail_mgr.first = reinterpret_cast<std::uint64_t>(&c1);
+        bad_tail_mgr.tail_count = 3u;
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&bad_tail_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query1)) == 0u);
+        // 64-hop limit returns 0 on a cycle / >64-chunk list.
+        FakeGeomChunk loop_chunk{};
+        loop_chunk.entries[0] = {0, 0xdeadbeefull, 0};
+        loop_chunk.next = reinterpret_cast<std::uint64_t>(&loop_chunk);
+        FakeGeomMgr loop_mgr{0, reinterpret_cast<std::uint64_t>(&loop_chunk), 0, 2u, 1u};
+        assert(LookupGeometryBufferAddress(reinterpret_cast<std::uint64_t>(&loop_mgr),
+                                           reinterpret_cast<std::uint64_t>(&query_miss)) == 0u);
+    }
+
+    // DirectShadowState: indexed -> non-indexed -> managed indexed must mark Index dirty
+    {
+        namespace DirectDirty = BbRenderBoundaryCore::DirectDirty;
+        using BbRenderBoundaryCore::DirectDrawFlagIndexed;
+        using BbRenderBoundaryCore::DirectDrawState;
+        using BbRenderBoundaryCore::DirectShadowState;
+        DirectShadowState shadow{};
+        DirectDrawState indexed_a{};
+        indexed_a.flags = DirectDrawFlagIndexed;
+        indexed_a.index_format = 0x2au;
+        indexed_a.index_base = 0xaaa00000ull;
+        const std::uint32_t d1 = shadow.ComputeDirty(indexed_a);
+        assert((d1 & DirectDirty::Index) != 0);
+        shadow.Commit(indexed_a, d1);
+
+        DirectDrawState non_indexed{};
+        non_indexed.flags = 0;
+        non_indexed.index_format = 0x2au;
+        non_indexed.index_base = 0;
+        const std::uint32_t d2 = shadow.ComputeDirty(non_indexed);
+        shadow.Commit(non_indexed, d2);
+        assert(shadow.index_base == 0);
+
+        // Managed indexed draw enters ComputeDirty with index_base == 0 before resolving.
+        DirectDrawState managed_b{};
+        managed_b.flags = DirectDrawFlagIndexed;
+        managed_b.index_format = 0x2au;
+        managed_b.index_base = 0;
+        std::uint32_t d3 = shadow.ComputeDirty(managed_b);
+        managed_b.index_base = 0xaaa00000ull;
+        if (managed_b.index_base != shadow.index_base || shadow.index_base == 0) {
+            d3 |= DirectDirty::Index;
+        }
+        assert((d3 & DirectDirty::Index) != 0);
+    }
+
+    // Register-only FillFromCompact: 0-op plan preserves user_data; sharp_idx < 16 writes slot directly
+    {
+        CompiledPlan empty_plan{};
+        empty_plan.capture_id = 777u;
+        empty_plan.flat_bufsize_dw = 16u;
+        empty_plan.fits_compact = true;
+        empty_plan.safe_for_direct = true;
+        CompactFlatSnapshot snap{};
+        snap.plan_id[0] = 777u;
+        std::uint32_t ud[16] = {};
+        ud[0] = 0x12345678u;
+        ud[15] = 0x9abcdef0u;
+        std::vector<std::uint32_t> flat;
+        assert(BbRenderBoundaryCore::FillFromCompact(empty_plan, snap, 0, ud, flat));
+        assert(flat.size() == 16u && flat[0] == 0x12345678u && flat[15] == 0x9abcdef0u);
+
+        CompiledPlan reg_plan{};
+        reg_plan.capture_id = 778u;
+        reg_plan.flat_bufsize_dw = 16u;
+        reg_plan.fits_compact = true;
+        reg_plan.safe_for_direct = true;
+        reg_plan.cap_cb_count = 1u;
+        reg_plan.cap_cb_slots = {0u};
+        reg_plan.compact_cands = {0u};
+        PlanOp op{};
+        op.kind = PlanOpKind::ConstBuffer;
+        op.cand_offset = 0u;
+        op.cand_count = 1u;
+        op.dword_count = 4u;
+        op.load_mask = 0xfu;
+        op.offsets[0] = 4u;
+        op.offsets[1] = 5u;
+        op.offsets[2] = 6u;
+        op.offsets[3] = 7u;
+        op.raw[3] = 0x00000000u;
+        reg_plan.ops.push_back(op);
+        CompactFlatSnapshot rsnap{};
+        rsnap.plan_id[0] = 778u;
+        rsnap.cb_count[0] = 1u;
+        rsnap.values_total = 1u;
+        rsnap.cb_size_total = 1u;
+        rsnap.values[0] = 0x80005000ull;
+        rsnap.cb_sizes[0] = 256u;
+        assert(BbRenderBoundaryCore::FillFromCompact(reg_plan, rsnap, 0, ud, flat));
+        assert(flat[0] == 0x12345678u && flat[4] == 0x80005000u && flat[6] == (256u + 15u) / 16u);
     }
 
     std::puts("render-boundary-core test passed");

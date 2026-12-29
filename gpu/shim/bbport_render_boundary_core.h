@@ -78,6 +78,63 @@ inline std::uint64_t LookupConstantBufferAddress(std::uint64_t manager, std::uin
     return read_u64(key + 8u);
 }
 
+/// Inline mirror of CG::GeometryManager::addressOf (0x26d0ff0) + key helper (0x216e1b0).
+/// Walks chunked handle entries without a guest call; returns 0 on corrupt/unbounded layout so
+/// the caller falls back safely.
+inline std::uint64_t LookupGeometryBufferAddress(std::uint64_t manager, std::uint64_t key) {
+    if (!manager || !key) {
+        return 0;
+    }
+    const auto read_u32 = [](std::uint64_t addr) {
+        std::uint32_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+        return v;
+    };
+    const auto read_u64 = [](std::uint64_t addr) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+        return v;
+    };
+
+    const std::uint64_t want = (std::uint64_t(read_u32(key + 0x10u)) << 40) | read_u64(key + 0x08u);
+    std::uint64_t chunk = read_u64(manager + 0x08u);
+    const std::uint32_t cap = read_u32(manager + 0x18u);
+    const std::uint32_t tail_count = read_u32(manager + 0x1cu);
+    std::uint64_t found = key;
+    if (chunk) {
+        if (cap == 0u || cap > 4096u) {
+            return 0;
+        }
+        bool hit = false;
+        for (std::uint32_t hop = 0; hop < 64u && chunk; ++hop) {
+            const std::uint64_t next = read_u64(chunk + std::uint64_t(cap) * 24u);
+            const std::uint32_t n = next ? cap : tail_count;
+            if (n > cap) {
+                return 0;
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const std::uint64_t entry = chunk + std::uint64_t(i) * 24u;
+                if (read_u64(entry + 0x08u) == want) {
+                    const std::uint64_t mapped = read_u64(entry + 0x10u);
+                    if (mapped) {
+                        found = mapped;
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                break;
+            }
+            chunk = next;
+        }
+        if (!hit && chunk) {
+            return 0;
+        }
+    }
+    return read_u64(found + 0x08u);
+}
+
 /// Returns one past the last non-zero entry in ptrs[0..count), scanning 4 entries at a time.
 inline std::uint32_t ActivePointerPrefix(const std::uint64_t* ptrs, std::uint32_t count) {
     std::uint32_t n = count;
@@ -440,6 +497,7 @@ struct CompiledPlan {
     std::uint32_t expected_buffers = 0;
     bool fits_compact = false;
     bool safe_to_bypass = false;
+    bool safe_for_direct = false;
     bool all_single_cand = false;
     std::uint8_t cap_tex_count = 0;
     std::uint8_t cap_samp_count = 0;
@@ -461,6 +519,7 @@ struct CompiledPlan {
           expected_buffers(o.expected_buffers),
           fits_compact(o.fits_compact),
           safe_to_bypass(o.safe_to_bypass),
+          safe_for_direct(o.safe_for_direct),
           all_single_cand(o.all_single_cand),
           cap_tex_count(o.cap_tex_count),
           cap_samp_count(o.cap_samp_count),
@@ -482,6 +541,7 @@ struct CompiledPlan {
         expected_buffers = o.expected_buffers;
         fits_compact = o.fits_compact;
         safe_to_bypass = o.safe_to_bypass;
+        safe_for_direct = o.safe_for_direct;
         all_single_cand = o.all_single_cand;
         cap_tex_count = o.cap_tex_count;
         cap_samp_count = o.cap_samp_count;
@@ -1666,6 +1726,7 @@ struct DirectShadowState {
     // Active vertex buffer bindings (compared directly on guest side before direct draw fast path)
     std::uint64_t vb_ptr[32] = {};
     std::uint64_t vb_addr[32] = {};
+    std::uint32_t vb_size[32] = {};
     std::uint32_t vb_stride[32] = {};
     std::uint32_t vb_offset[32] = {};
 
@@ -1933,21 +1994,25 @@ struct DirectShadowState {
         return true;
     }
 
-    /// Exact comparison of all 32 vertex buffer slots (ptr, base addr, stride, offset).
+    /// Exact comparison of all 32 vertex buffer slots (ptr, base addr, size, stride, offset).
     bool MatchesVertexBuffers(const std::uint64_t next_ptr[32], const std::uint64_t next_addr[32],
+                              const std::uint32_t next_size[32],
                               const std::uint32_t next_stride[32],
                               const std::uint32_t next_offset[32]) const {
         return std::memcmp(next_ptr, vb_ptr, sizeof(vb_ptr)) == 0 &&
                std::memcmp(next_addr, vb_addr, sizeof(vb_addr)) == 0 &&
+               std::memcmp(next_size, vb_size, sizeof(vb_size)) == 0 &&
                std::memcmp(next_stride, vb_stride, sizeof(vb_stride)) == 0 &&
                std::memcmp(next_offset, vb_offset, sizeof(vb_offset)) == 0;
     }
 
     void SaveVertexBuffers(const std::uint64_t next_ptr[32], const std::uint64_t next_addr[32],
+                           const std::uint32_t next_size[32],
                            const std::uint32_t next_stride[32],
                            const std::uint32_t next_offset[32]) {
         std::memcpy(vb_ptr, next_ptr, sizeof(vb_ptr));
         std::memcpy(vb_addr, next_addr, sizeof(vb_addr));
+        std::memcpy(vb_size, next_size, sizeof(vb_size));
         std::memcpy(vb_stride, next_stride, sizeof(vb_stride));
         std::memcpy(vb_offset, next_offset, sizeof(vb_offset));
     }

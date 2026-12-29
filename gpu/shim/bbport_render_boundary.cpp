@@ -135,7 +135,8 @@ constexpr u64 MeshDraw = 0x21d0640, MeshDrawSize = 2621; // CG::MeshRenderer::dr
 
 // CgDrawState (annotations/structs.h).
 constexpr u64 Topology = 0x8, IndexBuffer = 0x10, IndexFormat = 0x18, IndexOffset = 0x1c, Stages = 0x598,
-              StageSize = 0x4f8, StageShader = 0x4f0, ShaderCode = 0x108, BufferAddress = 0x20, BufferManaged = 0x40,
+              StageSize = 0x4f8, StageShader = 0x4f0, ShaderCode = 0x108, BufferAddress = 0x20, BufferSize = 0x2c,
+              BufferManaged = 0x40,
               Rasterizer = 0x240, Viewports = 0x248, Scissors = 0x3c8, Blend = 0x4d0, DepthStencil = 0x4d8,
               RenderTargets = 0x4e0, DepthTarget = 0x520, BlendColor = 0x568, DepthBounds = 0x578,
               StencilReference = 0x584, ScissorEnable = 0x15, VertexBuffers = 0x20, VertexStrides = 0x120,
@@ -147,7 +148,13 @@ constexpr u64 Topology = 0x8, IndexBuffer = 0x10, IndexFormat = 0x18, IndexOffse
 constexpr u64 ContextBufferManager = 0xb3c0, BufferManagerAddressOf = 0x26ae840;
 // Index and vertex buffers marked managed: another table of the context's, the same handle offset
 // (CG::InputAssemblyState::apply).
-constexpr u64 ContextGeometryManager = 0xb6f8, GeometryManagerAddressOf = 0x26d0ff0, BufferHandle = 0x18;
+constexpr u64 ContextGeometryManager = 0xb6f8, GeometryManagerAddressOf = 0x26d0ff0,
+              GeometryManagerAddressOfSize = 0x93u,
+              GeometryManagerAddressOfFnv1a = 0x8077ac8779eedf63ull,
+              GeometryManagerKeyOffset = 0x216e1b0u,
+              GeometryManagerKeySize = 0xcu,
+              GeometryManagerKeyFnv1a = 0x10c27793f06c0e71ull,
+              BufferHandle = 0x18;
 // A render or depth target object holds libGnm's RenderTarget or DepthRenderTarget at +0x10
 // (CG::OutputMergerState::apply passes that to setRenderTarget and setDepthRenderTarget); their
 // CB_COLOR_BASE is the first register, DB_Z_READ_BASE the third (the address shifted by 8).
@@ -334,6 +341,7 @@ constexpr std::size_t DirectRejectCount = static_cast<std::size_t>(DirectRejectR
 bool observing = false;
 bool direct_check = false; // BB_RENDER_BOUNDARY=direct-check (Stage 5B equivalence mode)
 bool direct_mode = false;  // BB_RENDER_BOUNDARY=direct (Stage 5C zero-PM4 direct submission)
+bool geom_inline_ok = false; // FNV-1a verified inline LookupGeometryBufferAddress mirror
 alignas(64) std::atomic<u64> direct_next_number{1};
 alignas(64) std::atomic<u64> direct_gpu_consumed_key{0};
 alignas(64) std::atomic<u64> direct_disp_next_number{1};
@@ -902,6 +910,10 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
             ++tl_stats.vs_total;
         }
         if (!vs_plan->safe_to_bypass) {
+            if (direct_mode && vs_plan->safe_for_direct) {
+                pending.compact_snap.spec_sig[0] =
+                    ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
+            }
             if (track_stats) {
                 bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
                     1, std::memory_order_relaxed);
@@ -968,6 +980,10 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
             ++tl_stats.ps_total;
         }
         if (!ps_plan->safe_to_bypass) {
+            if (direct_mode && ps_plan->safe_for_direct) {
+                pending.compact_snap.spec_sig[1] =
+                    ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, paired_vs_sig);
+            }
             if (track_stats) {
                 bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
                     1, std::memory_order_relaxed);
@@ -2412,9 +2428,20 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         plan->ops.push_back(op);
     }
 
+    bool has_unplanned_ud_buffer = false;
     for (u32 k = 0; k < info.buffers.size(); ++k) {
         const auto& bits = map.buffers[k];
-        if (info.buffers[k].IsSpecial() || bits.all()) {
+        if (info.buffers[k].IsSpecial()) {
+            continue;
+        }
+        if (bits.all()) {
+            const auto& fetch = info.buffers[k].sharp_fetch;
+            for (u32 i = 0; i < 4u && i < Shader::SharpFetch<AmdGpu::Buffer>::N; ++i) {
+                if (((fetch.load_mask >> i) & 1u) != 0 && fetch.offsets[i] < 16u) {
+                    has_unplanned_ud_buffer = true;
+                    break;
+                }
+            }
             continue;
         }
         if (WritableOnly(bits)) {
@@ -2503,8 +2530,14 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
     const bool ud_clean = info.ud_mask.mask == 0;
     const bool readconst_clean = info.readconst_types == Shader::Info::ReadConstType::None;
     const bool fmask_clean = info.fmasks.empty();
-    plan->safe_to_bypass =
-        plan->fits_compact && has_walker && ud_clean && readconst_clean && fmask_clean && !has_flatbuf_special;
+    // Unplanned guest buffers loaded from user_data[0..15] are excluded from both bypass and
+    // direct modes because skipping the binder or copying regs.*.user_data[0..15] can leave stale
+    // register bytes in those slots. Direct draw submission also covers register-only shaders
+    // (!has_walker) when all other safety checks pass; bypass mode continues to require has_walker.
+    plan->safe_to_bypass = plan->fits_compact && has_walker && ud_clean && readconst_clean &&
+                           fmask_clean && !has_flatbuf_special && !has_unplanned_ud_buffer;
+    plan->safe_for_direct = plan->fits_compact && ud_clean && readconst_clean && fmask_clean &&
+                            !has_flatbuf_special && !has_unplanned_ud_buffer;
     if (plan->fits_compact && has_walker && !plan->safe_to_bypass) {
         if (!ud_clean) bypass_tally.unsafe_ud_mask.fetch_add(1, std::memory_order_relaxed);
         if (!readconst_clean) bypass_tally.unsafe_readconst.fetch_add(1, std::memory_order_relaxed);
@@ -3144,16 +3177,27 @@ inline void ReadDirectDrawStateFromGuest(u64 state, Method method, u32 count, u3
     }
 }
 
-inline void ReadVertexBuffersFromState(u64 state, u64 ptrs[32], u64 addrs[32],
-                                       u32 strides[32], u32 offsets[32]) {
+inline void ReadVertexBuffersFromState(u64 ctx, u64 state, u64 ptrs[32], u64 addrs[32],
+                                       u32 sizes[32], u32 strides[32], u32 offsets[32]) {
     std::memcpy(ptrs, reinterpret_cast<const void*>(state + VertexBuffers), 32 * sizeof(u64));
     std::memcpy(strides, reinterpret_cast<const void*>(state + VertexStrides), 32 * sizeof(u32));
     std::memcpy(offsets, reinterpret_cast<const void*>(state + VertexOffsets), 32 * sizeof(u32));
+    const u64 geom_mgr = ctx + ContextGeometryManager;
     for (u32 i = 0; i < 32u; ++i) {
         if (!ptrs[i]) {
             addrs[i] = 0ull;
-        } else if (Read<u8>(ptrs[i] + BufferManaged)) {
-            addrs[i] = UINT64_MAX;
+            sizes[i] = 0u;
+            continue;
+        }
+        sizes[i] = Read<u32>(ptrs[i] + BufferSize);
+        if (Read<u8>(ptrs[i] + BufferManaged) != 0) {
+            if (geom_inline_ok) {
+                const u64 resolved = BbRenderBoundaryCore::LookupGeometryBufferAddress(
+                    geom_mgr, ptrs[i] + BufferHandle);
+                addrs[i] = resolved ? resolved : UINT64_MAX;
+            } else {
+                addrs[i] = UINT64_MAX;
+            }
         } else {
             addrs[i] = Read<u64>(ptrs[i] + BufferAddress);
         }
@@ -3349,8 +3393,9 @@ inline void CaptureDirectProgVbMap(u64 binder, u64 vs_shader, u64 ps_shader, u64
     map.supported = 1u;
 }
 
-inline bool BuildDirectVbData(u64 state, const DirectProgVbMap& map, DirectDrawState& ds,
-                              bool& out_managed_vb) {
+inline bool BuildDirectVbData(u64 state, const DirectProgVbMap& map,
+                              const u64 vb_addr[32], const u32 vb_size[32],
+                              DirectDrawState& ds, bool& out_managed_vb) {
     out_managed_vb = false;
     if (!map.supported) {
         return false;
@@ -3368,22 +3413,25 @@ inline bool BuildDirectVbData(u64 state, const DirectProgVbMap& map, DirectDrawS
         if (!buf) {
             continue;
         }
-        if (Read<u8>(buf + BufferManaged) != 0) {
-            out_managed_vb = true;
+        const bool is_managed = Read<u8>(buf + BufferManaged) != 0;
+        const u64 buf_base = vb_addr[sr.slot];
+        if (!buf_base || buf_base == UINT64_MAX) {
+            if (is_managed) {
+                out_managed_vb = true;
+            }
             return false;
         }
         const u32 stride = Read<u32>(state + VertexStrides + 4u * u64(sr.slot));
         if (!stride) {
             return false;
         }
-        const u32 buf_size = Read<u32>(buf + 0x2cu);
-        const u64 buf_base = Read<u64>(buf + BufferAddress);
+        const u32 buf_size = vb_size[sr.slot];
         const u32 offset = Read<u32>(state + VertexOffsets + 4u * u64(sr.slot));
         for (u32 k = 0; k < sr.entry_count; ++k) {
             const DirectVbDescEntry& e = map.entries[sr.first_entry + k];
             u32 vsharp[4];
             BbRenderBoundaryCore::BuildDirectVbSharp(e.tmpl, e.tmpl_base, buf_base, buf_size,
-                                                     stride, offset, false, vsharp);
+                                                     stride, offset, is_managed, vsharp);
             if (e.is_direct) {
                 if (ds.vb_direct_count >= MaxDirectVbDirect) {
                     return false;
@@ -3691,8 +3739,8 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     }
     const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
     const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
-    if (!vs_cp || !vs_cp->safe_to_bypass ||
-        (ps_code ? (!ps_cp || !ps_cp->safe_to_bypass ||
+    if (!vs_cp || !vs_cp->safe_for_direct ||
+        (ps_code ? (!ps_cp || !ps_cp->safe_for_direct ||
                     !BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp))
                  : !vs_cp->fits_compact)) {
         CountDirectReject(DirectRejectReason::NoPlan);
@@ -3701,11 +3749,12 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
 
     u64 vb_ptr[32];
     u64 vb_addr[32];
+    u32 vb_size[32];
     u32 vb_stride[32];
     u32 vb_offset[32];
-    ReadVertexBuffersFromState(state, vb_ptr, vb_addr, vb_stride, vb_offset);
-    // Always reject managed vertex buffers BEFORE checking dirty state so a relocated buffer at
-    // the same CgBuffer pointer can never reuse a stale V#.
+    ReadVertexBuffersFromState(ctx, state, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+    // Reject unresolved managed vertex buffers BEFORE checking dirty state so a relocated buffer
+    // at the same CgBuffer pointer can never reuse a stale V#.
     u32 used_vb_mask = vb_map.direct_mask | vb_map.table_mask;
     while (used_vb_mask) {
         const u32 slot = u32(__builtin_ctz(used_vb_mask));
@@ -3716,13 +3765,14 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
         }
     }
     u32 dirty = tl_direct_shadow.ComputeDirty(ds);
-    const bool vb_changed = !tl_direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset);
+    const bool vb_changed =
+        !tl_direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     if (vb_changed) {
         dirty |= BbRenderBoundaryCore::DirectDirty::Vb;
     }
     if (dirty & (BbRenderBoundaryCore::DirectDirty::Prog | BbRenderBoundaryCore::DirectDirty::Vb)) {
         bool managed_vb = false;
-        if (!BuildDirectVbData(state, vb_map, ds, managed_vb)) {
+        if (!BuildDirectVbData(state, vb_map, vb_addr, vb_size, ds, managed_vb)) {
             CountDirectReject(managed_vb ? DirectRejectReason::ManagedVb : DirectRejectReason::Vb);
             return false;
         }
@@ -3782,14 +3832,23 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
         return false;
     }
     if (managed_index) {
-        const u64 resolved = BbGuest::Call<u64>(image_base + GeometryManagerAddressOf,
-                                                ctx + ContextGeometryManager,
-                                                managed_index + BufferHandle);
+        const u64 resolved = geom_inline_ok
+                                 ? BbRenderBoundaryCore::LookupGeometryBufferAddress(
+                                       ctx + ContextGeometryManager, managed_index + BufferHandle)
+                                 : BbGuest::Call<u64>(image_base + GeometryManagerAddressOf,
+                                                      ctx + ContextGeometryManager,
+                                                      managed_index + BufferHandle);
         if (!resolved) {
             CountDirectReject(DirectRejectReason::ManagedIdx);
             return false;
         }
         ds.index_base = resolved + managed_index_offset;
+        // ReadDirectDrawStateFromGuest left ds.index_base == 0 before ComputeDirty ran, so after a
+        // non-indexed direct draw (which stores shadow.index_base = 0 without writing the GPU
+        // register) ComputeDirty compared 0 == 0 and kept Index clean.
+        if (ds.index_base != tl_direct_shadow.index_base || tl_direct_shadow.index_base == 0) {
+            dirty |= BbRenderBoundaryCore::DirectDirty::Index;
+        }
     }
     // Check cmdbuf space before running barrier check; re-check after barrier.
     const u64 cmdbuf = ctx + CtxCmdbuf;
@@ -3822,7 +3881,7 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     WriteU64(cmdbuf + CommandPointer, reinterpret_cast<u64>(at + 3));
     tl_direct_shadow.Commit(ds, ds.dirty);
     if (vb_changed) {
-        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset);
+        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     }
     tl_direct_shadow.MarkContextDirty(ctx, ds.dirty);
 
@@ -3921,10 +3980,11 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
         tl_direct_shadow.NoteTargets(fb_rt_ptrs, Read<u64>(state + DepthTarget));
         u64 vb_ptr[32];
         u64 vb_addr[32];
+        u32 vb_size[32];
         u32 vb_stride[32];
         u32 vb_offset[32];
-        ReadVertexBuffersFromState(state, vb_ptr, vb_addr, vb_stride, vb_offset);
-        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_stride, vb_offset);
+        ReadVertexBuffersFromState(ctx, state, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
         tl_direct_shadow.synced_from_fallback = true;
     }
     ++tl_direct_stats.fallback_draws;
@@ -4528,7 +4588,7 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
     if (!IsFlatFill()) {
         return false;
     }
-    if (!info.srt_info.walker_func) {
+    if (!info.srt_info.walker_func && (!direct_mode || stage == Shader::HwStage::Compute)) {
         // If a shader address was reused for a program that has no SRT walker, drop the stale
         // CaptureTable mapping so future draws do not stay bypassed under the old plan.
         if (gpu_has_compact && stage != Shader::HwStage::Compute) {
@@ -4663,7 +4723,8 @@ void LearnPrepared(const Record& d, const AmdGpu::Regs& regs, const Vulkan::Prep
 
 void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stage) {
     const bool is_compute = stage == Shader::HwStage::Compute;
-    if (!is_compute && (flat_mode == FlatOff || !info.srt_info.walker_func)) {
+    const bool allow_reg_only = direct_mode || flat_mode == FlatCheck;
+    if (!is_compute && (flat_mode == FlatOff || (!info.srt_info.walker_func && !allow_reg_only))) {
         return;
     }
     const Record* rec = nullptr;
@@ -5060,6 +5121,15 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                                                   OnCommitVertexBuffers)) {
                 bypass_active = true;
                 direct_active = true;
+                geom_inline_ok =
+                    fnv1a_range(GeometryManagerAddressOf, GeometryManagerAddressOfSize) ==
+                        GeometryManagerAddressOfFnv1a &&
+                    fnv1a_range(GeometryManagerKeyOffset, GeometryManagerKeySize) ==
+                        GeometryManagerKeyFnv1a;
+                if (!geom_inline_ok) {
+                    std::printf("Render boundary: GeometryManager hash mismatch; managed VBs "
+                                "stay on fallback\n");
+                }
             } else {
                 std::printf("Render boundary: direct commitVertexBuffers hook failed, "
                             "falling back to flat\n");
