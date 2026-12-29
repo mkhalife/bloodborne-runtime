@@ -570,7 +570,7 @@ void Rasterizer::SubmitForSignalsNow() {
     static const auto idle_min_interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_IDLE_MIN_US");
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-        const long long us = env ? std::strtoll(env, nullptr, 10) : 500ll;
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 1500ll;
 #else
         const long long us = env ? std::strtoll(env, nullptr, 10) : 0ll;
 #endif
