@@ -4974,6 +4974,11 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         if (!buffer_cache.IsAnyInPlace(address, num_bytes) &&
             !buffer_cache.IsRegionGpuModified(address, num_bytes) &&
             !VideoCore::BufferCache::LayerMirrored(address, num_bytes)) {
+            // Lift write traps/watchers on dst before writing in host memory (avoids a SIGSEGV
+            // per DMA fill on pages tracked for buffers or sibling 16 KiB subpages).
+            if (VideoCore::WriteTracking()) {
+                InvalidateMemory(address, num_bytes, true);
+            }
             BbFreeCheck::Check(address, num_bytes, &value, BbFreeCheck::DmaFill);
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
@@ -4991,6 +4996,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         return buffer_cache.ObtainBuffer(address, num_bytes, true);
     }();
     runtime.FillBuffer(buffer, offset, num_bytes, value);
+    if (!is_gds) {
+        texture_cache.InvalidateMemoryFromGPU(address, num_bytes);
+    }
 }
 
 bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
@@ -5015,6 +5023,11 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            // Lift write traps/watchers on dst before copying in host memory (avoids a SIGSEGV
+            // per DMA copy on pages tracked for buffers or sibling 16 KiB subpages).
+            if (VideoCore::WriteTracking()) {
+                InvalidateMemory(dst, num_bytes, true);
+            }
             BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);

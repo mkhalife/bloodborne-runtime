@@ -480,6 +480,25 @@ static void write_traps(void) {
     assert(unmap(x,length)==0 && runtime_memory_trap_reasons(page)==0); /* gone with the mapping */
     x=NULL;
     assert(map(&x,length,3,0,a,0)==0 && !write_faults(x));
+    if (host_page>=8192) {
+        /* 16 KiB Apple Silicon host pages: 4 KiB subpages share one MMU protection level. */
+        const uintptr_t hp=(uintptr_t)x;
+        runtime_memory_trap(hp+4096,4096,1,1);
+        assert(runtime_memory_trap_reasons(hp)==0 && runtime_memory_trap_reasons(hp+4096)==1);
+        assert(write_faults((unsigned char *)hp) && write_faults((unsigned char *)hp+4096));
+        runtime_memory_trap(hp,4096,2,1);
+        runtime_memory_trap(hp+4096,4096,16,1);
+        assert(read_faults((unsigned char *)hp) && read_faults((unsigned char *)hp+4096));
+        runtime_memory_trap(hp+4096,4096,16,0); /* downgrades to level 1, not writable */
+        assert(!read_faults((unsigned char *)hp) && !read_faults((unsigned char *)hp+4096));
+        assert(write_faults((unsigned char *)hp) && write_faults((unsigned char *)hp+4096));
+        runtime_memory_trap(hp+4096,4096,1,0); /* sibling subpage 0 still holds reason 2 */
+        assert(runtime_memory_trap_reasons(hp)==2 && runtime_memory_trap_reasons(hp+4096)==0);
+        assert(write_faults((unsigned char *)hp) && write_faults((unsigned char *)hp+4096));
+        assert(protect(x,length,3)==0 && write_faults((unsigned char *)hp) && write_faults((unsigned char *)hp+4096));
+        runtime_memory_trap(hp,4096,2,0);
+        assert(!write_faults((unsigned char *)hp) && !write_faults((unsigned char *)hp+4096));
+    }
     assert(unmap(x,length)==0 && release(a,length)==0);
     puts("PASS: write and read traps by reason, kept across mprotect, forgotten on unmap");
 }
@@ -490,12 +509,16 @@ static uintptr_t gpu_prep_addr;
 static uint64_t gpu_prep_size;
 static uintptr_t gpu_prep_unprotect_base;
 static uint64_t gpu_prep_unprotect_len;
+static uintptr_t gpu_prep_untrap_addr;
+static unsigned gpu_prep_untrap_reason;
 static void gpu_prep_hook(uintptr_t addr, uint64_t size) {
     ++gpu_prep_calls;
     gpu_prep_addr=addr;
     gpu_prep_size=size;
     if (gpu_prep_unprotect_len)
         runtime_memory_gpu_protect(gpu_prep_unprotect_base,gpu_prep_unprotect_len,1,1);
+    if (gpu_prep_untrap_reason)
+        runtime_memory_trap(gpu_prep_untrap_addr,4096,gpu_prep_untrap_reason,0);
 }
 static void gpu_protect_prepare_cpu_write(void) {
     typedef void *(ABI *Copy)(void *,const void *,size_t);
@@ -542,6 +565,25 @@ static void gpu_protect_prepare_cpu_write(void) {
     runtime_memory_gpu_protect(page0,host_page,1,1);
     runtime_memory_prepare_cpu_write(page0,64);
     assert(gpu_prep_calls==0);
+    if (host_page>=8192) {
+        /* 16 KiB host page: protecting or trapping subpage 0 triggers hook for sibling subpage 1. */
+        gpu_prep_calls=0;
+        runtime_memory_gpu_protect(page0,4096,1,0);
+        memset(src,0x7e,sizeof(src));
+        gmemcpy(p+4096+13,src,sizeof(src));
+        assert(gpu_prep_calls==1 && gpu_prep_addr==page0+4096+13 && gpu_prep_size==sizeof(src));
+        assert(!memcmp(p+4096+13,src,sizeof(src)));
+        gpu_prep_calls=0;
+        gpu_prep_unprotect_len=0;
+        gpu_prep_untrap_addr=page0; gpu_prep_untrap_reason=2;
+        runtime_memory_trap(page0,4096,2,1);
+        memset(src,0x42,sizeof(src));
+        gmemcpy(p+4096+13,src,sizeof(src));
+        assert(gpu_prep_calls==1 && gpu_prep_addr==page0+4096+13 && gpu_prep_size==sizeof(src));
+        assert(!memcmp(p+4096+13,src,sizeof(src)));
+        gpu_prep_untrap_addr=0; gpu_prep_untrap_reason=0;
+        gpu_prep_unprotect_len=length;
+    }
     /* Unmap clears stale watch bits. */
     gpu_prep_calls=0;
     runtime_memory_gpu_protect(page0,host_page,1,0);

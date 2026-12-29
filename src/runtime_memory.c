@@ -978,12 +978,32 @@ static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reser
 static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
 /* A page's trap level: 0 none, 1 read-only, 2 no access. */
 static int trap_level(uint8_t reasons) { return !reasons ? 0 : (reasons & TRAP_NO_ACCESS) ? 2 : 1; }
-/* The pages [a, b) to the game's protection, without write at level 1, without access at 2
- * (runtime lock held). */
+static size_t host_page_size(void) {
+    static size_t cached;
+    if (!cached) {
+        long p=sysconf(_SC_PAGESIZE);
+        cached=(p>=4096 && (p & (p-1))==0) ? (size_t)p : 4096u;
+    }
+    return cached;
+}
+/* Effective trap level for one host page [hp_start, hp_end) (trap_mutex held). */
+static int trap_host_page_level(uintptr_t hp_start, uintptr_t hp_end) {
+    const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;
+    const uintptr_t hi=hp_end>TRAP_LIMIT ? TRAP_LIMIT : hp_end;
+    uint8_t combined=0;
+    for (uintptr_t p=lo>>12; p<(hi+4095)>>12; ++p) combined|=trap_reasons[p];
+    return trap_level(combined);
+}
+/* The host pages covering [a, b) to the game's protection, without write at level 1,
+ * without access at 2 (runtime lock held). */
 static void trap_apply(uintptr_t a, uintptr_t b, int level) {
-    for (size_t i=vma_index(a); i<vma_count && vmas[i].start<b; ++i) {
+    const uintptr_t hpage=host_page_size();
+    const uintptr_t aligned_a=a & ~(hpage-1);
+    const uintptr_t aligned_b=b>UINTPTR_MAX-(hpage-1) ? UINTPTR_MAX : ((b+hpage-1) & ~(hpage-1));
+    for (size_t i=vma_index(aligned_a); i<vma_count && vmas[i].start<aligned_b; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
-        const uintptr_t s=vmas[i].start>a ? vmas[i].start : a, e=vmas[i].end<b ? vmas[i].end : b;
+        const uintptr_t s=vmas[i].start>aligned_a ? vmas[i].start : aligned_a;
+        const uintptr_t e=vmas[i].end<aligned_b ? vmas[i].end : aligned_b;
         const int prot=host_prot(vmas[i].prot);
         mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
     }
@@ -1001,16 +1021,21 @@ static void trap_forget(uintptr_t start, uintptr_t end) {
 /* Pages with traps in [start, end) read-only (or no access) again after the game changed their
  * protection (runtime lock held). */
 static void trap_reapply(uintptr_t start, uintptr_t end) {
-    if (!trap_reasons || start<TRAP_BASE || start>=TRAP_LIMIT) return;
+    if (!trap_reasons || start>=TRAP_LIMIT || end<=TRAP_BASE) return;
+    if (start<TRAP_BASE) start=TRAP_BASE;
     if (end>TRAP_LIMIT) end=TRAP_LIMIT;
+    const uintptr_t hpage=host_page_size();
+    const uintptr_t hp_first=start & ~(hpage-1);
+    const uintptr_t hp_end=end>UINTPTR_MAX-(hpage-1) ? UINTPTR_MAX : ((end+hpage-1) & ~(hpage-1));
     pthread_mutex_lock(&trap_mutex);
     uintptr_t run=0; int run_level=0;
-    for (uintptr_t p=start>>12; p<(end+4095)>>12; ++p) {
-        const int level=trap_level(trap_reasons[p]);
-        if (run && level!=run_level) { trap_apply(run,p<<12,run_level); run=0; }
-        if (level && !run) { run=p<<12; run_level=level; }
+    for (uintptr_t hp=hp_first; hp<hp_end; hp+=hpage) {
+        const uintptr_t next=hp>UINTPTR_MAX-hpage ? UINTPTR_MAX : hp+hpage;
+        const int level=trap_host_page_level(hp,next);
+        if (run && level!=run_level) { trap_apply(run,hp,run_level); run=0; }
+        if (level && !run) { run=hp; run_level=level; }
     }
-    if (run) trap_apply(run,end,run_level);
+    if (run) trap_apply(run,hp_end,run_level);
     pthread_mutex_unlock(&trap_mutex);
 }
 void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int on) {
@@ -1023,44 +1048,61 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
         if (!__atomic_compare_exchange_n(&trap_reasons,&expected,(uint8_t *)bytes,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
             munmap(mapped,(TRAP_LIMIT-TRAP_BASE)>>12);
     }
-    uintptr_t end=address+size>TRAP_LIMIT ? TRAP_LIMIT : address+size;
+    const uintptr_t end=size>TRAP_LIMIT-address ? TRAP_LIMIT : address+size;
+    const uintptr_t hpage=host_page_size();
+    const uintptr_t hp_first=address & ~(hpage-1);
+    const uintptr_t hp_end=end>TRAP_LIMIT-(hpage-1) ? TRAP_LIMIT : ((end+hpage-1) & ~(hpage-1));
+    const uintptr_t first=address>>12, last=(end-1)>>12;
     read_lock();
     pthread_mutex_lock(&trap_mutex);
-    /* Runs of pages whose trap level changes, one mprotect each. */
+    /* Update 4 KiB reason bytes and coalesce host-page runs whose effective level changes. */
     uintptr_t run=0; int run_level=0;
-    const uintptr_t first=address>>12, last=(end-1)>>12;
-    for (uintptr_t p=first; p<=last; ++p) {
-        const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
-        if (old!=now) trap_reasons[p]=now;
-        const int level=trap_level(now), change=trap_level(old)!=level;
-        if (run && (!change || level!=run_level)) { trap_apply(run,p<<12,run_level); run=0; }
-        if (change && !run) { run=p<<12; run_level=level; }
+    for (uintptr_t hp=hp_first; hp<hp_end; hp+=hpage) {
+        const uintptr_t next=hp>TRAP_LIMIT-hpage ? TRAP_LIMIT : hp+hpage;
+        const int old_level=trap_host_page_level(hp,next);
+        const uintptr_t sub_lo=hp<address ? first : (hp>>12);
+        const uintptr_t sub_hi=next>end ? last : ((next-1)>>12);
+        for (uintptr_t p=sub_lo; p<=sub_hi; ++p) {
+            const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
+            if (old!=now) trap_reasons[p]=now;
+        }
+        const int new_level=trap_host_page_level(hp,next);
+        const int change=old_level!=new_level;
+        if (run && (!change || new_level!=run_level)) { trap_apply(run,hp,run_level); run=0; }
+        if (change && !run) { run=hp; run_level=new_level; }
     }
-    if (run) trap_apply(run,(last+1)<<12,run_level);
+    if (run) trap_apply(run,hp_end,run_level);
     pthread_mutex_unlock(&trap_mutex);
     read_unlock();
 }
-/* bbport: a libc or hooked block write about to land on pages with write traps or GPU page
+/* bbport: a libc or hooked block write about to land on host pages with write traps or GPU page
  * protection (runtime_memory_gpu_protect): the GPU side is told first and lifts its protection,
- * instead of the write faulting page by page inside _platform_memmove. Post-write notification
- * runs separately via runtime_memory_note_cpu_write. */
+ * instead of the write faulting page by page inside _platform_memmove. On 16 KiB Apple Silicon
+ * hosts, a trap on any 4 KiB subpage protects the whole 16 KiB hardware page, so check the
+ * host-page-aligned span. Post-write notification runs separately via runtime_memory_note_cpu_write. */
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
     const GpuRange hook=__atomic_load_n(&hook_cpu_write,__ATOMIC_ACQUIRE);
-    if (!size || !hook) return;
+    if (!size || !hook || address<WATCH_BASE || address>=WATCH_LIMIT || size>WATCH_LIMIT-address) return;
+    const uintptr_t hpage=host_page_size();
+    const uintptr_t hp_start=address & ~(hpage-1);
+    const uintptr_t raw_end=address+size;
+    const uintptr_t hp_end=raw_end>WATCH_LIMIT-(hpage-1) ? WATCH_LIMIT : ((raw_end+hpage-1) & ~(hpage-1));
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    if (table && address>=TRAP_BASE && address<TRAP_LIMIT) {
-        const uintptr_t end=size>TRAP_LIMIT-address ? TRAP_LIMIT : address+size;
-        uint64_t last=(end-1)>>12;
-        for (uint64_t p=address>>12; p<=last; ++p)
-            if (__atomic_load_n(&table[p],__ATOMIC_RELAXED)) { hook(address,size); return; }
+    if (table && hp_end>TRAP_BASE && hp_start<TRAP_LIMIT) {
+        const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;
+        const uintptr_t hi=hp_end>TRAP_LIMIT ? TRAP_LIMIT : hp_end;
+        const uint64_t last=(hi-1)>>12;
+        for (uint64_t p=lo>>12; p<=last; ++p)
+            if (__atomic_load_n(&table[p],__ATOMIC_ACQUIRE)) { hook(address,size); return; }
     }
     const _Atomic(uint64_t) *gwatch=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
-    if (gwatch && address>=WATCH_BASE && address<WATCH_LIMIT) {
-        const uintptr_t end=size>WATCH_LIMIT-address ? WATCH_LIMIT : address+size;
-        const uint64_t first=address>>12, last=(end-1)>>12;
+    if (gwatch && hp_end>WATCH_BASE && hp_start<WATCH_LIMIT) {
+        const uintptr_t lo=hp_start<WATCH_BASE ? WATCH_BASE : hp_start;
+        const uintptr_t hi=hp_end>WATCH_LIMIT ? WATCH_LIMIT : hp_end;
+        const uint64_t first=lo>>12, last=(hi-1)>>12;
         for (uint64_t word=first>>6; word<=last>>6; ++word) {
-            const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
-            const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
+            const uint64_t bit_lo=word==first>>6 ? first&63 : 0, bit_hi=word==last>>6 ? last&63 : 63;
+            const uint64_t mask=(bit_hi==63 ? ~0ull : (2ull<<bit_hi)-1) & ~((1ull<<bit_lo)-1);
             if (atomic_load_explicit(&gwatch[word],memory_order_acquire) & mask) {
                 hook(address,size);
                 return;
@@ -1235,12 +1277,15 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
     if (!size) return;
-    const uintptr_t end=size>UINTPTR_MAX-address ? UINTPTR_MAX : address+size;
+    const uintptr_t hpage=host_page_size();
+    const uintptr_t start=address & ~(hpage-1);
+    const uintptr_t raw_end=size>UINTPTR_MAX-address ? UINTPTR_MAX : address+size;
+    const uintptr_t end=raw_end>UINTPTR_MAX-(hpage-1) ? UINTPTR_MAX : ((raw_end+hpage-1) & ~(hpage-1));
     if (!write) (void)gpu_write_watch_ensure();
     read_lock();
-    for (size_t i=vma_index(address); i<vma_count && vmas[i].start<end; ++i) {
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
-        uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
+        uintptr_t a=vmas[i].start>start ? vmas[i].start : start;
         uintptr_t b=vmas[i].end<end ? vmas[i].end : end;
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);

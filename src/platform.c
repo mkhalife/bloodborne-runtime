@@ -587,6 +587,9 @@ typedef struct RtSlot {
     uint64_t last_cpu_ns;
     uint32_t decl_count;
     uint32_t fail_count;
+    uint32_t rearm_count;
+    int ever_set;
+    int rearm_pending;
     uint64_t last_logged_period_ns;
     BbRtWindow win;
     char name[32];
@@ -691,6 +694,9 @@ int bb_rt_register_current(const char *name) {
             s->last_cpu_ns=0;
             s->decl_count=0;
             s->fail_count=0;
+            s->rearm_count=0;
+            s->ever_set=0;
+            s->rearm_pending=0;
             s->last_logged_period_ns=0;
             snprintf(s->name,sizeof(s->name),"%s",name ? name : "rt");
             atomic_store_explicit(&s->declared,0,memory_order_relaxed);
@@ -735,6 +741,7 @@ void bb_rt_frame_tick(int slot, uint64_t period_ns) {
     if (s->last_cpu_ns==0 || redeclare || bb_rt_is_stalled(prev_seen,now_wall,period_ns)) {
         /* Drop CPU time spanning a stall or first tick so one spike does not pin the window. */
         if (redeclare || bb_rt_is_stalled(prev_seen,now_wall,period_ns)) {
+            if (s->ever_set) s->rearm_pending=1;
             bb_rt_window_reset_declaration(&s->win);
         }
         s->last_cpu_ns=now_cpu;
@@ -763,8 +770,14 @@ void bb_rt_frame_tick(int slot, uint64_t period_ns) {
     atomic_store_explicit(&s->declared,bb_rt_next_declared(prev_declared,kr==KERN_SUCCESS),
                           memory_order_relaxed);
     uint32_t fc=0;
+    int rearm_log=0;
     if (kr==KERN_SUCCESS) {
         s->fail_count=0;
+        s->ever_set=1;
+        if (s->rearm_pending) {
+            s->rearm_pending=0;
+            if (++s->rearm_count<=8) rearm_log=1;
+        }
     } else {
         fc=++s->fail_count;
         atomic_store_explicit(&s->needs_redeclare,1,memory_order_release);
@@ -772,11 +785,14 @@ void bb_rt_frame_tick(int slot, uint64_t period_ns) {
     const uint32_t dc=++s->decl_count;
     const int period_changed=(kr==KERN_SUCCESS && s->last_logged_period_ns!=0 &&
                               s->last_logged_period_ns!=period_ns);
-    if (kr==KERN_SUCCESS && (dc<=4 || (period_changed && dc<=16))) {
+    if (kr==KERN_SUCCESS && (rearm_log || dc<=4 || (period_changed && dc<=16))) {
         s->last_logged_period_ns=period_ns;
     }
     pthread_mutex_unlock(&rt_lock);
-    if ((kr==KERN_SUCCESS && (dc<=4 || (period_changed && dc<=16))) || (kr!=KERN_SUCCESS && fc<=4)) {
+    if (rearm_log) {
+        printf("RT policy: %s re-armed period %.2f ms, comp %.2f ms (set)\n",
+               s->name,(double)period_ns/1e6,(double)comp_ns/1e6);
+    } else if ((kr==KERN_SUCCESS && (dc<=4 || (period_changed && dc<=16))) || (kr!=KERN_SUCCESS && fc<=4)) {
         printf("RT policy: %s period %.2f ms, comp %.2f ms (%s)\n",
                s->name,(double)period_ns/1e6,(double)comp_ns/1e6,
                kr==KERN_SUCCESS ? "set" : "failed");
