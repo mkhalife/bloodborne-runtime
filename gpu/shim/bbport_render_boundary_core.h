@@ -486,7 +486,7 @@ struct PlanOp {
 };
 
 struct CompiledPlan {
-    static constexpr std::size_t MaxKnownSigs = 128;
+    static constexpr std::size_t MaxKnownSigs = 512;
     static constexpr std::size_t KnownSigMask = MaxKnownSigs - 1u;
     static_assert((MaxKnownSigs & KnownSigMask) == 0u, "MaxKnownSigs must be a power of 2");
 
@@ -1129,6 +1129,23 @@ inline const char* DirectRejectReasonName(DirectRejectReason r) {
     const auto idx = static_cast<std::size_t>(r);
     return idx < static_cast<std::size_t>(DirectRejectReason::Count) ? kNames[idx] : "?";
 }
+
+enum class DirectPlanRejectSub : std::uint8_t {
+    MissingPlan = 0,
+    UnsafeDirect = 1,
+    PackOverflow = 2,
+    NotReady = 3,
+    Count = 4,
+};
+
+enum class DirectRtDtRejectSub : std::uint8_t {
+    Match = 0,
+    NotSynced = 1,
+    CmdbufReset = 2,
+    PtrOnly = 3,
+    BaseExtent = 4,
+    Count = 5,
+};
 
 constexpr std::uint32_t MaxDirectVbDescs = 16u;
 constexpr std::uint32_t MaxDirectVbDirect = 4u;
@@ -1940,6 +1957,35 @@ struct DirectShadowState {
         dt_ptr = 0;
     }
 
+    /// Stage 5C-Max: classifies whether context, command buffer, and RT/DT (including target view
+    /// pointers so different array slices never alias) match the last committed state.
+    DirectRtDtRejectSub ClassifyDirectRtDt(std::uint64_t next_context, const DirectDrawState& next,
+                                           std::uint64_t next_cmdbuf_begin = 0,
+                                           std::uint64_t next_cmdbuf_ptr = 0,
+                                           const std::uint64_t next_rt_ptr[8] = nullptr,
+                                           std::uint64_t next_dt_ptr = 0) const {
+        if (!initialized || !synced_from_fallback || context != next_context) {
+            return DirectRtDtRejectSub::NotSynced;
+        }
+        if ((next_cmdbuf_begin != 0 || cmdbuf_begin != 0) &&
+            (next_cmdbuf_begin != cmdbuf_begin || next_cmdbuf_ptr < last_cmdbuf_ptr)) {
+            return DirectRtDtRejectSub::CmdbufReset;
+        }
+        const bool base_extent_diff =
+            next.rt_valid_mask != rt_valid_mask || next.dt_valid != dt_valid ||
+            next.depth_base != depth_base || next.db_extent != db_extent ||
+            std::memcmp(next.color_base, color_base, sizeof(color_base)) != 0 ||
+            std::memcmp(next.cb_extent, cb_extent, sizeof(cb_extent)) != 0;
+        if (base_extent_diff) {
+            return DirectRtDtRejectSub::BaseExtent;
+        }
+        if (next_rt_ptr &&
+            (std::memcmp(next_rt_ptr, rt_ptr, sizeof(rt_ptr)) != 0 || next_dt_ptr != dt_ptr)) {
+            return DirectRtDtRejectSub::PtrOnly;
+        }
+        return DirectRtDtRejectSub::Match;
+    }
+
     /// Stage 5C-Max: checks whether context, command buffer, and RT/DT (including target view
     /// pointers so different array slices never alias) match the last committed state.
     bool MatchesDirectRtDt(std::uint64_t next_context, const DirectDrawState& next,
@@ -1947,24 +1993,8 @@ struct DirectShadowState {
                            std::uint64_t next_cmdbuf_ptr = 0,
                            const std::uint64_t next_rt_ptr[8] = nullptr,
                            std::uint64_t next_dt_ptr = 0) const {
-        if (!initialized || !synced_from_fallback || context != next_context) {
-            return false;
-        }
-        if ((next_cmdbuf_begin != 0 || cmdbuf_begin != 0) &&
-            (next_cmdbuf_begin != cmdbuf_begin || next_cmdbuf_ptr < last_cmdbuf_ptr)) {
-            return false;
-        }
-        if (next_rt_ptr &&
-            (std::memcmp(next_rt_ptr, rt_ptr, sizeof(rt_ptr)) != 0 || next_dt_ptr != dt_ptr)) {
-            return false;
-        }
-        if (next.rt_valid_mask != rt_valid_mask || next.dt_valid != dt_valid ||
-            next.depth_base != depth_base || next.db_extent != db_extent ||
-            std::memcmp(next.color_base, color_base, sizeof(color_base)) != 0 ||
-            std::memcmp(next.cb_extent, cb_extent, sizeof(cb_extent)) != 0) {
-            return false;
-        }
-        return true;
+        return ClassifyDirectRtDt(next_context, next, next_cmdbuf_begin, next_cmdbuf_ptr,
+                                  next_rt_ptr, next_dt_ptr) == DirectRtDtRejectSub::Match;
     }
 
     /// Pure helper: checks whether all non-delta state blocks required for a Stage 5C direct draw

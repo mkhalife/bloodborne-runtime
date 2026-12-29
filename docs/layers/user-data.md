@@ -29,7 +29,7 @@ result into a buffer the shader reads.
   (`0x26c03f8`, `0x1c76` B, `0x8b5ed39a8c80e0e6`), `OnMethod` captures the stage's planned
   resources into `CompactFlatSlot`, and a GPR-only entry hook on `commitVertexBuffers` (keeping
   both functions recompiled in `bbcpu_recomp`) resolves constant-buffer addresses, checks a
-  GPU-thread-verified specialization signature (`known_sigs[128]` open-addressed table, reading descriptor words
+  GPU-thread-verified specialization signature (`known_sigs[512]` open-addressed table with `sig_full` overflow counter, reading descriptor words
   directly with no stale pointer cache and including blend/target-mask/paired-VS `capture_id` state), saves
   and clears the `ResourceBinder` VS/PS dirty masks (`0x18..0x30`, preserving EUD vertex-buffer
   bit `0x648` when `vs_shader` or `input_layout` changed; `0x1918..0x1930` for PS) so
@@ -62,7 +62,7 @@ Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
   16,178,808 sharps / 16,615,230 inline CBs / 800 compute sharps, **0 differing**) and Cleric
   Beast (`1,429,925 / 1,539,052` stages filled, 15,506,320 sharps / 14,239,843 inline CBs /
   1,600 compute sharps, **0 differing**), visually clean PNGs, 0 faults.
-- **Alternating 2× Mac A/B (`off` vs `bypass`, Central Yharnam, pre-review measurements):**
+- **Alternating 2× Mac A/B (`off` vs `bypass`, Central Yharnam):**
   - `off`: CPU `137.6%` / `148.4%` (mean `143.0%`), GPU `3.252` / `3.638` µs/draw (mean `3.445`),
     GPU idle `81.82%` / `79.58%` (mean `80.70%`), worst frame `41.2` / `47.3` ms (mean `44.3` ms).
   - `bypass`: CPU `146.6%` / `139.2%` (mean `142.9%`, no measurable CPU difference across 2 runs),
@@ -77,6 +77,6 @@ Verification on Apple M6 (`BB_PREP_WORKERS=0`, `1024×720`, 40 FPS):
 ## What is left
 
 `BB_RENDER_BOUNDARY=direct` skips both the SRT walk and PM4 draw encoding/decoding for
-80.0%–92.5% of draws across the five benchmark zones (see [PS4 GPU commands](gpu-commands.md)).
+80.4%–92.6% of draws across five base/DLC benchmark zones and 73.4% in Fishing Hamlet (see [PS4 GPU commands](gpu-commands.md)).
 Remaining work: covering tessellation/GS draws and the remaining un-planned shaders, then
 enabling `direct` on macOS by default after extended play testing.

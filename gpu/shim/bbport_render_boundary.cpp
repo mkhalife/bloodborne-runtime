@@ -249,6 +249,7 @@ using BbRenderBoundaryCore::DirectFieldName;
 using BbRenderBoundaryCore::DirectIndirectBaseVtxLoc;
 using BbRenderBoundaryCore::DirectLearnMeta;
 using BbRenderBoundaryCore::DirectLearnSlot;
+using BbRenderBoundaryCore::DirectPlanRejectSub;
 using BbRenderBoundaryCore::DirectProgSnapshot;
 using BbRenderBoundaryCore::DirectProgVbMap;
 using BbRenderBoundaryCore::DirectProgWords;
@@ -256,6 +257,7 @@ using BbRenderBoundaryCore::DirectRastSnapshot;
 using BbRenderBoundaryCore::DirectRegView;
 using BbRenderBoundaryCore::DirectRejectReason;
 using BbRenderBoundaryCore::DirectRejectReasonName;
+using BbRenderBoundaryCore::DirectRtDtRejectSub;
 using BbRenderBoundaryCore::DirectShadowState;
 using BbRenderBoundaryCore::DirectStateCache;
 using BbRenderBoundaryCore::DirectVbDescEntry;
@@ -338,6 +340,8 @@ DirectStateCache<DirectProgVbMap, 4096> direct_vb_map_cache;
 std::mutex direct_vb_map_mutex;
 alignas(16) u32 gpu_direct_vb_table[MaxGpuVbTableSlots * 4] = {};
 constexpr std::size_t DirectRejectCount = static_cast<std::size_t>(DirectRejectReason::Count);
+constexpr std::size_t DirectPlanRejectCount = static_cast<std::size_t>(DirectPlanRejectSub::Count);
+constexpr std::size_t DirectRtDtRejectCount = static_cast<std::size_t>(DirectRtDtRejectSub::Count);
 bool observing = false;
 bool direct_check = false; // BB_RENDER_BOUNDARY=direct-check (Stage 5B equivalence mode)
 bool direct_mode = false;  // BB_RENDER_BOUNDARY=direct (Stage 5C zero-PM4 direct submission)
@@ -358,12 +362,16 @@ struct DirectModeTally {
     std::atomic<u64> ring_miss{0};
     std::atomic<u64> disp_ring_miss{0};
     std::atomic<u64> reject[DirectRejectCount]{};
+    std::atomic<u64> plan_reject[DirectPlanRejectCount]{};
+    std::atomic<u64> rt_dt_reject[DirectRtDtRejectCount]{};
 } direct_mode_tally;
 struct TlDirectStats {
     u32 tick = 0;
     u32 guest_draws = 0;
     u32 fallback_draws = 0;
     u32 reject[DirectRejectCount]{};
+    u32 plan_reject[DirectPlanRejectCount]{};
+    u32 rt_dt_reject[DirectRtDtRejectCount]{};
 };
 thread_local TlDirectStats tl_direct_stats;
 inline void FlushTlDirectStats() {
@@ -381,12 +389,36 @@ inline void FlushTlDirectStats() {
             tl_direct_stats.reject[i] = 0;
         }
     }
+    for (std::size_t i = 0; i < DirectPlanRejectCount; ++i) {
+        if (tl_direct_stats.plan_reject[i]) {
+            direct_mode_tally.plan_reject[i].fetch_add(tl_direct_stats.plan_reject[i], std::memory_order_relaxed);
+            tl_direct_stats.plan_reject[i] = 0;
+        }
+    }
+    for (std::size_t i = 0; i < DirectRtDtRejectCount; ++i) {
+        if (tl_direct_stats.rt_dt_reject[i]) {
+            direct_mode_tally.rt_dt_reject[i].fetch_add(tl_direct_stats.rt_dt_reject[i], std::memory_order_relaxed);
+            tl_direct_stats.rt_dt_reject[i] = 0;
+        }
+    }
 }
 bool report_stats = false;
 bool track_stats = false; // report_stats || !IsFlatFill() (keeps flat-check/observe identical)
 inline void CountDirectReject(DirectRejectReason r) {
     if (track_stats) {
         ++tl_direct_stats.reject[static_cast<std::size_t>(r)];
+    }
+}
+inline void CountDirectPlanReject(DirectPlanRejectSub s) {
+    if (track_stats) {
+        ++tl_direct_stats.reject[static_cast<std::size_t>(DirectRejectReason::NoPlan)];
+        ++tl_direct_stats.plan_reject[static_cast<std::size_t>(s)];
+    }
+}
+inline void CountDirectRtDtReject(DirectRtDtRejectSub s) {
+    if (track_stats) {
+        ++tl_direct_stats.reject[static_cast<std::size_t>(DirectRejectReason::RtDtChanged)];
+        ++tl_direct_stats.rt_dt_reject[static_cast<std::size_t>(s)];
     }
 }
 bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
@@ -412,6 +444,7 @@ struct BypassTally {
     std::atomic<u64> ps_not_ready[static_cast<std::size_t>(StageNotReadyReason::Count)]{};
     std::atomic<u64> vs_embedded_cb{0}, ps_embedded_cb{0}, vs_eud_kept{0};
     std::atomic<u64> unsafe_ud_mask{0}, unsafe_readconst{0}, unsafe_fmask{0}, unsafe_flatbuf{0};
+    std::atomic<u64> sig_table_full{0};
 } bypass_tally;
 bool compute_hooks_installed = false;
 u64 gpu_last_published_consumed = 0;
@@ -1844,7 +1877,18 @@ struct SlotMap {
     std::vector<u64> code_addresses; // many CgShader copies may share one binary hash / Program
     bool has_plan = false;
     bool plan_dirty = true;
+    bool has_sampler_diag = false;
+    u64 diag_pgm_hash = 0;
+    u32 diag_samp_k = 0;
+    u8 diag_samp_post_op = 0;
+    u8 diag_samp_load_mask = 0;
+    u32 diag_samp_raw[4] = {};
+    u64 diag_r_samplers[16] = {};
 };
+
+inline const Shader::Info* StageShaderInfo(const Vulkan::Program* prog) {
+    return prog ? (prog->info_template ? prog->info_template.get() : &prog->info) : nullptr;
+}
 
 bool NoteCodeAddress(SlotMap& map, u64 code_address) {
     if (!code_address || map.code_addresses.size() >= 256u) {
@@ -1921,7 +1965,15 @@ void TakeResources(const Vulkan::PreparedStage& p, const Record::Resources& r, c
             Take(sharp, p.image_sharps[k]);
         }
     }
+    const Shader::Info* sinfo = StageShaderInfo(p.program);
     for (u32 k = 0; k < p.num_samplers && k < map.samplers.size(); ++k) {
+        if (map.samplers[k].all()) {
+            continue; // immediate sampler
+        }
+        if (sinfo && k < sinfo->samplers.size() &&
+            sinfo->samplers[k].post_op != Shader::SharpFetchPostOp::None) {
+            continue; // keep post-op'd sampler sharp
+        }
         const u32 slot = FirstSlot(map.samplers[k]);
         if (slot < 16 && r.sampler[slot]) {
             AmdGpu::Sampler sharp;
@@ -2062,7 +2114,8 @@ void ReportInventory() {
 
 // A stage's slot map learnt from one draw or dispatch: for each resource the shader read (the
 // walker's sharps in `p`), the record's slots that held it.
-void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
+void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s,
+                const AmdGpu::Sampler* learn_samplers = nullptr) {
     ProgramInventory& entry = Inventory(p);
     ++entry.draws;
     entry.mesh_draws += d.mesh;
@@ -2098,8 +2151,18 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
             map.plan_dirty = true;
         }
     }
+    const AmdGpu::Sampler* const sampler_src = learn_samplers ? learn_samplers : p.sampler_sharps;
+    const Shader::Info* sinfo = StageShaderInfo(p.program);
     for (u32 k = 0; k < p.num_samplers; ++k) {
-        const u32 hash = SlotHash(&p.sampler_sharps[k], 16);
+        const bool is_imm = sinfo && k < sinfo->samplers.size() &&
+                            sinfo->samplers[k].sharp_fetch.load_mask == 0;
+        if (is_imm) {
+            std::bitset<16> all;
+            all.set();
+            Narrow(map.samplers, k, all, map.started);
+            continue;
+        }
+        const u32 hash = SlotHash(&sampler_src[k], 16);
         std::bitset<16> candidates;
         for (u32 slot = 0; slot < 16; ++slot) {
             candidates[slot] = sampler_hash[slot] == hash;
@@ -2108,6 +2171,16 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s) {
         resources.found[Sampler] += candidates.any();
         if (Narrow(map.samplers, k, candidates, map.started)) {
             map.plan_dirty = true;
+        }
+        if ((candidates.none() || map.samplers[k].none()) && !map.has_sampler_diag && sinfo &&
+            k < sinfo->samplers.size()) {
+            map.has_sampler_diag = true;
+            map.diag_pgm_hash = sinfo->pgm_hash;
+            map.diag_samp_k = k;
+            map.diag_samp_post_op = u8(sinfo->samplers[k].post_op);
+            map.diag_samp_load_mask = sinfo->samplers[k].sharp_fetch.load_mask;
+            std::memcpy(map.diag_samp_raw, &sampler_src[k], sizeof(map.diag_samp_raw));
+            std::memcpy(map.diag_r_samplers, r.sampler, sizeof(map.diag_r_samplers));
         }
     }
     ++map.draws;
@@ -2194,7 +2267,50 @@ void CompareResources(const Record& d, const AmdGpu::Regs& regs, const Vulkan::P
         if (flat_mode != FlatOff && WorkerPlan(p.program)) {
             continue;
         }
-        LearnStage(p, d, s);
+        thread_local std::vector<AmdGpu::Sampler> raw_samplers;
+        const AmdGpu::Sampler* learn_samplers = nullptr;
+        bool sampler_fetch_ok = true;
+        if (const Shader::Info* sinfo = StageShaderInfo(p.program);
+            sinfo && p.flat && p.num_samplers > 0) {
+            bool any_post_op = false;
+            for (u32 k = 0; k < p.num_samplers && k < sinfo->samplers.size(); ++k) {
+                if (sinfo->samplers[k].post_op != Shader::SharpFetchPostOp::None) {
+                    any_post_op = true;
+                    break;
+                }
+            }
+            if (any_post_op) {
+                raw_samplers.assign(p.sampler_sharps, p.sampler_sharps + p.num_samplers);
+                for (u32 k = 0; k < p.num_samplers && k < sinfo->samplers.size(); ++k) {
+                    const auto& res = sinfo->samplers[k];
+                    if (res.post_op == Shader::SharpFetchPostOp::None) {
+                        continue;
+                    }
+                    bool in_bounds = true;
+                    for (u32 j = 0; j < 4u; ++j) {
+                        if (((res.sharp_fetch.load_mask >> j) & 1u) &&
+                            res.sharp_fetch.offsets[j] >= p.flat_size) {
+                            in_bounds = false;
+                            break;
+                        }
+                    }
+                    AmdGpu::Sampler raw{};
+                    if (in_bounds && res.sharp_fetch.Fetch(p.flat, &raw)) {
+                        raw_samplers[k] = raw;
+                    } else {
+                        sampler_fetch_ok = false;
+                        break;
+                    }
+                }
+                if (sampler_fetch_ok) {
+                    learn_samplers = raw_samplers.data();
+                }
+            }
+        }
+        if (!sampler_fetch_ok) {
+            continue;
+        }
+        LearnStage(p, d, s, learn_samplers);
     }
     if (prepared->vertex.valid && vertex_stage) {
         // One V# per attribute: a slot's address plus the attribute's offset, with the slot's stride.
@@ -2399,6 +2515,9 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
     }
 
     for (u32 k = 0; k < info.samplers.size(); ++k) {
+        if (info.samplers[k].sharp_fetch.load_mask == 0) {
+            continue; // immediate sampler: no guest S# slot needed
+        }
         const auto& bits = map.samplers[k];
         PlanOp op{};
         op.kind = PlanOpKind::Sampler;
@@ -2571,11 +2690,18 @@ void PublishPlans() {
             continue; // vertex attribute maps, or not learnt long enough
         }
         bool images = true, samplers = true, buffers = true, raw = true;
+        const auto* prog = static_cast<const Vulkan::Program*>(key.first);
+        const Shader::Info* sinfo = StageShaderInfo(prog);
         for (const auto& bits : map.images) {
             images = images && bits.any();
         }
-        for (const auto& bits : map.samplers) {
-            samplers = samplers && bits.any();
+        for (u32 k = 0; k < map.samplers.size(); ++k) {
+            const bool is_imm = sinfo && k < sinfo->samplers.size() &&
+                                sinfo->samplers[k].sharp_fetch.load_mask == 0;
+            if (is_imm) {
+                continue;
+            }
+            samplers = samplers && map.samplers[k].any();
         }
         for (u32 k = 0; k < map.buffers.size(); ++k) {
             const auto& bits = map.buffers[k];
@@ -2588,6 +2714,23 @@ void PublishPlans() {
         why.sampler += !samplers;
         why.buffer += !buffers;
         why.buffer_raw += !raw;
+        if (track_stats && !samplers && map.has_sampler_diag) {
+            static bool printed_incomplete_sampler = false;
+            if (!printed_incomplete_sampler) {
+                printed_incomplete_sampler = true;
+                std::printf("Render boundary: incomplete sampler diag: pgm=%016llx k=%u post_op=%u "
+                            "load_mask=%#x raw_s=[%08x %08x %08x %08x] r.sampler=[",
+                            static_cast<unsigned long long>(map.diag_pgm_hash), map.diag_samp_k,
+                            u32(map.diag_samp_post_op), u32(map.diag_samp_load_mask),
+                            map.diag_samp_raw[0], map.diag_samp_raw[1],
+                            map.diag_samp_raw[2], map.diag_samp_raw[3]);
+                for (u32 i = 0; i < 16; ++i) {
+                    std::printf("%s%#llx", i ? " " : "",
+                                static_cast<unsigned long long>(map.diag_r_samplers[i]));
+                }
+                std::printf("]\n");
+            }
+        }
         if (!complete) {
             continue;
         }
@@ -2599,7 +2742,6 @@ void PublishPlans() {
             }
         }
         if (!compiled) {
-            const auto* prog = static_cast<const Vulkan::Program*>(key.first);
             if (!prog) {
                 continue;
             }
@@ -2894,6 +3036,17 @@ void Report(u64 now) {
                     direct_blend_cache.count.load(std::memory_order_relaxed),
                     direct_ds_cache.count.load(std::memory_order_relaxed),
                     direct_vb_map_cache.count.load(std::memory_order_relaxed));
+        std::printf("Render boundary: direct detail: plan[miss=%llu unsafe=%llu pack=%llu ready=%llu] "
+                    "rt_dt[sync=%llu cmd=%llu ptr=%llu base=%llu] sig_full=%llu\n",
+                    static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::MissingPlan)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::UnsafeDirect)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::PackOverflow)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.plan_reject[static_cast<std::size_t>(DirectPlanRejectSub::NotReady)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::NotSynced)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::CmdbufReset)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::PtrOnly)].load()),
+                    static_cast<unsigned long long>(direct_mode_tally.rt_dt_reject[static_cast<std::size_t>(DirectRtDtRejectSub::BaseExtent)].load()),
+                    static_cast<unsigned long long>(bypass_tally.sig_table_full.load()));
     }
     if (gpu_batch_stages) {
         flat_tally.stages.fetch_add(gpu_batch_stages, std::memory_order_relaxed);
@@ -2940,7 +3093,7 @@ void Report(u64 now) {
             std::printf("Render boundary: bypass: VS %llu/%llu (%.1f%%, eud_kept %llu), PS %llu/%llu (%.1f%%), "
                         "total %llu/%llu (%.1f%%); reject VS[unsafe=%llu sig=%llu ring=%llu cmd=%llu ready=%llu emb=%llu] "
                         "PS[unsafe=%llu sig=%llu ring=%llu cmd=%llu ready=%llu emb=%llu]; "
-                        "unsafe_plans[ud=%llu rc=%llu fmask=%llu flatbuf=%llu]\n",
+                        "unsafe_plans[ud=%llu rc=%llu fmask=%llu flatbuf=%llu] sig_full=%llu\n",
                         static_cast<unsigned long long>(vb), static_cast<unsigned long long>(vt),
                         vt ? (100.0 * double(vb) / double(vt)) : 0.0,
                         static_cast<unsigned long long>(bypass_tally.vs_eud_kept.load()),
@@ -2963,7 +3116,8 @@ void Report(u64 now) {
                         static_cast<unsigned long long>(bypass_tally.unsafe_ud_mask.load()),
                         static_cast<unsigned long long>(bypass_tally.unsafe_readconst.load()),
                         static_cast<unsigned long long>(bypass_tally.unsafe_fmask.load()),
-                        static_cast<unsigned long long>(bypass_tally.unsafe_flatbuf.load()));
+                        static_cast<unsigned long long>(bypass_tally.unsafe_flatbuf.load()),
+                        static_cast<unsigned long long>(bypass_tally.sig_table_full.load()));
             std::printf("Render boundary: bypass not_ready VS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
                         "tdiff=%llu sdiff=%llu cbdiff=%llu rw=%llu] "
                         "PS[plan=%llu tex0=%llu samp0=%llu cb0=%llu "
@@ -3670,13 +3824,13 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     const u64 vs_shader = Read<u64>(vs_stage + StageShader);
     const u64 ps_shader = Read<u64>(ps_stage + StageShader);
     if (!vs_shader) {
-        CountDirectReject(DirectRejectReason::NoPlan);
+        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
         return false;
     }
     const u64 vs_code = Read<u64>(vs_shader + ShaderCode);
     const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
     if (!vs_code) {
-        CountDirectReject(DirectRejectReason::NoPlan);
+        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
         return false;
     }
     const u64 binder = ctx + CtxBinder;
@@ -3701,10 +3855,11 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     std::memcpy(rt_ptrs, reinterpret_cast<const void*>(state + RenderTargets), sizeof(rt_ptrs));
     const u64 dt_ptr = Read<u64>(state + DepthTarget);
     const u64 cmdbuf_chk = ctx + CtxCmdbuf;
-    if (!tl_direct_shadow.MatchesDirectRtDt(ctx, ds, Read<u64>(cmdbuf_chk + CommandBegin),
-                                            Read<u64>(cmdbuf_chk + CommandPointer),
-                                            rt_ptrs, dt_ptr)) {
-        CountDirectReject(DirectRejectReason::RtDtChanged);
+    const DirectRtDtRejectSub rt_dt_why = tl_direct_shadow.ClassifyDirectRtDt(
+        ctx, ds, Read<u64>(cmdbuf_chk + CommandBegin), Read<u64>(cmdbuf_chk + CommandPointer),
+        rt_ptrs, dt_ptr);
+    if (rt_dt_why != DirectRtDtRejectSub::Match) {
+        CountDirectRtDtReject(rt_dt_why);
         return false;
     }
 
@@ -3734,16 +3889,21 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
 
     SyncCaptureTable();
     if (!tl_capture_table) {
-        CountDirectReject(DirectRejectReason::NoPlan);
+        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
         return false;
     }
     const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
     const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
-    if (!vs_cp || !vs_cp->safe_for_direct ||
-        (ps_code ? (!ps_cp || !ps_cp->safe_for_direct ||
-                    !BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp))
-                 : !vs_cp->fits_compact)) {
-        CountDirectReject(DirectRejectReason::NoPlan);
+    if (!vs_cp || (ps_code && !ps_cp)) {
+        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
+        return false;
+    }
+    if (!vs_cp->safe_for_direct || (ps_cp && !ps_cp->safe_for_direct)) {
+        CountDirectPlanReject(DirectPlanRejectSub::UnsafeDirect);
+        return false;
+    }
+    if (ps_code ? !BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp) : !vs_cp->fits_compact) {
+        CountDirectPlanReject(DirectPlanRejectSub::PackOverflow);
         return false;
     }
 
@@ -3828,7 +3988,7 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     }
     if (!BbRenderBoundaryCore::CompactStageReady(*vs_cp, ds.flat, 0) ||
         (ps_cp && !BbRenderBoundaryCore::CompactStageReady(*ps_cp, ds.flat, 1))) {
-        CountDirectReject(DirectRejectReason::NoPlan);
+        CountDirectPlanReject(DirectPlanRejectSub::NotReady);
         return false;
     }
     if (managed_index) {
@@ -4394,7 +4554,9 @@ void WorkerDraw(const void* packet) {
 inline void CommitPrevLearnSigs() {
     for (int s = 0; s < 2; ++s) {
         if (prev_learn_plan[s] && prev_learn_sig[s]) {
-            prev_learn_plan[s]->AddKnownSig(prev_learn_sig[s]);
+            if (!prev_learn_plan[s]->AddKnownSig(prev_learn_sig[s])) {
+                bypass_tally.sig_table_full.fetch_add(1, std::memory_order_relaxed);
+            }
             prev_learn_plan[s] = nullptr;
             prev_learn_sig[s] = 0;
         }
@@ -4712,7 +4874,50 @@ void LearnPrepared(const Record& d, const AmdGpu::Regs& regs, const Vulkan::Prep
         if (s != Vertex && s != Pixel) {
             continue;
         }
-        LearnStage(p, d, s);
+        thread_local std::vector<AmdGpu::Sampler> raw_samplers;
+        const AmdGpu::Sampler* learn_samplers = nullptr;
+        bool sampler_fetch_ok = true;
+        if (const Shader::Info* sinfo = StageShaderInfo(p.program);
+            sinfo && p.flat && p.num_samplers > 0) {
+            bool any_post_op = false;
+            for (u32 k = 0; k < p.num_samplers && k < sinfo->samplers.size(); ++k) {
+                if (sinfo->samplers[k].post_op != Shader::SharpFetchPostOp::None) {
+                    any_post_op = true;
+                    break;
+                }
+            }
+            if (any_post_op) {
+                raw_samplers.assign(p.sampler_sharps, p.sampler_sharps + p.num_samplers);
+                for (u32 k = 0; k < p.num_samplers && k < sinfo->samplers.size(); ++k) {
+                    const auto& res = sinfo->samplers[k];
+                    if (res.post_op == Shader::SharpFetchPostOp::None) {
+                        continue;
+                    }
+                    bool in_bounds = true;
+                    for (u32 j = 0; j < 4u; ++j) {
+                        if (((res.sharp_fetch.load_mask >> j) & 1u) &&
+                            res.sharp_fetch.offsets[j] >= p.flat_size) {
+                            in_bounds = false;
+                            break;
+                        }
+                    }
+                    AmdGpu::Sampler raw{};
+                    if (in_bounds && res.sharp_fetch.Fetch(p.flat, &raw)) {
+                        raw_samplers[k] = raw;
+                    } else {
+                        sampler_fetch_ok = false;
+                        break;
+                    }
+                }
+                if (sampler_fetch_ok) {
+                    learn_samplers = raw_samplers.data();
+                }
+            }
+        }
+        if (!sampler_fetch_ok) {
+            continue;
+        }
+        LearnStage(p, d, s, learn_samplers);
         auto it = slot_maps.find({p.program, 0});
         if (it != slot_maps.end() && it->second.draws >= PlanDraws && !it->second.has_plan) {
             it->second.has_plan = true;
@@ -4797,7 +5002,11 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
         images.push_back(res.GetSharp(info));
     }
     for (const auto& res : info.samplers) {
-        samplers.push_back(res.GetSharp(info));
+        AmdGpu::Sampler raw_sampler{};
+        if (!res.sharp_fetch.Fetch(info.FlatUserData().data(), &raw_sampler)) {
+            return;
+        }
+        samplers.push_back(raw_sampler);
     }
     for (const auto& res : info.buffers) {
         buffers.push_back(res.IsSpecial() ? AmdGpu::Buffer::Null() : res.GetSharp(info));

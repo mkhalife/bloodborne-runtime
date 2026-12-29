@@ -381,10 +381,10 @@ int main() {
     assert(!HasRingHeadroom(100 + CompactSlots - DefaultBypassRingMinFree, 100));
     assert(!HasRingHeadroom(50, 100)); // next < consumed rejected
 
-    // known_sigs open-addressed cache: power-of-2 capacity (128), insert, lookup, dedup,
+    // known_sigs open-addressed cache: power-of-2 capacity (512), insert, lookup, dedup,
     // hash collisions, full-table termination, clear/invalidation, and concurrent access.
     using BbRenderBoundaryCore::StageNotReadyReason;
-    static_assert(CompiledPlan::MaxKnownSigs == 128);
+    static_assert(CompiledPlan::MaxKnownSigs == 512);
     vs_plan.safe_to_bypass = true;
     vs_plan.all_single_cand = true;
     assert(!vs_plan.HasKnownSig(0));
@@ -393,13 +393,19 @@ int main() {
     assert(vs_plan.AddKnownSig(0xabc1));
     assert(vs_plan.AddKnownSig(0xabc1)); // dedup
     assert(vs_plan.HasKnownSig(0xabc1));
-    for (std::uint64_t k = 2; k <= CompiledPlan::MaxKnownSigs; ++k) {
+    for (std::uint64_t k = 2; k <= 350; ++k) {
+        assert(vs_plan.AddKnownSig(0xabc0 + k));
+    }
+    for (std::uint64_t k = 1; k <= 350; ++k) {
+        assert(vs_plan.HasKnownSig(0xabc0 + k));
+    }
+    for (std::uint64_t k = 351; k <= CompiledPlan::MaxKnownSigs; ++k) {
         assert(vs_plan.AddKnownSig(0xabc0 + k));
     }
     for (std::uint64_t k = 1; k <= CompiledPlan::MaxKnownSigs; ++k) {
         assert(vs_plan.HasKnownSig(0xabc0 + k));
     }
-    assert(!vs_plan.AddKnownSig(0xdeadbeef)); // table full -> terminates and falls back cleanly
+    assert(!vs_plan.AddKnownSig(0xdeadbeef)); // 513th rejected cleanly when table full
     assert(!vs_plan.HasKnownSig(0xdeadbeef));
     vs_plan.ClearKnownSigs();
     assert(!vs_plan.HasKnownSig(0xabc1));
@@ -1262,6 +1268,43 @@ int main() {
         assert(!mc.CanTrackContext(0x5ull));
         assert(!mc.MarkContextDirty(0x5ull, DD::Ia));
         assert(mc.CanTrackContext(0x3ull));
+
+        // ClassifyDirectRtDt: verify each reject sub-reason without duplicating MatchesDirectRtDt
+        using BbRenderBoundaryCore::DirectRtDtRejectSub;
+        DirectShadowState cls_sh{};
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb, 0x500000ull, 0x501000ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::NotSynced);
+        cls_sh.Commit(fb, DD::All);
+        cls_sh.context = 0x7777ull;
+        cls_sh.synced_from_fallback = true;
+        cls_sh.NoteTargets(rt_a, 0x9100000ull);
+        cls_sh.NoteCmdbuf(0x500000ull, 0x501000ull);
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::Match);
+        assert(cls_sh.MatchesDirectRtDt(0x7777ull, fb, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull));
+        assert(cls_sh.ClassifyDirectRtDt(0x8888ull, fb, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::NotSynced);
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb, 0x500000ull, 0x500ff0ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::CmdbufReset);
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb, 0x510000ull, 0x510010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::CmdbufReset);
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb, 0x500000ull, 0x501010ull, rt_b, 0x9100000ull) ==
+               DirectRtDtRejectSub::PtrOnly);
+        assert(!cls_sh.MatchesDirectRtDt(0x7777ull, fb, 0x500000ull, 0x501010ull, rt_b, 0x9100000ull));
+        DirectDrawState fb_ext = fb;
+        fb_ext.cb_extent[0] ^= 1u;
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb_ext, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::BaseExtent);
+        assert(!cls_sh.MatchesDirectRtDt(0x7777ull, fb_ext, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull));
+        DirectDrawState fb_ptr = fb;
+        fb_ptr.color_base[0] ^= 0x1000ull;
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb_ptr, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::BaseExtent);
+        assert(!cls_sh.MatchesDirectRtDt(0x7777ull, fb_ptr, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull));
+        DirectDrawState fb_dt = fb;
+        fb_dt.db_extent ^= 2u;
+        assert(cls_sh.ClassifyDirectRtDt(0x7777ull, fb_dt, 0x500000ull, 0x501010ull, rt_a, 0x9100000ull) ==
+               DirectRtDtRejectSub::BaseExtent);
     }
 
     // LookupGeometryBufferAddress: chunk 0 hit, chunk 1 hit, miss fallback, corrupt cap guard

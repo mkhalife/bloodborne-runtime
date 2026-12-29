@@ -45,12 +45,12 @@ the iOS app shell). Without it the hooks are not installed.
 In `BB_RENDER_BOUNDARY=direct` (Apple M6, `1024×720`, 40 FPS target, `BB_PREP_WORKERS=0`):
 
 - **Direct draw coverage** (`MTL_DEBUG_LAYER=1`, `0` ring misses, and `0` unexpected Metal
-  validation errors across all five zones; inline geometry-manager lookup resolves managed vertex
-  and index buffers and register-only shaders pass `safe_for_direct` with `spec_sig` learning in
-  `OnCommitVertexBuffers`): Central Yharnam `88.6%` direct (`sig=1,139`, `mvb=0`, `40,847` known
-  Metal validation entries), Cleric Beast `84.2%` (`sig=610`, `mvb=0`, `29,709` known), Living
-  Failures `92.5%` (`sig=1,303`, `mvb=0`, `35,670` known), Forbidden Woods `80.0%` (`sig=638`,
-  `mvb=0`, `31,088` known), and Laurence `82.9%` (`sig=386`, `mvb=0`, `37,435` known).
+  validation errors across all six zones; `MaxKnownSigs=512`, raw sampler S# learning, inline
+  geometry-manager lookup for managed vertex/index buffers, and register-only shaders with
+  `spec_sig` learning in `OnCommitVertexBuffers`): Central Yharnam `88.6%` direct (`sig=1,080`,
+  `mvb=0`), Cleric Beast `84.9%` (`sig=625`, `mvb=0`), Living Failures `92.6%` (`sig=1,270`,
+  `mvb=0`), Forbidden Woods `80.4%` (`sig=636`, `mvb=0`), Laurence `82.4%` (`sig=384`, `mvb=0`),
+  and Fishing Hamlet `73.4%` (`sig=194`, `mvb=0`).
   `flat-check` equivalence reports `0` differing sharps in Central Yharnam (`13,084,625/0`),
   Cleric Beast (`7,913,201/0`), Living Failures (`9,421,618+/0`), and Laurence (`3,847,786/0`);
   Forbidden Woods was not run under `flat-check`.

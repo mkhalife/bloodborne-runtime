@@ -68,9 +68,11 @@ programs were already made (97%): 146 of 149 fragment, 105 of 109 vertex, 34 of 
 made at start, before play. The 8 left read textures of another kind than the step assumes (a 1D
 array, a 3D table) or attributes in other formats.
 
-On the 332 graphics pipelines recorded in the multi-zone `pipelines-seen.bin` seed (including
+On the 392 graphics and 36 compute pipelines (428 total across 14 zones, including DLC bosses) recorded in the multi-zone `pipelines-seen.bin` seed (including
 skinned meshes, `gbuf2` snow, 5-target decals, water passes, `gxrenderershader` screen-quad pairs,
-and `gxffxshader` tessellation), `BB_PIPELINE_PLAN_CHECK` plans all 332 (100%) and additionally
+and `gxffxshader` tessellation), `BB_SHADER_COMPILE=seen` builds all 392 graphics and 36 compute
+entries with 0 failures or skips. On the 332-entry graphics seed, `BB_PIPELINE_PLAN_CHECK` plans
+all 332 (100%) and additionally
 translates all 340 geometry stage sets (0 untranslated) and plans 6,872 Metal-buildable geometry
 pipelines across the 4 non-layered particle sets (all 6,872 build on Metal with 0 failures and
 reload from the binary archive in 0.9 s). The full plan has not yet been built end-to-end; the last
