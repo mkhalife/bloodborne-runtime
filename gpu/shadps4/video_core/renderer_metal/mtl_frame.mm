@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <string>
 #include <set>
+#include "video_core/renderer_backend/binding.h"
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_recorder.h"
 #include <vulkan/vulkan_metal.h>
@@ -1880,6 +1881,95 @@ void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
     o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
     for (u32 w = 0; w < count; ++w) {
         DecodeWrite(writes[w], bindings[(set << 16) | writes[w].dstBinding].elements);
+    }
+}
+
+void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
+                        std::span<const DirectBinding> writes) {
+    using VideoCore::Backend::BindingKind;
+    auto& bindings = point == VK_PIPELINE_BIND_POINT_COMPUTE ? o.compute_bindings
+                                                             : o.graphics_bindings;
+    o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
+    for (const DirectBinding& db : writes) {
+        auto& elements = bindings[db.key].elements;
+        if (elements.empty()) {
+            elements.resize(1);
+        }
+        Bound& b = elements[0];
+        const auto kind = static_cast<BindingKind>(db.kind);
+        switch (kind) {
+        case BindingKind::StorageBuffer:
+        case BindingKind::UniformBuffer: {
+            const BufferRef ref = ResolveBuffer(reinterpret_cast<VkBuffer>(db.handle));
+            if ((__bridge void*)b.buffer != (__bridge void*)ref.buffer) {
+                b.buffer = ref.buffer;
+            }
+            b.offset = ref.offset + db.offset;
+            b.size = db.range == VideoCore::Backend::WholeRange && ref.buffer
+                         ? ref.buffer.length - b.offset
+                         : db.range;
+            if (b.texture) {
+                b.texture = nil;
+            }
+            if (b.sampler) {
+                b.sampler = nil;
+            }
+            break;
+        }
+        case BindingKind::SampledImage:
+        case BindingKind::StorageImage: {
+            const VkImageView view = reinterpret_cast<VkImageView>(db.handle);
+            NoteSliceView(view, kind == BindingKind::StorageImage
+                                    ? "written or read as a storage image"
+                                    : "sampled");
+            __unsafe_unretained id<MTLTexture> tex = (__bridge id<MTLTexture>)TextureOfView(view);
+            if ((__bridge void*)b.texture != (__bridge void*)tex) {
+                b.texture = tex;
+            }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            if (b.sampler) {
+                b.sampler = nil;
+            }
+            break;
+        }
+        case BindingKind::Sampler: {
+            __unsafe_unretained id<MTLSamplerState> samp =
+                (__bridge id<MTLSamplerState>)SamplerOf(reinterpret_cast<VkSampler>(db.handle));
+            if ((__bridge void*)b.sampler != (__bridge void*)samp) {
+                b.sampler = samp;
+            }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            if (b.texture) {
+                b.texture = nil;
+            }
+            break;
+        }
+        case BindingKind::CombinedImageSampler: {
+            const VkImageView view = reinterpret_cast<VkImageView>(db.handle);
+            NoteSliceView(view, "sampled");
+            __unsafe_unretained id<MTLTexture> tex = (__bridge id<MTLTexture>)TextureOfView(view);
+            __unsafe_unretained id<MTLSamplerState> samp =
+                (__bridge id<MTLSamplerState>)SamplerOf(reinterpret_cast<VkSampler>(db.offset));
+            if ((__bridge void*)b.texture != (__bridge void*)tex) {
+                b.texture = tex;
+            }
+            if ((__bridge void*)b.sampler != (__bridge void*)samp) {
+                b.sampler = samp;
+            }
+            if (b.buffer) {
+                b.buffer = nil;
+            }
+            break;
+        }
+        default:
+            b = {};
+            Log("a descriptor type the Metal path does not bind yet");
+            break;
+        }
     }
 }
 

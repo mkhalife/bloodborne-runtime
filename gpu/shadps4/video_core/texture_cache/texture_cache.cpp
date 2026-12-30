@@ -236,6 +236,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
             buffer_cache.ObtainBuffer(image.info.guest_address, download_size, true);
         image_copy.buffer_offset = offset;
         runtime.DownloadImage(&image, arena, std::span{&image_copy, 1});
+        BumpImageStateEpoch();
         if (buffer_cache.IsInPlace(image.info.guest_address, download_size)) {
             return;
         }
@@ -256,6 +257,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         .depth = image.info.size.depth,
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
+    BumpImageStateEpoch();
     if (sync) {
         device.Recorder().Finish();
         download.Invalidate();
@@ -291,6 +293,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
+    BumpImageStateEpoch();
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
@@ -322,6 +325,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
                                         image.info.size.width, image.info.size.height,
                                         u32(image.info.pixel_format), u32(image.info.tile_mode));
             UntrackImage(image_id);
+            BumpImageStateEpoch();
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
             // We should not mark it as dirty now. If it really was modified
@@ -382,6 +386,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         ClearEngineImmutableOnGpuWrite(image_id, image, "gpu_dirty", true);
         WatchImage(image, "GPU write (marked for refresh)");
         image.flags |= ImageFlagBits::GpuDirty;
+        BumpImageStateEpoch();
     });
 }
 
@@ -683,6 +688,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     if (merged_image_id) {
                         GetImage(merged_image_id).binding.is_target = 1u;
                     }
+                    BumpImageStateEpoch();
 
                     FreeImage(cache_image_id);
                     return {merged_image_id, -1, -1};
@@ -719,6 +725,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
     }
+    BumpImageStateEpoch();
 
     FreeImage(image_id);
     TrackImage(new_image_id);
@@ -1045,11 +1052,13 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,
                                      bool refresh) {
     Image& image = slot_images[image_id];
+    const void* const old_backing = image.backing;
     WatchImage(image, refresh ? "texture (refresh)" : "texture (no refresh)");
     if (desc.type == BindingType::Storage) {
         ClearEngineImmutableOnGpuWrite(image_id, image, "storage", false);
         image.flags |= ImageFlagBits::GpuModified;
         image.gpu_write_tick = device.CurrentTick();
+        BumpImageStateEpoch();
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
@@ -1059,6 +1068,9 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     }
     if (refresh) {
         UpdateImage(image_id);
+    }
+    if (image.backing != old_backing) {
+        BumpImageStateEpoch();
     }
     if (memo && !BbToggle::Disabled(BbToggle::TextureViewMemo)) {
         if (memo->image_id == image_id && memo->backing == image.backing && memo->view_id) {
@@ -1118,6 +1130,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     ClearEngineImmutableOnGpuWrite(image_id, image, "rt", false);
     image.flags |= ImageFlagBits::GpuModified;
     image.gpu_write_tick = device.CurrentTick();
+    BumpImageStateEpoch();
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
@@ -1148,6 +1161,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     ClearEngineImmutableOnGpuWrite(image_id, image, "dt", false);
     image.flags |= ImageFlagBits::GpuModified;
     image.gpu_write_tick = device.CurrentTick();
+    BumpImageStateEpoch();
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
 
@@ -1187,13 +1201,17 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
 void TextureCache::RefreshImage(Image& image) {
     if (image.engine_native) {
-        image.flags &= ~ImageFlagBits::Dirty;
+        if (True(image.flags & ImageFlagBits::Dirty)) {
+            image.flags &= ~ImageFlagBits::Dirty;
+            BumpImageStateEpoch();
+        }
         return;
     }
     WatchImage(image, "refresh entered");
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
+    BumpImageStateEpoch();
     BbStats::Timer timer{BbStats::t_refresh};
 
     RENDERER_TRACE;
@@ -1455,6 +1473,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
         BbTexLayer::NoteImageRegistered(res.found, mark_imm, image.info.guest_size);
     }
     ++registry_generation;
+    BumpImageStateEpoch();
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     BbStats::live_image_bytes.fetch_add(Common::AlignUp(image.info.guest_size, 1024),
                                         std::memory_order_relaxed);
@@ -1479,6 +1498,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
         image.engine_tex_gen = 0;
     }
     ++registry_generation;
+    BumpImageStateEpoch();
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
     BbStats::live_image_bytes.fetch_sub(Common::AlignUp(image.info.guest_size, 1024),
@@ -1595,6 +1615,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
     const auto addr = tracker.GetNextPageAddr(image_begin);
     const auto size = addr - image_begin;
     image.track_addr = addr;
+    BumpImageStateEpoch();
     if (image.track_addr == image.track_addr_end) {
         // This image spans only 2 pages and both are modified,
         // but the image itself was not directly affected.
@@ -1614,6 +1635,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     const auto addr = tracker.GetPageAddr(image_end);
     const auto size = image_end - addr;
     image.track_addr_end = addr;
+    BumpImageStateEpoch();
     if (image.track_addr == image.track_addr_end) {
         // This image spans only 2 pages and both are modified,
         // but the image itself was not directly affected.
@@ -1892,6 +1914,7 @@ void TextureCache::CheckEngineImmutableStale(ImageId image_id, Image& image) {
         UntrackImage(image_id);
         ClearEngineImmutable(image);
         image.flags |= ImageFlagBits::CpuDirty;
+        BumpImageStateEpoch();
     }
     if (!same) {
         image.engine_tex_gen = cur.found ? cur.gen : 0;
@@ -1915,10 +1938,12 @@ void TextureCache::ClearEngineImmutableOnGpuWrite(ImageId image_id, Image& image
     if (locked) {
         UntrackImage(image_id);
         ClearEngineImmutable(image);
+        BumpImageStateEpoch();
     } else {
         std::scoped_lock lock{mutex};
         UntrackImage(image_id);
         ClearEngineImmutable(image);
+        BumpImageStateEpoch();
     }
 }
 
@@ -2017,6 +2042,7 @@ void TextureCache::DrainEngineReleasedImages() {
                         UntrackImage(id);
                         ClearEngineImmutable(image);
                         image.flags |= ImageFlagBits::CpuDirty;
+                        BumpImageStateEpoch();
                     }
                     image.engine_tex_gen = cur.found ? cur.gen : 0;
                     return;
@@ -2032,6 +2058,7 @@ void TextureCache::DrainEngineReleasedImages() {
                     UntrackImage(id);
                     ClearEngineImmutable(image);
                     image.flags |= ImageFlagBits::CpuDirty;
+                    BumpImageStateEpoch();
                     return;
                 }
                 to_free.push_back(id);
@@ -2066,6 +2093,7 @@ void TextureCache::RunGarbageCollector() {
     SCOPE_EXIT {
         ++gc_tick;
         gc_tick_atomic.store(gc_tick, std::memory_order_release);
+        BumpImageStateEpoch();
     };
 
     GarbageCollectImages();
@@ -2081,6 +2109,7 @@ void TextureCache::TouchImage(const Image& image) {
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {
+    BumpImageStateEpoch();
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");

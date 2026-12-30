@@ -827,6 +827,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
 
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+    std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> cur_targets{};
     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
@@ -842,6 +843,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             col_buf, hint));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        cur_targets[cb] = image_id;
     }
 
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
@@ -859,8 +861,13 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             tag, regs.depth_buffer, regs.depth_view, regs.depth_control, htile_address, hint));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        cur_targets[AmdGpu::NUM_COLOR_BUFFERS] = image_id;
     } else {
         db_desc.first = {};
+    }
+    if (cur_targets != last_prepared_targets) {
+        last_prepared_targets = cur_targets;
+        texture_cache.BumpImageStateEpoch();
     }
     // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
     // main camera (shadow passes bind the same layout with the light's camera).
@@ -933,6 +940,7 @@ void Rasterizer::EliminateFastClear() {
     ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
                                  col_buf.CmaskAddress()));
     runtime.ClearImage(&image, desc.view_info.range, clear_value);
+    texture_cache.BumpImageStateEpoch();
     ScopeMarkerEnd();
 }
 
@@ -1949,6 +1957,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             object_motion->InvalidateHistory();
             camera_motion->InvalidateHistory();
         }
+        texture_cache.BumpImageStateEpoch();
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
         NoteFrameStart();
@@ -2400,6 +2409,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     direct_state_valid = false;
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
+    last_prepared_targets = {};
+    texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch", device.CurrentTick(),
@@ -2497,6 +2508,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     direct_state_valid = false;
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
+    last_prepared_targets = {};
+    texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch_indirect", device.CurrentTick(),
@@ -2568,6 +2581,8 @@ u64 Rasterizer::Flush() {
     direct_state_valid = false;
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
+    last_prepared_targets = {};
+    texture_cache.BumpImageStateEpoch();
     last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                         std::memory_order_relaxed);
     const u64 current_tick = device.CurrentTick();
@@ -2582,11 +2597,14 @@ void Rasterizer::Finish() {
     direct_state_valid = false;
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
+    last_prepared_targets = {};
+    texture_cache.BumpImageStateEpoch();
     recorder.Finish();
 }
 
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
+    texture_cache.BumpImageStateEpoch();
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -2715,6 +2733,9 @@ void Rasterizer::CommitTakenClears() {
 
 void Rasterizer::RestoreTakenClears() {
     // The draw ended before its pass began: the clears are pending again.
+    if (!taken_clears.empty()) {
+        texture_cache.BumpImageStateEpoch();
+    }
     for (const auto id : taken_clears) {
         texture_cache.GetImage(id).pending_clear = true;
     }
@@ -3719,6 +3740,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
         return false;
     }
     runtime.CopyColorAndDepth(&src_image, &dst_image);
+    texture_cache.BumpImageStateEpoch();
     return true;
 }
 
@@ -3776,6 +3798,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         .extent = image1.info.resources,
     };
     runtime.ClearImage(&image1, range, clear);
+    texture_cache.BumpImageStateEpoch();
     return true;
 }
 
@@ -4318,13 +4341,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // target in feedback loop. Depth images are excluded because they can't be bound as
             // storage and feedback loop doesn't make sense for them
             if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
-                barrier |= runtime.Transit(&image, image.binding.is_target
-                                                       ? ImageAccess::SampledWhileTarget
-                                                       : ImageAccess::Storage);
+                const bool transitioned =
+                    runtime.Transit(&image, image.binding.is_target
+                                                ? ImageAccess::SampledWhileTarget
+                                                : ImageAccess::Storage);
+                barrier |= transitioned;
+                texture_cache.BumpImageStateEpoch();
             } else {
-                barrier |= runtime.Transit(
+                const bool transitioned = runtime.Transit(
                     &image, is_storage ? ImageAccess::Storage : ImageAccess::Sampled,
                     desc.view_info.range);
+                barrier |= transitioned;
+                if (transitioned || is_storage) {
+                    texture_cache.BumpImageStateEpoch();
+                }
             }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
@@ -4350,10 +4380,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         // Remember the set: the same T#s resolve the same way while no image is (un)registered.
         set_slot->generation = texture_cache.RegistryGeneration();
         set_slot->scene_generation = scene_targets->Generation();
+        set_slot->validated_epoch = 0;
+        set_slot->validated_upscaler_state = 0;
+        set_slot->all_sampled_ready = false;
         set_slot->count = static_cast<u32>(stage.images.size());
         std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
     } else if (set_slot) {
         set_slot->key = 0;
+        set_slot->validated_epoch = 0;
+        set_slot->all_sampled_ready = false;
     }
 
     u32 image_info_idx = first_image_idx;
@@ -4493,6 +4528,9 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             set_ptr->stage = &stage;
             set_ptr->count = 0;
             set_ptr->generation = ~0ull;
+            set_ptr->validated_epoch = 0;
+            set_ptr->validated_upscaler_state = 0;
+            set_ptr->all_sampled_ready = false;
             std::copy_n(hashes, count, set_ptr->hashes.begin());
             slot = set_ptr;
             return false;
@@ -4500,7 +4538,34 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     }
     TextureSet& set = *set_ptr;
     slot = &set;
+    const u64 state_epoch = texture_cache.ImageStateEpoch();
+    const u64 upscaler_state = upscaler->Enabled() ? upscaler->RedirectState() : 0;
+    if (set.validated_epoch == state_epoch && set.all_sampled_ready &&
+        set.validated_upscaler_state == upscaler_state && !prompts->Active()) {
+        ++texture_set_hits;
+        last_texture_set = &set;
+        slot = nullptr;
+        runtime.BeforeImageAccess();
+        for (u32 i = 0; i < count; ++i) {
+            const auto& entry = set.entries[i];
+            if (!entry.id) {
+                image_infos.push_back({.view = NullImageView(stage.images[i], sharps[i]),
+                                       .layout = VideoCore::Backend::GeneralLayout});
+                continue;
+            }
+            texture_cache.MarkFound(entry.id);
+            auto& image = texture_cache.GetImage(entry.id);
+            image.binding.is_bound = 1u;
+            bound_images.emplace_back(entry.id);
+            image.usage.texture = 1u;
+            image_infos.push_back({.view = entry.view, .layout = set.cached_layout[i]});
+        }
+        (void)first_image_idx;
+        return true;
+    }
     // Every image still has the backing its view belongs to and needs no refresh.
+    const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
+    bool can_cache_ready = !prompts->Active();
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
@@ -4510,7 +4575,6 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         if (prompts->Active() && (image.prompt_icon || image.prompt_atlas)) return false;
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
-        const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
         if (image.backing != entry.backing || image.binding.needs_rebind ||
             image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
             (entry.proxy ? !proxies_on ||
@@ -4521,13 +4585,20 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             ++texture_set_why[2];
             ++texture_set_misses;
             set.generation = ~0ull;
+            set.validated_epoch = 0;
+            set.all_sampled_ready = false;
             return false;
+        }
+        if (entry.proxy || image.scene_proxy) {
+            can_cache_ready = false;
         }
     }
     ++texture_set_hits;
     last_texture_set = &set;
     slot = nullptr;
     runtime.BeforeImageAccess();
+    bool any_transited = false;
+    std::array<u32, TextureSet::MaxImages> layouts{};
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
@@ -4541,6 +4612,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
         if (entry.proxy) {
+            can_cache_ready = false;
             image_infos.push_back(
                 {.view = entry.view,
                  .layout = scene_targets->PrepareSampleLayout(image, entry.range.base.level)});
@@ -4549,11 +4621,27 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         }
         u32 ready_layout = 0;
         if (static_cast<const Runtime&>(runtime).IsSampledReady(image, ready_layout)) {
+            layouts[i] = ready_layout;
             image_infos.push_back({.view = entry.view, .layout = ready_layout});
             continue;
         }
-        barrier |= runtime.Transit(&image, ImageAccess::Sampled, entry.range);
+        const bool transitioned = runtime.Transit(&image, ImageAccess::Sampled, entry.range);
+        barrier |= transitioned;
+        any_transited |= transitioned;
+        can_cache_ready = false;
         image_infos.push_back({.view = entry.view, .layout = runtime.BindingLayout(image)});
+    }
+    if (any_transited) {
+        texture_cache.BumpImageStateEpoch();
+    }
+    if (can_cache_ready) {
+        set.validated_epoch = state_epoch;
+        set.validated_upscaler_state = upscaler_state;
+        set.cached_layout = layouts;
+        set.all_sampled_ready = true;
+    } else {
+        set.validated_epoch = 0;
+        set.all_sampled_ready = false;
     }
     (void)first_image_idx;
     return true;
@@ -4627,6 +4715,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 }
 
 RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
+    texture_cache.BumpImageStateEpoch();
     attachment_feedback_loop = false;
     using VulkanUpscalerTarget = TemporalUpscaler::Target;
     VulkanUpscalerTarget redirect{};
@@ -5032,6 +5121,7 @@ void Rasterizer::Resolve() {
                                  Regs().color_buffers[1].Address()));
     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
                          mrt1_desc.view_info.range);
+    texture_cache.BumpImageStateEpoch();
     ScopeMarkerEnd();
 }
 
@@ -5058,6 +5148,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer.StencilWriteAddress()));
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+    texture_cache.BumpImageStateEpoch();
 
     ScopeMarkerEnd();
 }

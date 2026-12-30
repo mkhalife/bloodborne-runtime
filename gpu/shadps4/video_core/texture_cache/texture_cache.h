@@ -100,6 +100,15 @@ public:
                (BbTexLayer::Active() ? BbTexLayer::ReleaseEpoch() : 0);
     }
 
+    /// bbport: monotonic epoch bumped conservatively whenever any image's backing, binding
+    /// flags, dirty/tracking flags, GC tick, or layout may change (BindTexturesFromSet fast hit).
+    [[nodiscard]] u64 ImageStateEpoch() const noexcept {
+        return image_state_epoch.load(std::memory_order_acquire);
+    }
+    void BumpImageStateEpoch() noexcept {
+        image_state_epoch.fetch_add(1, std::memory_order_release);
+    }
+
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
     void MarkFound(ImageId image_id) {
@@ -190,6 +199,7 @@ public:
             }
         }
         std::scoped_lock lock{mutex};
+        BumpImageStateEpoch();
         Image& image = slot_images[image_id];
         TrackImage(image_id);
         WatchImage(image, "update image (slow path)");
@@ -492,6 +502,7 @@ private:
     tsl::robin_map<VAddr, SentinelFastEntry> sentinel_fast_map;
     std::atomic<u64> sentinel_pending_views{0};
     std::atomic<u64> registry_generation{0};
+    std::atomic<u64> image_state_epoch{1};
     struct DeferredEngineRelease {
         u64 gpu_addr = 0;
         u64 gen = 0;

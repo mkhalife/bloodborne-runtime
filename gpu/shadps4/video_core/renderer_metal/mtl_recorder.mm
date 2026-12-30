@@ -6,10 +6,12 @@
 
 #include <boost/container/static_vector.hpp>
 
+#include "video_core/renderer_backend/pipeline.h"
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_recorder.h"
 #include "video_core/renderer_metal/mtl_shadow.h"
 #include "video_core/renderer_metal/mtl_vk_layer.h"
+#include "video_core/renderer_vulkan/vk_backend_device.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_resource_backend.h"
@@ -1044,6 +1046,32 @@ protected:
         }
     }
 
+    static void EncodeDirectBindings(MetalFrame::Owned& o, DeferPass* def,
+                                     VkPipelineBindPoint point,
+                                     std::span<const MetalFrame::DirectBinding> bindings) {
+        MetalFrame::PushDirectBindings(o, point, bindings);
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && def && def->active) {
+            const u32 start = u32(def->desc_writes.size());
+            boost::container::static_vector<u32, 32> seen;
+            for (const auto& db : bindings) {
+                const u32 key = db.key;
+                bool dup = false;
+                for (u32 sk : seen) {
+                    if (sk == key) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (seen.size() < seen.capacity()) seen.push_back(key);
+                if (const auto* b = o.graphics_bindings.find_ptr(key)) {
+                    def->desc_writes.emplace_back(key, b->elements);
+                }
+            }
+            const u32 n = u32(def->desc_writes.size()) - start;
+            if (n) {
+                def->ops.push_back({DeferPass::OpKind::PushDescriptors, start, n});
+            }
+        }
+    }
+
     void RecordPushConstants(vk::PipelineLayout, vk::ShaderStageFlags,
                              std::span<const u8> data) override {
         scheduler.Record([data](vk::CommandBuffer cmd) {
@@ -1078,6 +1106,101 @@ protected:
     }
 
 public:
+
+    void BindResources(const Backend::PipelineAllocation& pipeline,
+                       std::span<const Backend::SlotWrite> set_writes,
+                       std::span<const u8> push_constants,
+                       std::span<const Backend::ImageBinding> image_infos,
+                       std::span<const Backend::BufferBinding> buffer_infos) override {
+        const auto& record =
+            *static_cast<const Vulkan::BackendDevice::PipelineRecord*>(pipeline.binding);
+        bool can_direct = record.push_descriptors && scheduler.IsRecordingDeferred() &&
+                          !set_writes.empty();
+        for (const auto& write : set_writes) {
+            if (!can_direct) {
+                break;
+            }
+            if (write.count != 1u) {
+                can_direct = false;
+                break;
+            }
+            switch (write.kind) {
+            case Backend::BindingKind::Sampler:
+            case Backend::BindingKind::CombinedImageSampler:
+            case Backend::BindingKind::SampledImage:
+            case Backend::BindingKind::StorageImage:
+                can_direct = write.images != nullptr;
+                break;
+            case Backend::BindingKind::UniformBuffer:
+            case Backend::BindingKind::StorageBuffer:
+                can_direct = write.buffers != nullptr;
+                break;
+            default:
+                can_direct = false;
+                break;
+            }
+        }
+        if (!can_direct) {
+            Vulkan::CommandRecorder::BindResources(pipeline, set_writes, push_constants,
+                                                   image_infos, buffer_infos);
+            return;
+        }
+
+        const size_t count = set_writes.size();
+        const size_t push_bytes = push_constants.empty() ? 0 : push_constants.size() + alignof(u8);
+        scheduler.ReserveRecordData(push_bytes + count * sizeof(MetalFrame::DirectBinding) +
+                                    alignof(MetalFrame::DirectBinding) + 128);
+        const auto pushed =
+            push_constants.empty() ? std::span<const u8>{} : scheduler.RecordData(push_constants);
+        auto* dst = scheduler.AllocateRecordData<MetalFrame::DirectBinding>(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& w = set_writes[i];
+            MetalFrame::DirectBinding db{};
+            db.key = w.slot;
+            db.kind = static_cast<u8>(w.kind);
+            switch (w.kind) {
+            case Backend::BindingKind::UniformBuffer:
+            case Backend::BindingKind::StorageBuffer: {
+                const auto& b = w.buffers[0];
+                db.handle = b.buffer;
+                db.offset = b.offset;
+                db.range = b.range;
+                break;
+            }
+            case Backend::BindingKind::Sampler:
+                db.handle = w.images[0].sampler;
+                break;
+            case Backend::BindingKind::SampledImage:
+            case Backend::BindingKind::StorageImage:
+                db.handle = w.images[0].view;
+                break;
+            case Backend::BindingKind::CombinedImageSampler:
+                db.handle = w.images[0].view;
+                db.offset = w.images[0].sampler;
+                break;
+            }
+            dst[i] = db;
+        }
+        const auto direct_span = std::span<const MetalFrame::DirectBinding>{dst, count};
+        const auto point = static_cast<VkPipelineBindPoint>(record.bind_point);
+        if (pushed.empty()) {
+            scheduler.Record([point, direct_span](vk::CommandBuffer cmd) {
+                Encode(cmd, [&](MetalFrame::Owned& o) {
+                    DeferPass* def =
+                        point == VK_PIPELINE_BIND_POINT_GRAPHICS ? FindDefer(o) : nullptr;
+                    EncodeDirectBindings(o, def, point, direct_span);
+                });
+            });
+        } else {
+            scheduler.Record([point, pushed, direct_span](vk::CommandBuffer cmd) {
+                Encode(cmd, [&](MetalFrame::Owned& o) {
+                    DeferPass* def = FindDefer(o);
+                    EncodePushConstants(o, def, pushed);
+                    EncodeDirectBindings(o, def, point, direct_span);
+                });
+            });
+        }
+    }
 
     /// The changed draw state as one command (the Vulkan recorder records one per field, and
     /// the layer translated each back).

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -407,8 +408,20 @@ void Barrier(Owned& o);
 void BeginRendering(Owned& o, const VkRenderingInfo* info);
 void EndRendering(Owned& o);
 void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline);
+/// Compact descriptor binding packed straight into the scheduler recording chunk by
+/// Metal::FrameRecorder::BindResources (avoids Vulkan WriteDescriptorSet indirection).
+struct DirectBinding {
+    u32 key{};
+    u8 kind{};
+    u64 handle{};
+    u64 offset{};
+    u64 range{};
+};
+
 void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
                        const VkWriteDescriptorSet* writes);
+void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
+                        std::span<const DirectBinding> bindings);
 void PushConstants(Owned& o, u32 offset, u32 size, const void* values);
 /// Descriptor sets (the overlay, FSR): vkUpdateDescriptorSets contents, applied at bind.
 void DescriptorSetsUpdated(u32 count, const VkWriteDescriptorSet* writes);

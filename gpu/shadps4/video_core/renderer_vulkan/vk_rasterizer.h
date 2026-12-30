@@ -405,13 +405,18 @@ private:
         const Shader::Info* stage = nullptr;
         u64 generation = ~0ull;
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
+        u64 validated_epoch = 0;  ///< TextureCache::ImageStateEpoch when all_sampled_ready held
+        u64 validated_upscaler_state = 0; ///< TemporalUpscaler::RedirectState at validation
+        bool all_sampled_ready = false;
         u32 count = 0;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
+        std::array<u32, MaxImages> cached_layout{};
     };
     std::array<TextureSet, 32768> texture_sets{};
     TextureSet* last_texture_set = nullptr;
+    std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.

@@ -1770,6 +1770,197 @@ int main() {
         assert((cmp_bad.mismatch_mask & (1u << static_cast<std::uint32_t>(DirectField::DepthInfo))) != 0u);
     }
 
+    // ---- FillFromCompact contiguous fast path & non-contiguous / partial-mask fallback ----
+    {
+        using BbRenderBoundaryCore::CompactFlatSnapshot;
+        using BbRenderBoundaryCore::CompiledPlan;
+        using BbRenderBoundaryCore::ComputePlanOpContiguous;
+        using BbRenderBoundaryCore::FillFromCompact;
+        using BbRenderBoundaryCore::PackConstBufferDwords;
+        using BbRenderBoundaryCore::PlanOp;
+        using BbRenderBoundaryCore::PlanOpKind;
+
+        alignas(16) std::uint32_t img_a[12] = {};
+        alignas(16) std::uint32_t img_a_dup[12] = {};
+        alignas(16) std::uint32_t img_b[12] = {};
+        for (int i = 0; i < 8; ++i) {
+            img_a[4 + i] = 0x3000u + std::uint32_t(i);
+            img_a_dup[4 + i] = 0x3000u + std::uint32_t(i);
+            img_b[4 + i] = 0x4000u + std::uint32_t(i);
+        }
+        alignas(16) std::uint32_t samp_a[4] = {0x11, 0x22, 0x33, 0x44};
+        alignas(16) std::uint32_t samp_a_dup[4] = {0x11, 0x22, 0x33, 0x44};
+        alignas(16) std::uint32_t samp_b[4] = {0x99, 0x88, 0x77, 0x66};
+        const std::uint32_t ud[4] = {0xdead0001u, 0xdead0002u, 0xdead0003u, 0xdead0004u};
+
+        // ComputePlanOpContiguous edge cases
+        PlanOp p{};
+        p.dword_count = 8;
+        p.load_mask = 0xff;
+        for (std::uint16_t i = 0; i < 8; ++i) p.offsets[i] = std::uint16_t(4 + i);
+        assert(ComputePlanOpContiguous(p, 24));
+        assert(!ComputePlanOpContiguous(p, 11)); // out of flat_bufsize_dw bounds
+        p.load_mask = 0x7f;                      // partial mask
+        assert(!ComputePlanOpContiguous(p, 24));
+        p.load_mask = 0xff;
+        p.offsets[5] = 10;                       // gap / non-contiguous offset
+        assert(!ComputePlanOpContiguous(p, 24));
+        p.dword_count = 0;
+        assert(!ComputePlanOpContiguous(p, 24));
+
+        // Contiguous plan: cand_count == 1
+        CompiledPlan cplan{};
+        cplan.capture_id = 501;
+        cplan.flat_bufsize_dw = 24;
+        cplan.fits_compact = true;
+        cplan.cap_tex_count = 1;
+        cplan.cap_samp_count = 1;
+        cplan.cap_cb_count = 1;
+        PlanOp ci{};
+        ci.kind = PlanOpKind::Image;
+        ci.cand_count = 1;
+        ci.cand_offset = 0;
+        ci.dword_count = 8;
+        ci.load_mask = 0xff;
+        for (std::uint16_t i = 0; i < 8; ++i) ci.offsets[i] = std::uint16_t(4 + i);
+        ci.contiguous = ComputePlanOpContiguous(ci, cplan.flat_bufsize_dw);
+        assert(ci.contiguous);
+        PlanOp cs{};
+        cs.kind = PlanOpKind::Sampler;
+        cs.cand_count = 1;
+        cs.cand_offset = 1;
+        cs.dword_count = 4;
+        cs.load_mask = 0x0f;
+        for (std::uint16_t i = 0; i < 4; ++i) cs.offsets[i] = std::uint16_t(12 + i);
+        cs.contiguous = ComputePlanOpContiguous(cs, cplan.flat_bufsize_dw);
+        assert(cs.contiguous);
+        PlanOp ccb{};
+        ccb.kind = PlanOpKind::ConstBuffer;
+        ccb.cand_count = 1;
+        ccb.cand_offset = 2;
+        ccb.dword_count = 4;
+        ccb.load_mask = 0x0f;
+        for (std::uint16_t i = 0; i < 4; ++i) ccb.offsets[i] = std::uint16_t(16 + i);
+        ccb.raw[1] = 0x000800ffu;
+        ccb.raw[3] = 0x13579bdfu;
+        ccb.contiguous = ComputePlanOpContiguous(ccb, cplan.flat_bufsize_dw);
+        assert(ccb.contiguous);
+        cplan.compact_cands = {0, 0, 0};
+        cplan.ops = {ci, cs, ccb};
+
+        CompactFlatSnapshot csnap{};
+        csnap.plan_id[0] = 501;
+        csnap.tex_count[0] = 1;
+        csnap.samp_count[0] = 1;
+        csnap.cb_count[0] = 1;
+        csnap.tex_base[0] = 0;
+        csnap.samp_base[0] = 1;
+        csnap.cb_base[0] = 2;
+        csnap.cb_size_base[0] = 0;
+        csnap.values_total = 3;
+        csnap.cb_size_total = 1;
+        csnap.values[0] = reinterpret_cast<std::uint64_t>(img_a);
+        csnap.values[1] = reinterpret_cast<std::uint64_t>(samp_a);
+        csnap.values[2] = 0x00000034abcdef00ull;
+        csnap.cb_sizes[0] = 64;
+
+        std::vector<std::uint32_t> out_flat;
+        assert(FillFromCompact(cplan, csnap, 0, ud, out_flat));
+        for (int i = 0; i < 8; ++i) assert(out_flat[4 + i] == img_a[4 + i]);
+        for (int i = 0; i < 4; ++i) assert(out_flat[12 + i] == samp_a[i]);
+        std::uint32_t cb_exp[4];
+        PackConstBufferDwords(ccb.raw, csnap.values[2], csnap.cb_sizes[0], cb_exp);
+        for (int i = 0; i < 4; ++i) assert(out_flat[16 + i] == cb_exp[i]);
+
+        // Contiguous plan: cand_count > 1 (agree vs disagree for Image, Sampler, ConstBuffer)
+        CompiledPlan mplan = cplan;
+        mplan.cap_tex_count = 2;
+        mplan.cap_samp_count = 2;
+        mplan.cap_cb_count = 2;
+        mplan.ops[0].cand_count = 2;
+        mplan.ops[0].cand_offset = 0;
+        mplan.ops[1].cand_count = 2;
+        mplan.ops[1].cand_offset = 2;
+        mplan.ops[2].cand_count = 2;
+        mplan.ops[2].cand_offset = 4;
+        mplan.compact_cands = {0, 1, 0, 1, 0, 1};
+        CompactFlatSnapshot msnap = csnap;
+        msnap.tex_count[0] = 2;
+        msnap.samp_count[0] = 2;
+        msnap.cb_count[0] = 2;
+        msnap.samp_base[0] = 2;
+        msnap.cb_base[0] = 4;
+        msnap.values_total = 6;
+        msnap.cb_size_total = 2;
+        msnap.values[0] = reinterpret_cast<std::uint64_t>(img_a);
+        msnap.values[1] = reinterpret_cast<std::uint64_t>(img_a_dup);
+        msnap.values[2] = reinterpret_cast<std::uint64_t>(samp_a);
+        msnap.values[3] = reinterpret_cast<std::uint64_t>(samp_a_dup);
+        msnap.values[4] = 0x00000034abcdef00ull;
+        msnap.values[5] = 0x00000034abcdef00ull;
+        msnap.cb_sizes[0] = 64;
+        msnap.cb_sizes[1] = 64;
+        assert(FillFromCompact(mplan, msnap, 0, ud, out_flat));
+        for (int i = 0; i < 8; ++i) assert(out_flat[4 + i] == img_a[4 + i]);
+        for (int i = 0; i < 4; ++i) assert(out_flat[12 + i] == samp_a[i]);
+        for (int i = 0; i < 4; ++i) assert(out_flat[16 + i] == cb_exp[i]);
+
+        msnap.values[1] = reinterpret_cast<std::uint64_t>(img_b);
+        assert(!FillFromCompact(mplan, msnap, 0, ud, out_flat));
+        msnap.values[1] = reinterpret_cast<std::uint64_t>(img_a_dup);
+        msnap.values[3] = reinterpret_cast<std::uint64_t>(samp_b);
+        assert(!FillFromCompact(mplan, msnap, 0, ud, out_flat));
+        msnap.values[3] = reinterpret_cast<std::uint64_t>(samp_a_dup);
+        msnap.cb_sizes[1] = 80;
+        assert(!FillFromCompact(mplan, msnap, 0, ud, out_flat));
+
+        // Non-contiguous offsets + partial load_mask stay non-contiguous (cand_count == 1 & > 1)
+        CompiledPlan ncplan = cplan;
+        ncplan.ops[0].load_mask = 0b10100101u; // partial mask
+        ncplan.ops[0].offsets[0] = 4;
+        ncplan.ops[0].offsets[2] = 6;
+        ncplan.ops[0].offsets[5] = 20;
+        ncplan.ops[0].offsets[7] = 22;
+        ncplan.ops[0].contiguous = ComputePlanOpContiguous(ncplan.ops[0], ncplan.flat_bufsize_dw);
+        assert(!ncplan.ops[0].contiguous);
+        ncplan.ops[1].load_mask = 0x0fu;
+        ncplan.ops[1].offsets[0] = 11;
+        ncplan.ops[1].offsets[1] = 9;
+        ncplan.ops[1].offsets[2] = 13;
+        ncplan.ops[1].offsets[3] = 12;
+        ncplan.ops[1].contiguous = ComputePlanOpContiguous(ncplan.ops[1], ncplan.flat_bufsize_dw);
+        assert(!ncplan.ops[1].contiguous);
+        ncplan.ops[2].load_mask = 0b0111u; // partial CB mask
+        ncplan.ops[2].offsets[0] = 16;
+        ncplan.ops[2].offsets[1] = 17;
+        ncplan.ops[2].offsets[2] = 18;
+        ncplan.ops[2].contiguous = ComputePlanOpContiguous(ncplan.ops[2], ncplan.flat_bufsize_dw);
+        assert(!ncplan.ops[2].contiguous);
+        assert(FillFromCompact(ncplan, csnap, 0, ud, out_flat));
+        assert(out_flat[4] == img_a[4] && out_flat[5] == 0u && out_flat[6] == img_a[6]);
+        assert(out_flat[20] == img_a[9] && out_flat[21] == 0u && out_flat[22] == img_a[11]);
+        assert(out_flat[11] == samp_a[0] && out_flat[9] == samp_a[1] &&
+               out_flat[13] == samp_a[2] && out_flat[12] == samp_a[3]);
+        assert(out_flat[16] == cb_exp[0] && out_flat[17] == cb_exp[1] &&
+               out_flat[18] == cb_exp[2] && out_flat[19] == 0u);
+        // Also with cand_count > 1 on non-contiguous ops
+        ncplan.cap_tex_count = 2;
+        ncplan.cap_samp_count = 2;
+        ncplan.cap_cb_count = 2;
+        ncplan.ops[0].cand_count = 2;
+        ncplan.ops[0].cand_offset = 0;
+        ncplan.ops[1].cand_count = 2;
+        ncplan.ops[1].cand_offset = 2;
+        ncplan.ops[2].cand_count = 2;
+        ncplan.ops[2].cand_offset = 4;
+        ncplan.compact_cands = {0, 1, 0, 1, 0, 1};
+        msnap.cb_sizes[1] = 64;
+        assert(FillFromCompact(ncplan, msnap, 0, ud, out_flat));
+        assert(out_flat[4] == img_a[4] && out_flat[22] == img_a[11]);
+        assert(out_flat[11] == samp_a[0] && out_flat[12] == samp_a[3]);
+        assert(out_flat[18] == cb_exp[2] && out_flat[19] == 0u);
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

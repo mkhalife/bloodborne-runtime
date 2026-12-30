@@ -2578,6 +2578,7 @@ template <typename T>
 bool FillOpOffsets(const Shader::SharpFetch<T>& fetch, u32 max_dwords, u32 flat_size, PlanOp& op) {
     op.load_mask = 0;
     op.dword_count = u8(max_dwords);
+    op.contiguous = false;
     for (u32 i = 0; i < max_dwords && i < Shader::SharpFetch<T>::N; ++i) {
         if (!((fetch.load_mask >> i) & 1u)) {
             continue;
@@ -2588,6 +2589,7 @@ bool FillOpOffsets(const Shader::SharpFetch<T>& fetch, u32 max_dwords, u32 flat_
         op.load_mask |= u8(1u << i);
         op.offsets[i] = u16(fetch.offsets[i]);
     }
+    op.contiguous = BbRenderBoundaryCore::ComputePlanOpContiguous(op, flat_size);
     return true;
 }
 
