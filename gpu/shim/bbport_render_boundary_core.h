@@ -514,6 +514,7 @@ struct CompiledPlan {
 
     std::uint64_t capture_id = 0;
     std::uint64_t prev_capture_id = 0;
+    const CompiledPlan* prev_plan = nullptr;
     std::uint32_t flat_bufsize_dw = 0;
     std::uint32_t expected_images = 0;
     std::uint32_t expected_samplers = 0;
@@ -537,6 +538,7 @@ struct CompiledPlan {
     CompiledPlan(const CompiledPlan& o)
         : capture_id(o.capture_id),
           prev_capture_id(o.prev_capture_id),
+          prev_plan(o.prev_plan),
           flat_bufsize_dw(o.flat_bufsize_dw),
           expected_images(o.expected_images),
           expected_samplers(o.expected_samplers),
@@ -560,6 +562,7 @@ struct CompiledPlan {
         if (this == &o) return *this;
         capture_id = o.capture_id;
         prev_capture_id = o.prev_capture_id;
+        prev_plan = o.prev_plan;
         flat_bufsize_dw = o.flat_bufsize_dw;
         expected_images = o.expected_images;
         expected_samplers = o.expected_samplers;
@@ -988,11 +991,35 @@ inline void PackConstBufferDwords(const std::uint32_t raw[4], std::uint64_t addr
     out[3] = raw[3];
 }
 
+/// Walks up to 16 previous CompiledPlan versions linked via `prev_plan` to find the plan whose
+/// `capture_id` matches `snap.plan_id[stage_idx]`. Returns `plan` if already matching or if no
+/// ancestor matches within the hop limit.
+inline const CompiledPlan* MatchPlanForSnapshot(const CompiledPlan* plan,
+                                                const CompactFlatSnapshot& snap,
+                                                int stage_idx) {
+    if (!plan || stage_idx < 0 || stage_idx > 1) {
+        return plan;
+    }
+    const std::uint64_t target_id = snap.plan_id[stage_idx];
+    if (!target_id || plan->capture_id == target_id) {
+        return plan;
+    }
+    const CompiledPlan* cur = plan->prev_plan;
+    for (int hop = 0; hop < 16 && cur; ++hop) {
+        if (cur->capture_id == target_id) {
+            return cur;
+        }
+        cur = cur->prev_plan;
+    }
+    return plan;
+}
+
 inline bool FillFromCompact(const CompiledPlan& plan,
                             const CompactFlatSnapshot& snap,
                             int stage_idx,
                             std::span<const std::uint32_t> user_data,
-                            std::vector<std::uint32_t>& flat) {
+                            std::vector<std::uint32_t>& flat,
+                            bool allow_first_on_disagree = false) {
     if (stage_idx < 0 || stage_idx > 1 || !plan.fits_compact ||
         snap.plan_id[stage_idx] != plan.capture_id ||
         snap.tex_count[stage_idx] != plan.cap_tex_count ||
@@ -1037,6 +1064,9 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                     }
                     if (obj != first_obj &&
                         !EqualU64x4(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
+                        if (allow_first_on_disagree) {
+                            break;
+                        }
                         return false;
                     }
                 }
@@ -1071,6 +1101,9 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                     }
                     if (obj != first_obj &&
                         !EqualU64x2(dwords, reinterpret_cast<const void*>(obj))) {
+                        if (allow_first_on_disagree) {
+                            break;
+                        }
                         return false;
                     }
                 }
@@ -1097,6 +1130,9 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                 const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
                 if (snap.values[cb_base + idx] != addr ||
                     snap.cb_sizes[cb_size_base + idx] != size) {
+                    if (allow_first_on_disagree) {
+                        break;
+                    }
                     return false;
                 }
             }

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -946,7 +948,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                                 info.guest_address, info.size.width, info.size.height,
                                 info.resources.layers, info.resources.levels);
                 }
-                image_id = slot_images.insert(device, runtime, slot_image_views, info);
+                ImageInfo fallback_info = info;
+                fallback_info.resources.layers =
+                    std::clamp<u32>(fallback_info.resources.layers, 1u, 2048u);
+                fallback_info.size.width = std::clamp<u32>(fallback_info.size.width, 1u, 16384u);
+                fallback_info.size.height = std::clamp<u32>(fallback_info.size.height, 1u, 16384u);
+                fallback_info.size.depth = std::clamp<u32>(fallback_info.size.depth, 1u, 2048u);
+                const u32 max_dim = std::max(
+                    {fallback_info.size.width, fallback_info.size.height, fallback_info.size.depth});
+                const u32 max_levels = static_cast<u32>(std::bit_width(max_dim));
+                fallback_info.resources.levels =
+                    std::clamp<u32>(fallback_info.resources.levels, 1u, max_levels);
+                image_id = slot_images.insert(device, runtime, slot_image_views, fallback_info);
                 auto& created = slot_images[image_id];
                 created.engine_native = true;
                 created.flags &= ~ImageFlagBits::Dirty;

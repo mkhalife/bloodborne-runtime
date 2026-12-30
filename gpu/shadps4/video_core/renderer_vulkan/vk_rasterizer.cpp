@@ -4156,13 +4156,19 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             continue;
         }
 
+        const u32 tsharp_layers = tsharp.NumLayers();
+        const u32 tsharp_depth =
+            tsharp.GetType() == AmdGpu::ImageType::Color3D ? static_cast<u32>(tsharp.depth) + 1u
+                                                           : 1u;
         if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !IsKnownFormat(data_fmt, num_fmt)) {
+            !IsKnownFormat(data_fmt, num_fmt) || tsharp_layers > 2048u || tsharp_depth > 2048u) {
             LOG_WARNING(Render_Vulkan,
-                        "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
+                        "Rejecting invalid T# address={:#x}, pitch={}, width={}, layers={}, "
                         "data_format={}, num_format={}",
-                        tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                        static_cast<u32>(num_fmt));
+                        tsharp.Address(), tsharp.pitch, tsharp.width,
+                        tsharp.GetType() == AmdGpu::ImageType::Color3D ? tsharp_depth
+                                                                       : tsharp_layers,
+                        static_cast<u32>(data_fmt), static_cast<u32>(num_fmt));
             image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
             null_image_views[image_bindings.size() - 1] = NullImageView(image_desc, tsharp);
             if (null_resources && image_desc.is_written) { // a stand-in needs the right type

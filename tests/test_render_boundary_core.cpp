@@ -1961,6 +1961,155 @@ int main() {
         assert(out_flat[18] == cb_exp[2] && out_flat[19] == 0u);
     }
 
+    // ---- MatchPlanForSnapshot prev_plan chain & allow_first_on_disagree ----
+    {
+        using BbRenderBoundaryCore::CompactFlatSnapshot;
+        using BbRenderBoundaryCore::CompiledPlan;
+        using BbRenderBoundaryCore::FillFromCompact;
+        using BbRenderBoundaryCore::MatchPlanForSnapshot;
+        using BbRenderBoundaryCore::PackConstBufferDwords;
+        using BbRenderBoundaryCore::PlanOp;
+        using BbRenderBoundaryCore::PlanOpKind;
+
+        // Build a 19-node chain: chain[0] (oldest) <- ... <- chain[18] (newest)
+        std::vector<CompiledPlan> chain(19);
+        for (std::size_t i = 0; i < chain.size(); ++i) {
+            chain[i].capture_id = 1000u + i;
+            if (i > 0) {
+                chain[i].prev_capture_id = chain[i - 1].capture_id;
+                chain[i].prev_plan = &chain[i - 1];
+            }
+        }
+        const CompiledPlan* head = &chain.back();
+        CompactFlatSnapshot s{};
+
+        // Exact head match
+        s.plan_id[0] = head->capture_id;
+        assert(MatchPlanForSnapshot(head, s, 0) == head);
+        // 1-hop match
+        s.plan_id[0] = chain[17].capture_id;
+        assert(MatchPlanForSnapshot(head, s, 0) == &chain[17]);
+        // Multi-hop match (16th hop = chain[2])
+        s.plan_id[0] = chain[2].capture_id;
+        assert(MatchPlanForSnapshot(head, s, 0) == &chain[2]);
+        // Beyond 16 hops falls back to head
+        s.plan_id[0] = chain[1].capture_id;
+        assert(MatchPlanForSnapshot(head, s, 0) == head);
+        // Completely unmatched falls back to head
+        s.plan_id[0] = 999999u;
+        assert(MatchPlanForSnapshot(head, s, 0) == head);
+        // Stage 1 lookup works independently
+        s.plan_id[1] = chain[15].capture_id;
+        assert(MatchPlanForSnapshot(head, s, 1) == &chain[15]);
+        // Null/invalid stage index guards
+        assert(MatchPlanForSnapshot(nullptr, s, 0) == nullptr);
+        assert(MatchPlanForSnapshot(head, s, -1) == head);
+        assert(MatchPlanForSnapshot(head, s, 2) == head);
+        // Copy constructor & assignment preserve prev_plan
+        CompiledPlan copied(chain[5]);
+        assert(copied.prev_plan == &chain[4]);
+        CompiledPlan assigned{};
+        assigned = chain[6];
+        assert(assigned.prev_plan == &chain[5]);
+
+        // FillFromCompact allow_first_on_disagree = false vs true (Image, Sampler, CB)
+        alignas(16) std::uint32_t img1[12] = {};
+        alignas(16) std::uint32_t img2[12] = {};
+        alignas(16) std::uint32_t samp1[4] = {0x11, 0x22, 0x33, 0x44};
+        alignas(16) std::uint32_t samp2[4] = {0x55, 0x66, 0x77, 0x88};
+        for (int i = 0; i < 8; ++i) {
+            img1[4 + i] = 0xa00u + std::uint32_t(i);
+            img2[4 + i] = 0xb00u + std::uint32_t(i);
+        }
+
+        CompiledPlan dplan{};
+        dplan.capture_id = 555u;
+        dplan.flat_bufsize_dw = 20u;
+        dplan.fits_compact = true;
+        dplan.cap_tex_count = 2u;
+        dplan.cap_samp_count = 2u;
+        dplan.cap_cb_count = 2u;
+        dplan.compact_cands = {0, 1, 0, 1, 0, 1};
+
+        PlanOp iop{};
+        iop.kind = PlanOpKind::Image;
+        iop.cand_count = 2u;
+        iop.cand_offset = 0u;
+        iop.load_mask = 0xffu;
+        iop.dword_count = 8u;
+        for (std::uint16_t i = 0; i < 8u; ++i) iop.offsets[i] = std::uint16_t(4u + i);
+        iop.contiguous = true;
+        dplan.ops.push_back(iop);
+
+        PlanOp sop{};
+        sop.kind = PlanOpKind::Sampler;
+        sop.cand_count = 2u;
+        sop.cand_offset = 2u;
+        sop.load_mask = 0x0fu;
+        sop.dword_count = 4u;
+        for (std::uint16_t i = 0; i < 4u; ++i) sop.offsets[i] = std::uint16_t(12u + i);
+        sop.contiguous = true;
+        dplan.ops.push_back(sop);
+
+        PlanOp cop{};
+        cop.kind = PlanOpKind::ConstBuffer;
+        cop.cand_count = 2u;
+        cop.cand_offset = 4u;
+        cop.load_mask = 0x0fu;
+        cop.dword_count = 4u;
+        for (std::uint16_t i = 0; i < 4u; ++i) cop.offsets[i] = std::uint16_t(16u + i);
+        cop.raw[1] = 0x00080000u;
+        cop.raw[3] = 0x12345678u;
+        cop.contiguous = true;
+        dplan.ops.push_back(cop);
+
+        CompactFlatSnapshot dsnap{};
+        dsnap.plan_id[0] = 555u;
+        dsnap.tex_count[0] = 2u;
+        dsnap.samp_count[0] = 2u;
+        dsnap.cb_count[0] = 2u;
+        dsnap.tex_base[0] = 0u;
+        dsnap.samp_base[0] = 2u;
+        dsnap.cb_base[0] = 4u;
+        dsnap.cb_size_base[0] = 0u;
+        dsnap.values_total = 6u;
+        dsnap.cb_size_total = 2u;
+        dsnap.values[0] = reinterpret_cast<std::uint64_t>(img1);
+        dsnap.values[1] = reinterpret_cast<std::uint64_t>(img2);
+        dsnap.values[2] = reinterpret_cast<std::uint64_t>(samp1);
+        dsnap.values[3] = reinterpret_cast<std::uint64_t>(samp2);
+        dsnap.values[4] = 0x0000001200001000ull;
+        dsnap.values[5] = 0x0000003400002000ull;
+        dsnap.cb_sizes[0] = 64u;
+        dsnap.cb_sizes[1] = 128u;
+
+        const std::uint32_t ud[4] = {1u, 2u, 3u, 4u};
+        std::vector<std::uint32_t> flat;
+        // Strict mode rejects disagreement
+        assert(!FillFromCompact(dplan, dsnap, 0, ud, flat, false));
+        // Bypassed/direct mode keeps first candidate for Image, Sampler, and ConstBuffer
+        assert(FillFromCompact(dplan, dsnap, 0, ud, flat, true));
+        for (int i = 0; i < 8; ++i) assert(flat[4 + i] == img1[4 + i]);
+        for (int i = 0; i < 4; ++i) assert(flat[12 + i] == samp1[i]);
+        std::uint32_t exp_cb[4];
+        PackConstBufferDwords(cop.raw, dsnap.values[4], dsnap.cb_sizes[0], exp_cb);
+        for (int i = 0; i < 4; ++i) assert(flat[16 + i] == exp_cb[i]);
+
+        // Even with allow_first_on_disagree=true, null first_obj and plan_id mismatch still fail
+        CompactFlatSnapshot bad = dsnap;
+        bad.plan_id[0] = 556u;
+        assert(!FillFromCompact(dplan, bad, 0, ud, flat, true));
+        bad = dsnap;
+        bad.values[0] = 0u;
+        assert(!FillFromCompact(dplan, bad, 0, ud, flat, true));
+        bad = dsnap;
+        bad.values[2] = 0u;
+        assert(!FillFromCompact(dplan, bad, 0, ud, flat, true));
+        bad = dsnap;
+        bad.values[4] = 0u;
+        assert(!FillFromCompact(dplan, bad, 0, ud, flat, true));
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

@@ -2886,6 +2886,7 @@ void PublishPlans() {
                 continue;
             }
             owned->prev_capture_id = prev_plan ? prev_plan->capture_id : 0u;
+            owned->prev_plan = prev_plan;
             compiled = owned.get();
             freshly_compiled = true;
             plans_archive.push_back(std::move(owned));
@@ -4987,14 +4988,21 @@ bool WorkerFlat(const void* program, Shader::Info& info, Shader::HwStage stage) 
         }
         return false;
     }
+    const CompiledPlan* fill_plan =
+        worker_has_compact ? BbRenderBoundaryCore::MatchPlanForSnapshot(plan, worker_compact, s)
+                           : plan;
+    const bool stage_bypassed =
+        worker_has_compact &&
+        (worker_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) != 0u;
     const bool ok = worker_has_compact
                         ? BbRenderBoundaryCore::FillFromCompact(
-                              *plan, worker_compact, s,
+                              *fill_plan, worker_compact, s,
                               std::span<const u32>(info.user_data.data(), info.user_data.size()),
-                              info.flattened_ud_buf)
+                              info.flattened_ud_buf, stage_bypassed)
                         : FillFromCompiled(*plan, worker_record.stage[s], info, info.flattened_ud_buf);
     if (!ok) {
-        if (worker_has_compact && worker_compact.plan_id[s] != plan->capture_id) {
+        if (worker_has_compact && fill_plan == plan &&
+            worker_compact.plan_id[s] != plan->capture_id) {
             InvalidateCaptureMismatch(*plan, worker_compact, s);
         }
         if (track_stats) {
@@ -5019,15 +5027,22 @@ bool GpuFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
                       ? (stage == Shader::HwStage::Vertex ? 0 : stage == Shader::HwStage::Fragment ? 1 : -1)
                       : FillStage(gpu_record, stage);
     const CompiledPlan* plan = s >= 0 ? WorkerPlan(program) : nullptr;
+    const CompiledPlan* fill_plan =
+        (plan && gpu_has_compact) ? BbRenderBoundaryCore::MatchPlanForSnapshot(plan, gpu_compact, s)
+                                  : plan;
+    const bool stage_bypassed =
+        gpu_has_compact &&
+        (gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) != 0u;
     const bool ok =
         plan && (gpu_has_compact
                      ? BbRenderBoundaryCore::FillFromCompact(
-                           *plan, gpu_compact, s,
+                           *fill_plan, gpu_compact, s,
                            std::span<const u32>(info.user_data.data(), info.user_data.size()),
-                           info.flattened_ud_buf)
+                           info.flattened_ud_buf, stage_bypassed)
                      : FillFromCompiled(*plan, gpu_record.stage[s], info, info.flattened_ud_buf));
     if (!ok) {
-        if (plan && gpu_has_compact && gpu_compact.plan_id[s] != plan->capture_id) {
+        if (plan && gpu_has_compact && fill_plan == plan &&
+            gpu_compact.plan_id[s] != plan->capture_id) {
             InvalidateCaptureMismatch(*plan, gpu_compact, s);
         }
         if (track_stats) {
@@ -5046,7 +5061,8 @@ bool GpuFlat(const void* program, Shader::Info& info, Shader::HwStage stage) {
             plans_dirty.store(true, std::memory_order_release);
         }
     }
-    if (IsBypassMode() && gpu_has_compact && (s == 0 || s == 1) && gpu_compact.spec_sig[s] &&
+    if (IsBypassMode() && gpu_has_compact && fill_plan == plan && (s == 0 || s == 1) &&
+        gpu_compact.spec_sig[s] &&
         !(gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs))) {
         prev_learn_plan[s] = plan;
         prev_learn_sig[s] = gpu_compact.spec_sig[s];
@@ -5210,21 +5226,23 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         }
         return false;
     }
+    const CompiledPlan* fill_plan =
+        gpu_has_compact ? BbRenderBoundaryCore::MatchPlanForSnapshot(plan, gpu_compact, s)
+                        : plan;
+    const bool stage_bypassed =
+        gpu_has_compact &&
+        (gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) != 0u;
     const bool ok = gpu_has_compact
                         ? BbRenderBoundaryCore::FillFromCompact(
-                              *plan, gpu_compact, s,
+                              *fill_plan, gpu_compact, s,
                               std::span<const u32>(info.user_data.data(), info.user_data.size()),
-                              info.flattened_ud_buf)
+                              info.flattened_ud_buf, stage_bypassed)
                         : FillFromCompiled(*plan, gpu_record.stage[s], info, info.flattened_ud_buf);
     if (!ok) {
-        const bool stage_bypassed =
-            gpu_has_compact &&
-            (gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs)) != 0u;
-        if (gpu_has_compact && gpu_compact.plan_id[s] != plan->capture_id) {
-            if (plan->prev_capture_id == 0u || gpu_compact.plan_id[s] != plan->prev_capture_id) {
-                InvalidateCaptureMismatch(*plan, gpu_compact, s);
-            }
-        } else if (gpu_has_compact && !stage_bypassed && !plan->all_single_cand) {
+        if (gpu_has_compact && fill_plan == plan && gpu_compact.plan_id[s] != plan->capture_id) {
+            InvalidateCaptureMismatch(*plan, gpu_compact, s);
+        } else if (gpu_has_compact && fill_plan == plan && !stage_bypassed &&
+                   !plan->all_single_cand) {
             gpu_pending_narrow = true;
             gpu_pending_narrow_prog = program;
             gpu_pending_narrow_plan = plan;
@@ -5233,6 +5251,23 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         if (track_stats) {
             TrackFailedPgmHash(info.pgm_hash);
             flat_tally.failed.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (stage_bypassed) {
+            static std::atomic<u32> bypassed_fail_logs{0};
+            if (bypassed_fail_logs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                std::printf(
+                    "Render boundary: bypassed stage FillFromCompact failed "
+                    "(pgm=%#llx s=%d snap_id=%llu plan_id=%llu)\n",
+                    static_cast<unsigned long long>(info.pgm_hash), s,
+                    static_cast<unsigned long long>(gpu_compact.plan_id[s]),
+                    static_cast<unsigned long long>(plan->capture_id));
+            }
+            const std::span<const u32> ud(info.user_data.data(), info.user_data.size());
+            if (!BbRenderBoundaryCore::PrepareFlatBuffer(info.flattened_ud_buf,
+                                                         fill_plan->flat_bufsize_dw, ud)) {
+                info.flattened_ud_buf.assign(ud.begin(), ud.end());
+            }
+            return true;
         }
         return false;
     }
@@ -5247,7 +5282,8 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
             plans_dirty.store(true, std::memory_order_release);
         }
     }
-    if (IsBypassMode() && gpu_has_compact && (s == 0 || s == 1) && gpu_compact.spec_sig[s] &&
+    if (IsBypassMode() && gpu_has_compact && fill_plan == plan && (s == 0 || s == 1) &&
+        gpu_compact.spec_sig[s] &&
         !(gpu_compact.flags & (s == 0 ? CompactFlagBypassedVs : CompactFlagBypassedPs))) {
         prev_learn_plan[s] = plan;
         prev_learn_sig[s] = gpu_compact.spec_sig[s];
