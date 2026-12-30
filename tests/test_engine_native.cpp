@@ -2,6 +2,11 @@
  *   - 0x26adb90 (557 B):  CG::ResourceBinder::uploadConstants
  *   - 0x0bb2dc0 (511 B):  Yebis GPUPostEffect depth conversion wrapper
  *   - 0x0bdbe90 (1043 B): Yebis GPUPostEffect::GetDepthConversionFactor
+ *   - 0x0e4a6b0 (193 B):  Frustum::testPlane
+ *   - 0x0eddff0 (90 B):   FD4::MaterialParameters::applyTextures (inlines 0xedfb60)
+ *   - 0x2168a20 (311 B):  CG::GraphicsContext::updateConstantBuffer
+ *   - 0x2288250 (96 B):   OcclusionNode::markChildrenInvisible
+ *   - 0x2287920 (1684 B): OcclusionNode::updateQueryState (inlines 0x2288250/0x2287fc0/0x22882b0)
  *
  * Also verifies 0x1d6f9d0 (FD4::ModelInstance::submit) is intentionally NOT registered.
  *
@@ -69,6 +74,9 @@ static uint8_t *g_mock_entry_for_slot = nullptr;
 static bool g_mock_dirty_updates_fields = false;
 static uint64_t g_mock_full_ret = 0;
 static float g_mock_full_conv[4]{};
+static uint32_t g_mock_cb_desc_a6 = 0;
+static uint32_t g_mock_cb_desc_a7 = 0;
+static uint64_t g_mock_cb_desc_src = 0;
 
 static constexpr uint64_t OFF_UPLOAD_CONST = 0x26adb90u;
 static constexpr size_t SZ_UPLOAD_CONST = 557u;
@@ -86,10 +94,40 @@ static constexpr uint64_t OFF_YEBIS_DIRTY = 0x0bdb120u;
 static constexpr uint64_t OFF_YEBIS_ASSERT = 0x2bbf178u;
 static constexpr uint64_t OFF_MODEL_SUBMIT = 0x1d6f9d0u;
 
+static constexpr uint64_t OFF_FRUSTUM_TEST = 0x0e4a6b0u;
+static constexpr size_t SZ_FRUSTUM_TEST = 193u;
+static constexpr uint64_t OFF_MAT_APPLY_TEX = 0x0eddff0u;
+static constexpr size_t SZ_MAT_APPLY_TEX = 90u;
+static constexpr uint64_t OFF_MAT_APPLY_TEX_ONE = 0x0edfb60u;
+static constexpr size_t SZ_MAT_APPLY_TEX_ONE = 85u;
+static constexpr uint64_t OFF_UPDATE_CB = 0x2168a20u;
+static constexpr size_t SZ_UPDATE_CB = 311u;
+static constexpr uint64_t OFF_UPDATE_CB_FLAG20 = 0x26d1eb0u;
+static constexpr uint64_t OFF_UPDATE_CB_FLAG40 = 0x26d2110u;
+static constexpr uint64_t OFF_UPDATE_CB_KIND234 = 0x26b35e0u;
+static constexpr uint64_t OFF_UPDATE_CB_KIND1 = 0x26b3560u;
+static constexpr uint64_t OFF_UPDATE_CB_FLUSH = 0x26af700u;
+
+static constexpr uint64_t OFF_OCC_UPDATE = 0x2287920u;
+static constexpr size_t SZ_OCC_UPDATE = 1684u;
+static constexpr uint64_t OFF_OCC_MARK_INVIS = 0x2288250u;
+static constexpr size_t SZ_OCC_MARK_INVIS = 96u;
+static constexpr uint64_t OFF_OCC_MARK_VIS = 0x2287fc0u;
+static constexpr size_t SZ_OCC_MARK_VIS = 358u;
+static constexpr uint64_t OFF_OCC_MARK_STATE6 = 0x22882b0u;
+static constexpr size_t SZ_OCC_MARK_STATE6 = 144u;
+static constexpr uint64_t OFF_OCC_PUSH_BACK = 0x2286bf0u;
+static constexpr size_t SZ_OCC_PUSH_BACK = 218u;
+static constexpr uint64_t OFF_OCC_RELEASE_QUERY = 0x0ec6920u;
+static constexpr uint64_t OFF_OCC_GLOBAL_S3_THRESH = 0x513ad30u;
+static constexpr uint64_t OFF_OCC_GLOBAL_FRAME = 0x513ad40u;
+static constexpr uint64_t OFF_OCC_GLOBAL_TS_THRESH = 0x513ad50u;
+
 extern "C" {
 void runtime_engine_native_load(uint64_t image_base);
 void runtime_engine_native_report(void);
 void runtime_engine_native_set_test_base(uint64_t image_base, int has_yebis_factor);
+void runtime_engine_native_set_test_upload_const(int has_upload_const);
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                           uint64_t *out_offsets, size_t *out_sizes,
                                           int max_count, int *out_count);
@@ -101,6 +139,10 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
 
+uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    return bbcpu_call(fn, count, args);
+}
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     RecordedCall rc;
     rc.fn = fn;
@@ -151,6 +193,34 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
         assert(count == 2);
         return 0;
     }
+    if (off == OFF_UPLOAD_CONST) {
+        assert(count == 5);
+        return 0;
+    }
+    if (off == OFF_UPDATE_CB_FLAG20 || off == OFF_UPDATE_CB_FLAG40) {
+        assert(count == 3);
+        return 0;
+    }
+    if (off == OFF_UPDATE_CB_KIND234) {
+        assert(count == 6);
+        const uint8_t *desc = reinterpret_cast<const uint8_t *>(args[2]);
+        std::memcpy(&g_mock_cb_desc_src, desc + 0, 8);
+        std::memcpy(&g_mock_cb_desc_a6, desc + 8, 4);
+        std::memcpy(&g_mock_cb_desc_a7, desc + 12, 4);
+        return 0;
+    }
+    if (off == OFF_UPDATE_CB_KIND1) {
+        assert(count == 5);
+        return 0;
+    }
+    if (off == OFF_UPDATE_CB_FLUSH) {
+        assert(count == 1);
+        return 0;
+    }
+    if (off == OFF_OCC_RELEASE_QUERY || off == OFF_OCC_PUSH_BACK) {
+        assert(count == 2);
+        return 0;
+    }
     std::fprintf(stderr, "Unexpected mocked bbcpu_call offset 0x%llx\n",
                  static_cast<unsigned long long>(off));
     std::abort();
@@ -179,6 +249,12 @@ namespace {
 using UploadFn = void (*)(void *, void *, const void *, void *, const void *);
 using YebisWrapFn = float (*)(void *, int32_t, int32_t, float);
 using YebisFactorFn = int32_t (*)(void *, float *, int32_t, int32_t, float, float);
+using FrustumTestFn = uint32_t (*)(const void *, const void *);
+using MatApplyTexFn = void (*)(void *, void *);
+using UpdateCbFn = void (*)(void *, const void *, void *, uint32_t, uint64_t, const void *,
+                            uint32_t, uint32_t);
+using OccMarkInvisFn = void (*)(void *);
+using OccUpdateFn = void (*)(void *, void *);
 
 uint32_t fbits(float v) {
     uint32_t b = 0;
@@ -193,9 +269,12 @@ float neg_f32(float v) {
 }
 
 void put_f32(uint8_t *p, float v) { std::memcpy(p, &v, 4); }
+float get_f32(const uint8_t *p) { float v = 0.0f; std::memcpy(&v, p, 4); return v; }
 void put_u16(uint8_t *p, uint16_t v) { std::memcpy(p, &v, 2); }
 void put_u32(uint8_t *p, uint32_t v) { std::memcpy(p, &v, 4); }
+uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; std::memcpy(&v, p, 4); return v; }
 void put_i32(uint8_t *p, int32_t v) { std::memcpy(p, &v, 4); }
+int32_t get_i32(const uint8_t *p) { int32_t v = 0; std::memcpy(&v, p, 4); return v; }
 void put_u64(uint8_t *p, uint64_t v) { std::memcpy(p, &v, 8); }
 uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; std::memcpy(&v, p, 8); return v; }
 
@@ -301,7 +380,7 @@ void test_live_eboot_hashes() {
     }
     assert(seg_filesz > OFF_UPLOAD_CONST + SZ_UPLOAD_CONST);
 
-    // Sparse buffer mapped at offset 0 covering all 3 verified functions.
+    // Sparse buffer mapped at offset 0 covering all 8 verified functions + helpers.
     const size_t img_size = OFF_UPLOAD_CONST + SZ_UPLOAD_CONST + 64;
     std::vector<uint8_t> image(img_size, 0);
     auto load_slice = [&](uint64_t va, size_t sz) {
@@ -311,6 +390,15 @@ void test_live_eboot_hashes() {
     load_slice(OFF_UPLOAD_CONST, SZ_UPLOAD_CONST);
     load_slice(OFF_YEBIS_WRAP, SZ_YEBIS_WRAP);
     load_slice(OFF_YEBIS_FACTOR, SZ_YEBIS_FACTOR);
+    load_slice(OFF_FRUSTUM_TEST, SZ_FRUSTUM_TEST);
+    load_slice(OFF_MAT_APPLY_TEX, SZ_MAT_APPLY_TEX);
+    load_slice(OFF_MAT_APPLY_TEX_ONE, SZ_MAT_APPLY_TEX_ONE);
+    load_slice(OFF_UPDATE_CB, SZ_UPDATE_CB);
+    load_slice(OFF_OCC_MARK_INVIS, SZ_OCC_MARK_INVIS);
+    load_slice(OFF_OCC_UPDATE, SZ_OCC_UPDATE);
+    load_slice(OFF_OCC_MARK_VIS, SZ_OCC_MARK_VIS);
+    load_slice(OFF_OCC_MARK_STATE6, SZ_OCC_MARK_STATE6);
+    load_slice(OFF_OCC_PUSH_BACK, SZ_OCC_PUSH_BACK);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -323,22 +411,38 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 3);
+    assert(g_hooks.size() == 8);
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
     assert(g_hooks[base + OFF_YEBIS_WRAP].excl_size == SZ_YEBIS_WRAP);
     assert(g_hooks[base + OFF_YEBIS_FACTOR].excl_size == SZ_YEBIS_FACTOR);
+    assert(g_hooks[base + OFF_FRUSTUM_TEST].excl_size == SZ_FRUSTUM_TEST);
+    assert(g_hooks[base + OFF_MAT_APPLY_TEX].excl_size == SZ_MAT_APPLY_TEX);
+    assert(g_hooks[base + OFF_UPDATE_CB].excl_size == SZ_UPDATE_CB);
+    assert(g_hooks[base + OFF_OCC_MARK_INVIS].excl_size == SZ_OCC_MARK_INVIS);
+    assert(g_hooks[base + OFF_OCC_UPDATE].excl_size == SZ_OCC_UPDATE);
 
-    // Hash mismatch check on yebisWrap only.
-    g_hooks.clear();
-    image[OFF_YEBIS_WRAP + 10] ^= 0x55u;
-    runtime_engine_native_load(base);
-    assert(g_hooks.size() == 2);
-    assert(g_hooks.count(base + OFF_YEBIS_WRAP) == 0);
-    assert(g_hooks.count(base + OFF_UPLOAD_CONST) == 1);
-    assert(g_hooks.count(base + OFF_YEBIS_FACTOR) == 1);
+    // 1-byte flip rejection check on each new kernel and helper.
+    auto check_flip = [&](uint64_t off, uint64_t target_disabled, size_t expected_remaining) {
+        image[off] ^= 0x55u;
+        g_hooks.clear();
+        runtime_engine_native_load(base);
+        assert(g_hooks.size() == expected_remaining);
+        assert(g_hooks.count(base + target_disabled) == 0);
+        image[off] ^= 0x55u;
+    };
+    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 7);
+    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 7);
+    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 7);
+    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 7);
+    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 7);
+    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 6); // disables occUpdate too
+    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 7);
+    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 7);
+    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 7);
+    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 7);
 
-    std::printf("PASS live eboot.elf FNV-1a check (%s)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 8 kernels + 4 helpers + flip rejects)\n", found);
 }
 
 void test_upload_constants(UploadFn abi_fn, BbNativeRc rc_fn) {
@@ -593,25 +697,474 @@ void test_yebis_wrap(YebisWrapFn abi_fn, BbNativeRc rc_fn) {
     std::puts("PASS yebisWrap (7->7 roundtrip + src/dst=6 factor + assert + call_full fallback)");
 }
 
+uint32_t call_frustum_rc(BbNativeRc fn, const void *frustum, const void *mask) {
+    uint64_t stack[4] = {0x123456789abcdef0ull, 0, 0, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(frustum);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(mask);
+    fn(&cpu);
+    assert(cpu.regs.rip == 0x123456789abcdef0ull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+    return static_cast<uint32_t>(cpu.regs.r[0]);
+}
+
+void call_mat_apply_rc(BbNativeRc fn, void *mat, void *target) {
+    uint64_t stack[4] = {0x2233445566778899ull, 0, 0, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(mat);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(target);
+    fn(&cpu);
+    assert(cpu.regs.rip == 0x2233445566778899ull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+}
+
+void call_update_cb_rc(BbNativeRc fn, void *ctx, const void *stage_tbl, void *bind,
+                       uint32_t a3, uint64_t a4, const void *src, uint32_t a6, uint32_t a7) {
+    uint64_t stack[4] = {0x33445566778899aaull, a6, a7, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(ctx);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(stage_tbl);
+    cpu.regs.r[2] = reinterpret_cast<uint64_t>(bind);
+    cpu.regs.r[1] = a3;
+    cpu.regs.r[8] = a4;
+    cpu.regs.r[9] = reinterpret_cast<uint64_t>(src);
+    fn(&cpu);
+    assert(cpu.regs.rip == 0x33445566778899aaull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+}
+
+void call_occ_1arg_rc(BbNativeRc fn, void *node) {
+    uint64_t stack[4] = {0x445566778899aabbull, 0, 0, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(node);
+    fn(&cpu);
+    assert(cpu.regs.rip == 0x445566778899aabbull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+}
+
+void call_occ_2arg_rc(BbNativeRc fn, void *node, void *ctx) {
+    uint64_t stack[4] = {0x5566778899aabbccull, 0, 0, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(node);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(ctx);
+    fn(&cpu);
+    assert(cpu.regs.rip == 0x5566778899aabbccull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+}
+
+uint32_t ref_frustum_test(const float entries[][4], uint32_t count, const float cols[4][4],
+                          const float mask[4]) {
+    if (count == 0) return 0;
+    uint32_t inside = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const float p[4] = {0.0f + entries[i][0], 0.0f + entries[i][1], 0.0f + entries[i][2], 1.0f};
+        float f[4];
+        for (int k = 0; k < 4; ++k) {
+            const float t0 = (cols[0][k] * p[0]) + (cols[1][k] * p[1]);
+            const float t1 = (cols[2][k] * p[2]) + (cols[3][k] * p[3]);
+            f[k] = mask[k] * (t0 + t1);
+        }
+        const float dot = (f[0] + f[1]) + (f[2] + f[3]);
+        if (dot > 0.0f) ++inside;
+    }
+    if (inside == count) return 0;
+    return inside == 0 ? 2 : 1;
+}
+
+void test_frustum_test_plane(FrustumTestFn abi_fn, BbNativeRc rc_fn) {
+    alignas(16) uint8_t frustum[0x50]{};
+    alignas(16) float mask[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float cols[4][4] = {
+        {1.0f, 0.25f, -0.5f, 0.0f},
+        {-0.5f, 1.0f, 0.125f, 0.0f},
+        {0.25f, -0.75f, 1.0f, 0.0f},
+        {0.5f, -0.25f, 0.75f, -0.5f},
+    };
+    std::memcpy(frustum + 0x10, cols[0], 16);
+    std::memcpy(frustum + 0x20, cols[1], 16);
+    std::memcpy(frustum + 0x30, cols[2], 16);
+    std::memcpy(frustum + 0x40, cols[3], 16);
+
+    // Null/zero count.
+    assert(abi_fn(frustum, mask) == 0);
+    assert(call_frustum_rc(rc_fn, frustum, mask) == 0);
+    assert(abi_fn(nullptr, mask) == 0);
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    alignas(16) const float pts_all_in[3][4] = {
+        {10.0f, 10.0f, 10.0f, nan},     // w masked to 0 then +1
+        {5.0f, 5.0f, 5.0f, neg_inf},
+        {-0.0f, 2.0f, 4.0f, 999.0f},
+    };
+    alignas(16) const float pts_all_out[3][4] = {
+        {-10.0f, -10.0f, -10.0f, 0.0f},
+        {nan, 1.0f, 1.0f, 1.0f},        // NaN dot is NOT > 0
+        {-5.0f, -5.0f, -5.0f, 2.0f},
+    };
+    alignas(16) const float pts_mixed[3][4] = {
+        {10.0f, 10.0f, 10.0f, 0.0f},
+        {-10.0f, -10.0f, -10.0f, 0.0f},
+        {nan, 0.0f, 0.0f, 0.0f},
+    };
+
+    auto check = [&](const float pts[][4], uint32_t count, uint32_t expected) {
+        put_u64(frustum + 0x00, reinterpret_cast<uint64_t>(pts));
+        put_u32(frustum + 0x08, count);
+        const uint32_t rref = ref_frustum_test(pts, count, cols, mask);
+        assert(rref == expected);
+        assert(abi_fn(frustum, mask) == rref);
+        assert(call_frustum_rc(rc_fn, frustum, mask) == rref);
+    };
+    check(pts_all_in, 3, 0);
+    check(pts_all_out, 3, 2);
+    check(pts_mixed, 3, 1);
+
+    std::puts("PASS frustumTestPlane (count=0 + all-in/all-out/mixed + NaN/Inf/-0.0 w-mask)");
+}
+
+void test_mat_apply_textures(MatApplyTexFn abi_fn, BbNativeRc rc_fn) {
+    std::vector<uint8_t> mat_a(0x300, 0), mat_b(0x300, 0), mat_ref(0x300, 0);
+    std::vector<uint8_t> tgt_a(0x120, 0), tgt_b(0x120, 0), tgt_ref(0x120, 0);
+
+    // Enable bits 0, 2, 5, 15 (including negative slot, >0x13 slot, boundary slot 0x13).
+    const uint32_t mask = (1u << 0) | (1u << 2) | (1u << 5) | (1u << 15);
+    put_u32(mat_a.data() + 0x104, mask);
+    auto init_slot = [&](uint32_t idx, int32_t tex, float s0, float s1, float acc, float prev) {
+        uint8_t *p = mat_a.data() + 0x108 + idx * 0x14;
+        put_i32(p + 0x00, tex);
+        put_f32(p + 0x04, s0);
+        put_f32(p + 0x08, s1);
+        put_f32(p + 0x0c, acc);
+        put_f32(p + 0x10, prev);
+    };
+    init_slot(0, 3, 1.5f, -0.25f, 0.75f, 1.0f);
+    init_slot(2, -1, 2.0f, 3.0f, 9.0f, 8.0f);       // skipped (negative)
+    init_slot(5, 0x14, 2.0f, 3.0f, 1.25f, 0.5f);    // updates acc/prev, skips target write (>0x13)
+    init_slot(15, 0x13, -0.5f, 4.0f, 2.0f, 1.5f);   // boundary slot 0x13
+
+    put_f32(tgt_a.data() + 0x48, 3.25f);            // cur_time
+    put_f32(tgt_a.data() + 0xf0, 0.5f);             // rate
+    put_u32(tgt_a.data() + 0x4c, 0x00000001u);      // pre-existing bit 0
+
+    mat_b = mat_a;
+    mat_ref = mat_a;
+    tgt_b = tgt_a;
+    tgt_ref = tgt_a;
+
+    // Scalar reference.
+    {
+        uint32_t m = get_u32(mat_ref.data() + 0x104);
+        const float cur = get_f32(tgt_ref.data() + 0x48);
+        const float rate = get_f32(tgt_ref.data() + 0xf0);
+        for (uint32_t i = 0; i <= 15 && m; ++i, m >>= 1) {
+            if (!(m & 1)) continue;
+            uint8_t *s = mat_ref.data() + 0x108 + i * 0x14;
+            int32_t ts = get_i32(s);
+            if (ts < 0) continue;
+            float next = ((cur - get_f32(s + 0x10)) * rate) + get_f32(s + 0x0c);
+            put_f32(s + 0x0c, next);
+            put_f32(s + 0x10, cur);
+            if (static_cast<uint32_t>(ts) > 0x13u) continue;
+            uint64_t packed = static_cast<uint64_t>(fbits(next * get_f32(s + 0x04))) |
+                              (static_cast<uint64_t>(fbits(next * get_f32(s + 0x08))) << 32);
+            put_u32(tgt_ref.data() + 0x4c, get_u32(tgt_ref.data() + 0x4c) | (1u << ts));
+            put_u64(tgt_ref.data() + 0x50 + static_cast<size_t>(ts) * 8, packed);
+        }
+    }
+
+    abi_fn(mat_a.data(), tgt_a.data());
+    call_mat_apply_rc(rc_fn, mat_b.data(), tgt_b.data());
+    assert(mat_a == mat_ref && tgt_a == tgt_ref);
+    assert(mat_b == mat_ref && tgt_b == tgt_ref);
+
+    // Zero mask is a pure no-op.
+    put_u32(mat_a.data() + 0x104, 0);
+    std::vector<uint8_t> tgt_saved = tgt_a;
+    abi_fn(mat_a.data(), tgt_a.data());
+    assert(tgt_a == tgt_saved);
+
+    std::puts("PASS matApplyTextures (bit-exact ABI/_rc/ref + bit 15 + neg/OOB/0x13 boundary)");
+}
+
+void test_update_const_buf(UpdateCbFn abi_fn, BbNativeRc rc_fn) {
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    std::vector<uint8_t> ctx(0xc000, 0), stage_tbl(0x100, 0), bind(0x80, 0), src(64, 0x33);
+
+    // 1. flags & 0x04 with uploadConstants enabled -> direct C call (alloc_bucket + flush).
+    runtime_engine_native_set_test_upload_const(1);
+    bind[0x3b] = 0x04;
+    g_mock_alloc_bucket_ret = 0; // early return inside upload_constants_core
+    g_calls.clear();
+    abi_fn(ctx.data(), stage_tbl.data(), bind.data(), 7, 0, src.data(), 11, 22);
+    assert(g_calls.size() == 2);
+    assert(g_calls[0].fn == g_mock_base + OFF_ALLOC_BUCKET);
+    assert(g_calls[1].fn == g_mock_base + OFF_UPDATE_CB_FLUSH);
+    assert(g_calls[1].args[0] == reinterpret_cast<uint64_t>(ctx.data() + 0x10));
+
+    // 2. flags & 0x04 with uploadConstants disabled -> bb_guest_call5(0x26adb90) + flush.
+    runtime_engine_native_set_test_upload_const(0);
+    g_calls.clear();
+    call_update_cb_rc(rc_fn, ctx.data(), stage_tbl.data(), bind.data(), 0, 0, src.data(), 0, 0);
+    assert(g_calls.size() == 2);
+    assert(g_calls[0].fn == g_mock_base + OFF_UPLOAD_CONST);
+    assert(g_calls[0].args[0] == reinterpret_cast<uint64_t>(ctx.data() + 0xb3c0));
+    assert(g_calls[1].fn == g_mock_base + OFF_UPDATE_CB_FLUSH);
+    runtime_engine_native_set_test_upload_const(1);
+
+    // 3. flags & 0x60 + kind == 3 -> flag20, flag40, kind234 (with stack args a6/a7), flush.
+    bind[0x3b] = 0x60;
+    bind[0x38] = 3;
+    g_calls.clear();
+    g_mock_cb_desc_a6 = g_mock_cb_desc_a7 = 0;
+    g_mock_cb_desc_src = 0;
+    call_update_cb_rc(rc_fn, ctx.data(), stage_tbl.data(), bind.data(), 9, 0x5566ull,
+                      src.data(), 0x1234u, 0x5678u);
+    assert(g_calls.size() == 4);
+    assert(g_calls[0].fn == g_mock_base + OFF_UPDATE_CB_FLAG20);
+    assert(g_calls[1].fn == g_mock_base + OFF_UPDATE_CB_FLAG40);
+    assert(g_calls[2].fn == g_mock_base + OFF_UPDATE_CB_KIND234);
+    assert(g_calls[2].args[3] == 9u);
+    assert(g_calls[2].args[4] == 0x5566ull);
+    assert(g_calls[2].args[5] == 1u);
+    assert(g_mock_cb_desc_src == reinterpret_cast<uint64_t>(src.data()));
+    assert(g_mock_cb_desc_a6 == 0x1234u);
+    assert(g_mock_cb_desc_a7 == 0x5678u);
+    assert(g_calls[3].fn == g_mock_base + OFF_UPDATE_CB_FLUSH);
+
+    // 4. kind == 1 with range != NULL (aligned size).
+    bind[0x3b] = 0x00;
+    bind[0x38] = 1;
+    uint8_t range[16]{};
+    put_u32(range + 0, 10);
+    put_u32(range + 12, 23); // size = 13 -> aligned = 16
+    g_calls.clear();
+    abi_fn(ctx.data(), stage_tbl.data(), bind.data(), 0, reinterpret_cast<uint64_t>(range),
+           src.data(), 0, 0);
+    assert(g_calls.size() == 2);
+    assert(g_calls[0].fn == g_mock_base + OFF_UPDATE_CB_KIND1);
+    assert(g_calls[0].args[3] == 10u);
+    assert(g_calls[0].args[4] == 16u);
+    assert(g_calls[1].fn == g_mock_base + OFF_UPDATE_CB_FLUSH);
+
+    // 5. kind == 1 with range == NULL -> size from bind+0x2c.
+    put_u32(bind.data() + 0x2c, 17); // aligned = 20
+    g_calls.clear();
+    abi_fn(ctx.data(), stage_tbl.data(), bind.data(), 0, 0, src.data(), 0, 0);
+    assert(g_calls.size() == 2);
+    assert(g_calls[0].args[3] == 0u);
+    assert(g_calls[0].args[4] == 20u);
+
+    // 6. kind == 0 -> no upload and NO flush.
+    bind[0x38] = 0;
+    g_calls.clear();
+    abi_fn(ctx.data(), stage_tbl.data(), bind.data(), 0, 0, src.data(), 0, 0);
+    assert(g_calls.empty());
+
+    std::puts("PASS updateConstBuf (direct+fallback upload, flag20/40, kind234 stack args, kind1, noop)");
+}
+
+void test_occlusion_kernels(OccMarkInvisFn mark_abi, BbNativeRc mark_rc,
+                            OccUpdateFn upd_abi, BbNativeRc upd_rc) {
+    std::vector<uint8_t> image_mem(OFF_OCC_GLOBAL_TS_THRESH + 16, 0);
+    const uint64_t saved_mock = g_mock_base;
+    g_mock_base = reinterpret_cast<uint64_t>(image_mem.data());
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+
+    put_i32(image_mem.data() + OFF_OCC_GLOBAL_S3_THRESH, 2);
+    put_i32(image_mem.data() + OFF_OCC_GLOBAL_FRAME, 10);
+    put_u32(image_mem.data() + OFF_OCC_GLOBAL_TS_THRESH, 100);
+
+    std::vector<uint8_t> mgr(0x400, 0), cam(0x100, 0), ctx(0x20, 0);
+    std::vector<uint8_t> push_buf(8 * 8, 0);
+    put_u64(ctx.data() + 0, reinterpret_cast<uint64_t>(cam.data()));
+    put_f32(mgr.data() + 0x9c, 2.0f); // scale * 0.5 = 1.0f
+    put_f32(mgr.data() + 0xa0, 0.0f); // pad
+    put_f32(mgr.data() + 0xb0, 1.0f); // camera radius
+    put_i32(mgr.data() + 0x178, 50);
+    mgr[0x176] = 1;
+    put_u64(mgr.data() + 0x328, reinterpret_cast<uint64_t>(push_buf.data()));
+    put_u64(mgr.data() + 0x330, reinterpret_cast<uint64_t>(push_buf.data()));
+    put_u64(mgr.data() + 0x338, reinterpret_cast<uint64_t>(push_buf.data() + push_buf.size()));
+
+    auto make_node = [&](int32_t state, float minx, float maxx) {
+        std::vector<uint8_t> n(0xc0, 0);
+        put_u64(n.data() + 0x10, 0x1000ull);
+        put_u64(n.data() + 0x18, reinterpret_cast<uint64_t>(mgr.data()));
+        put_i32(n.data() + 0x88, state);
+        put_f32(n.data() + 0x90, minx);
+        put_f32(n.data() + 0xa0, maxx);
+        return n;
+    };
+
+    // 1. markChildrenInvisible leaf (state 0 stops recursion; non-zero sets 2).
+    {
+        auto root = make_node(4, 0, 2);
+        auto c0 = make_node(5, 0, 1);
+        auto c1 = make_node(0, 0, 1);
+        auto gc = make_node(3, 0, 1);
+        uint64_t ch[2] = {reinterpret_cast<uint64_t>(c0.data()), reinterpret_cast<uint64_t>(c1.data())};
+        uint64_t gch[1] = {reinterpret_cast<uint64_t>(gc.data())};
+        put_u64(root.data() + 0x28, reinterpret_cast<uint64_t>(ch));
+        put_u64(root.data() + 0x30, reinterpret_cast<uint64_t>(ch + 2));
+        put_u64(c1.data() + 0x28, reinterpret_cast<uint64_t>(gch));
+        put_u64(c1.data() + 0x30, reinterpret_cast<uint64_t>(gch + 1));
+
+        mark_abi(root.data());
+        assert(get_i32(root.data() + 0x88) == 2);
+        assert(get_i32(c0.data() + 0x88) == 2);
+        assert(get_i32(c1.data() + 0x88) == 0);
+        assert(get_i32(gc.data() + 0x88) == 3); // untouched under state-0 child
+
+        put_i32(root.data() + 0x88, 1);
+        call_occ_1arg_rc(mark_rc, root.data());
+        assert(get_i32(root.data() + 0x88) == 2);
+    }
+
+    // 2. State 4 inside camera -> markVisible(0), sets state 3, child state 7 + query released,
+    //    grandchild untouched (state 4 -> mark_grandchildren=0).
+    {
+        put_f32(cam.data() + 0x80, 1.0f); // inside [0, 2]
+        auto root = make_node(4, 0.0f, 2.0f);
+        auto child = make_node(1, 0.0f, 2.0f);
+        auto gc = make_node(1, 0.0f, 2.0f);
+        put_u64(child.data() + 0x80, 0xfeedull);
+        uint64_t ch[1] = {reinterpret_cast<uint64_t>(child.data())};
+        uint64_t gch[1] = {reinterpret_cast<uint64_t>(gc.data())};
+        put_u64(root.data() + 0x28, reinterpret_cast<uint64_t>(ch));
+        put_u64(root.data() + 0x30, reinterpret_cast<uint64_t>(ch + 1));
+        put_u64(child.data() + 0x28, reinterpret_cast<uint64_t>(gch));
+        put_u64(child.data() + 0x30, reinterpret_cast<uint64_t>(gch + 1));
+
+        g_calls.clear();
+        upd_abi(root.data(), ctx.data());
+        assert(fbits(get_f32(root.data() + 0xb0)) == fbits(std::sqrt(1.0f)));
+        assert(fbits(get_f32(root.data() + 0x60)) == fbits(1.0f));
+        assert(fbits(get_f32(root.data() + 0x70)) == fbits(2.0f));
+        assert(get_i32(root.data() + 0x88) == 3);
+        // After case 4 marks child=7 (releasing 0xfeed), recurse_children visits child as state 7
+        // inside camera, promoting child->3 and gc->7 (with mark_grandchildren=1), then returns.
+        assert(get_i32(child.data() + 0x88) == 3);
+        assert(child[0x54] == 1);
+        assert(get_u64(child.data() + 0x80) == 0);
+        assert(get_i32(gc.data() + 0x88) == 7);
+        assert(gc[0x54] == 1);
+        assert(g_calls.size() == 1);
+        assert(g_calls[0].fn == g_mock_base + OFF_OCC_RELEASE_QUERY);
+        assert(g_calls[0].args[0] == 0x1010ull);
+        assert(g_calls[0].args[1] == 0xfeedull);
+    }
+
+    // 3. State 5 outside camera, query.state==4, ts <= thresh -> push_back (fast path),
+    //    state->1, node+0x4c updated to 50+10=60, child marked invisible (2).
+    {
+        put_f32(cam.data() + 0x80, 100.0f); // far outside [0, 2]
+        auto root = make_node(5, 0.0f, 2.0f);
+        auto child = make_node(4, 0.0f, 2.0f);
+        uint8_t q[0x30]{};
+        put_i32(q + 0x18, 4);
+        put_u64(q + 0x20, 50); // <= 100
+        put_u64(root.data() + 0x80, reinterpret_cast<uint64_t>(q));
+        put_i32(root.data() + 0x8c, 1);
+        put_i32(root.data() + 0x4c, 5);
+        uint64_t ch[1] = {reinterpret_cast<uint64_t>(child.data())};
+        put_u64(root.data() + 0x28, reinterpret_cast<uint64_t>(ch));
+        put_u64(root.data() + 0x30, reinterpret_cast<uint64_t>(ch + 1));
+
+        put_u64(mgr.data() + 0x330, reinterpret_cast<uint64_t>(push_buf.data()));
+        g_calls.clear();
+        call_occ_2arg_rc(upd_rc, root.data(), ctx.data());
+        assert(g_calls.empty()); // fast-path push!
+        assert(get_u64(mgr.data() + 0x330) == reinterpret_cast<uint64_t>(push_buf.data() + 8));
+        assert(get_u64(push_buf.data()) == reinterpret_cast<uint64_t>(root.data()));
+        assert(get_i32(root.data() + 0x88) == 1);
+        assert(get_i32(root.data() + 0x4c) == 60);
+        assert(get_i32(q + 0x18) == 0 && get_u64(q + 0x20) == 0);
+        assert(get_i32(child.data() + 0x88) == 2);
+    }
+
+    // 4. State 3 -> counter increments and transitions to 7 when query.state == 2 (slow-path push!).
+    {
+        auto root = make_node(3, 0.0f, 2.0f);
+        uint8_t q[0x30]{};
+        put_i32(q + 0x18, 2);
+        put_u64(root.data() + 0x80, reinterpret_cast<uint64_t>(q));
+        put_i32(root.data() + 0x48, 2); // == thresh (2)
+        // Force vec.end == vec.cap -> slow-path bb_guest_call2(0x2286bf0).
+        put_u64(mgr.data() + 0x330, reinterpret_cast<uint64_t>(push_buf.data() + push_buf.size()));
+        g_calls.clear();
+        upd_abi(root.data(), ctx.data());
+        assert(g_calls.size() == 1);
+        assert(g_calls[0].fn == g_mock_base + OFF_OCC_PUSH_BACK);
+        assert(get_i32(root.data() + 0x48) == 0);
+        assert(get_i32(root.data() + 0x88) == 7);
+    }
+
+    // 5. State 7 outside with query.state == 1 -> pushes and does NOT recurse children.
+    {
+        auto root = make_node(7, 0.0f, 2.0f);
+        auto child = make_node(4, 0.0f, 2.0f);
+        uint8_t q[0x30]{};
+        put_i32(q + 0x18, 1);
+        put_u64(root.data() + 0x80, reinterpret_cast<uint64_t>(q));
+        uint64_t ch[1] = {reinterpret_cast<uint64_t>(child.data())};
+        put_u64(root.data() + 0x28, reinterpret_cast<uint64_t>(ch));
+        put_u64(root.data() + 0x30, reinterpret_cast<uint64_t>(ch + 1));
+        put_u64(mgr.data() + 0x330, reinterpret_cast<uint64_t>(push_buf.data()));
+        g_calls.clear();
+        upd_abi(root.data(), ctx.data());
+        assert(get_i32(root.data() + 0x88) == 7);
+        assert(get_i32(child.data() + 0x88) == 4); // child untouched (no recurse)
+        assert(get_f32(child.data() + 0xb0) == 0.0f);
+    }
+
+    // 6. State 2 and 6 are pure no-ops.
+    {
+        auto n2 = make_node(2, 0.0f, 4.0f);
+        auto n6 = make_node(6, 0.0f, 4.0f);
+        upd_abi(n2.data(), ctx.data());
+        upd_abi(n6.data(), ctx.data());
+        assert(get_i32(n2.data() + 0x88) == 2 && get_i32(n6.data() + 0x88) == 6);
+    }
+
+    g_mock_base = saved_mock;
+    std::puts("PASS occlusion kernels (markInvis + states 1/2/3/4/5/6/7 + fast/slow push + release)");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[3]{};
-    BbNativeRc rc_fns[3]{};
-    uint64_t offsets[3]{};
-    size_t sizes[3]{};
+    const void *native_fns[8]{};
+    BbNativeRc rc_fns[8]{};
+    uint64_t offsets[8]{};
+    size_t sizes[8]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 3, &count);
-    assert(count == 3);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 8, &count);
+    assert(count == 8);
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
+    assert(offsets[3] == OFF_FRUSTUM_TEST && sizes[3] == SZ_FRUSTUM_TEST);
+    assert(offsets[4] == OFF_MAT_APPLY_TEX && sizes[4] == SZ_MAT_APPLY_TEX);
+    assert(offsets[5] == OFF_UPDATE_CB && sizes[5] == SZ_UPDATE_CB);
+    assert(offsets[6] == OFF_OCC_MARK_INVIS && sizes[6] == SZ_OCC_MARK_INVIS);
+    assert(offsets[7] == OFF_OCC_UPDATE && sizes[7] == SZ_OCC_UPDATE);
 
     test_upload_constants(reinterpret_cast<UploadFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_yebis_factor(reinterpret_cast<YebisFactorFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
     test_yebis_wrap(reinterpret_cast<YebisWrapFn>(const_cast<void *>(native_fns[1])), rc_fns[1]);
+    test_frustum_test_plane(reinterpret_cast<FrustumTestFn>(const_cast<void *>(native_fns[3])), rc_fns[3]);
+    test_mat_apply_textures(reinterpret_cast<MatApplyTexFn>(const_cast<void *>(native_fns[4])), rc_fns[4]);
+    test_update_const_buf(reinterpret_cast<UpdateCbFn>(const_cast<void *>(native_fns[5])), rc_fns[5]);
+    test_occlusion_kernels(reinterpret_cast<OccMarkInvisFn>(const_cast<void *>(native_fns[6])), rc_fns[6],
+                           reinterpret_cast<OccUpdateFn>(const_cast<void *>(native_fns[7])), rc_fns[7]);
     runtime_engine_native_report();
     return 0;
 }

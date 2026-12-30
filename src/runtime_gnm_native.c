@@ -109,9 +109,9 @@ static inline uint32_t *cmdbuf_reserve(void *cmdbuf, uint32_t need_dwords) {
         memcpy(&callback, cb + 0x18, sizeof(callback));
         memcpy(&userdata, cb + 0x20, sizeof(userdata));
         if (!callback) return NULL;
-        const uint64_t ok = bb_guest_call3((const void *)(uintptr_t)callback,
-                                           (uint64_t)(uintptr_t)cmdbuf,
-                                           (uint64_t)need_dwords, userdata);
+        const uint64_t ok = bb_guest_call_abi3((const void *)(uintptr_t)callback,
+                                               (uint64_t)(uintptr_t)cmdbuf,
+                                               (uint64_t)need_dwords, userdata);
         if ((ok & 0xffu) == 0) return NULL;
         memcpy(&ptr, cb + 0x10, sizeof(ptr));
         memcpy(&end, cb + 0x08, sizeof(end));

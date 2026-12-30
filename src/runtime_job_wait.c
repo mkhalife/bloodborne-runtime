@@ -108,7 +108,7 @@ static void backoff_step(int *iter) {
 static void signal_workers(const JobSystem *js, uint32_t count) {
     if (!count || !js->sem) return;
     const uint64_t args[2] = {js->sem, (uint64_t)count};
-    bbcpu_call((uintptr_t)(image + SEMA_SIGNAL_OFFSET), 2, args);
+    bbcpu_call_abi((uintptr_t)(image + SEMA_SIGNAL_OFFSET), 2, args);
 }
 
 static void dispatch_workers(JobSystem *js, int clear_resignal) {
@@ -160,7 +160,7 @@ static ABI void native_job_run_and_wait(uint64_t self_addr) {
     for (;;) {
         for (;;) {
             const uint64_t worker0 = js->workers;
-            bbcpu_call((uintptr_t)(image + WORKER_STEP_OFFSET), 1, &worker0);
+            bbcpu_call_abi((uintptr_t)(image + WORKER_STEP_OFFSET), 1, &worker0);
             if (__atomic_load_n(resignal_requested, __ATOMIC_ACQUIRE) != 0) {
                 dispatch_workers(js, 1);
             }

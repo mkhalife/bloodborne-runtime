@@ -57,6 +57,10 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) { (void)address; (void)
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
 uint64_t bbcpu_tsc(void) { return g_mock_tsc++; }
 
+uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    return bbcpu_call(fn, count, args);
+}
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     if (fn == MOCK_FN_FALLBACK_BONE) {
         assert(count == 3);

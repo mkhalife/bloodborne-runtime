@@ -2,15 +2,34 @@
  *
  *   0x26adb90 (0x22d B,  557 B): CG::ResourceBinder::uploadConstants
  *     Bridges guest callees 0x26addc0 (alloc_bucket), 0x2bbe578 (memcpy PLT stub),
- *     0x26adf50 (grow/rehash), and 0x26ae700 (alloc_slot) via bb_guest_call*.
+ *     0x26adf50 (grow/rehash), and 0x26ae700 (alloc_slot) via bb_guest_call_abi*.
  *
  *   0x0bb2dc0 (0x1ff B,  511 B): Yebis GPUPostEffect depth conversion wrapper
  *     Calls 0xbdbe90 directly in C when hash-verified (else via bbcpu_call_full), and
- *     bridges assertion logger 0x2bbf178 via bb_guest_call2.
+ *     bridges assertion logger 0x2bbf178 via bb_guest_call_abi2.
  *
  *   0x0bdbe90 (0x413 B, 1043 B): Yebis GPUPostEffect::GetDepthConversionFactor
- *     Bridges dirty-cache recompute 0xbdb120 via bb_guest_call1 and assertion logger
- *     0x2bbf178 via bb_guest_call2.
+ *     Bridges dirty-cache recompute 0xbdb120 via bb_guest_call_abi1 and assertion logger
+ *     0x2bbf178 via bb_guest_call_abi2.
+ *
+ *   0x0e4a6b0 (0x0c1 B,  193 B): Frustum::testPlane
+ *     Pure SIMD/FP leaf kernel (zero guest calls).
+ *
+ *   0x0eddff0 (0x05a B,   90 B): FD4::MaterialParameters::applyTextures
+ *     Inlines verified leaf helper 0xedfb60 (0x055 B, 85 B); zero guest calls.
+ *
+ *   0x2168a20 (0x137 B,  311 B): CG::GraphicsContext::updateConstantBuffer
+ *     Calls upload_constants_core directly when bind[0x3b] & 4 (falls back to bb_guest_call5
+ *     if 0x26adb90 is unverified); bridges 0x26d1eb0, 0x26d2110, 0x26b35e0, 0x26b3560, and
+ *     0x26af700 via bbcpu_call / bb_guest_call*.
+ *
+ *   0x2288250 (0x060 B,   96 B): OcclusionNode::markChildrenInvisible
+ *     Pure recursive leaf kernel (zero guest calls).
+ *
+ *   0x2287920 (0x694 B, 1684 B): OcclusionNode::updateQueryState
+ *     Inlines verified helpers 0x2288250, 0x2287fc0 (0x166 B), and 0x22882b0 (0x090 B), plus
+ *     the fast path of verified 0x2286bf0 (0x0da B); bridges slow-path vector growth 0x2286bf0
+ *     and query release 0xec6920 via bb_guest_call2.
  *
  * Intentionally NOT replaced (per soundness rule):
  *   0x1d6f9d0 (0x70c B, 1804 B): FD4::ModelInstance::submit
@@ -21,20 +40,25 @@
  *       the disassembly (`call [rax]` at 0x1d6fdfe and `call [rax+0x18]` in an RB-tree walk at
  *       0x1d6fe5a).
  *
- * All three installed functions have zero fs-relative TLS loads and zero lock instructions, so
- * raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit hashes are identical.
+ * All eight installed functions (and their verified inlined helpers) have zero fs-relative TLS
+ * loads and zero lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit
+ * hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse (0 ULP vs guest).
  *
  * Opt-out env var: BB_NATIVE_ENGINE=0 leaves all functions to the game's code (default enabled). */
 #include "runtime.h"
 #include "cpu/bbcpu.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -72,6 +96,37 @@ enum {
     ENG_STR_ASSERT_BASE_DIST_OFFSET = 0x480bce2u,
     ENG_STR_ASSERT_SCALE_OFF_OFFSET = 0x480bd6au,
 
+    ENG_FRUSTUM_TEST_OFFSET = 0x0e4a6b0u,
+    ENG_FRUSTUM_TEST_SIZE = 0x0c1u, /* 193 bytes (ends at 0xe4a770 ret) */
+
+    ENG_MAT_APPLY_TEX_OFFSET = 0x0eddff0u,
+    ENG_MAT_APPLY_TEX_SIZE = 0x05au, /* 90 bytes (ends at 0xede049 ret) */
+    ENG_MAT_APPLY_TEX_ONE_OFFSET = 0x0edfb60u,
+    ENG_MAT_APPLY_TEX_ONE_SIZE = 0x055u, /* 85 bytes (inlined helper, ends at 0xedfbb4 ret) */
+
+    ENG_UPDATE_CB_OFFSET = 0x2168a20u,
+    ENG_UPDATE_CB_SIZE = 0x137u, /* 311 bytes (ends at 0x2168b55 jmp) */
+    ENG_UPDATE_CB_FLAG20_OFFSET = 0x26d1eb0u,
+    ENG_UPDATE_CB_FLAG40_OFFSET = 0x26d2110u,
+    ENG_UPDATE_CB_KIND234_OFFSET = 0x26b35e0u,
+    ENG_UPDATE_CB_KIND1_OFFSET = 0x26b3560u,
+    ENG_UPDATE_CB_FLUSH_OFFSET = 0x26af700u,
+
+    ENG_OCC_UPDATE_OFFSET = 0x2287920u,
+    ENG_OCC_UPDATE_SIZE = 0x694u, /* 1684 bytes (includes jump table at 0x2287f98..0x2287fb3) */
+    ENG_OCC_MARK_INVIS_OFFSET = 0x2288250u,
+    ENG_OCC_MARK_INVIS_SIZE = 0x060u, /* 96 bytes (ends at 0x22882af ret) */
+    ENG_OCC_MARK_VIS_OFFSET = 0x2287fc0u,
+    ENG_OCC_MARK_VIS_SIZE = 0x166u, /* 358 bytes (inlined helper) */
+    ENG_OCC_MARK_STATE6_OFFSET = 0x22882b0u,
+    ENG_OCC_MARK_STATE6_SIZE = 0x090u, /* 144 bytes (inlined helper) */
+    ENG_OCC_PUSH_BACK_OFFSET = 0x2286bf0u,
+    ENG_OCC_PUSH_BACK_SIZE = 0x0dau, /* 218 bytes (fast path inlined, slow path bridged) */
+    ENG_OCC_RELEASE_QUERY_OFFSET = 0x0ec6920u,
+    ENG_OCC_GLOBAL_S3_THRESH_OFFSET = 0x513ad30u,
+    ENG_OCC_GLOBAL_FRAME_OFFSET = 0x513ad40u,
+    ENG_OCC_GLOBAL_TS_THRESH_OFFSET = 0x513ad50u,
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -80,14 +135,29 @@ enum {
 static const uint64_t ENG_UPLOAD_CONST_FNV1A = 0x566503f1b3d864e9ull;
 static const uint64_t ENG_YEBIS_WRAP_FNV1A = 0x4fd0e0884c224f3bull;
 static const uint64_t ENG_YEBIS_FACTOR_FNV1A = 0xf8e1132638c32ff9ull;
+static const uint64_t ENG_FRUSTUM_TEST_FNV1A = 0x6784e344d382069bull;
+static const uint64_t ENG_MAT_APPLY_TEX_FNV1A = 0x5c515194c9dfa19eull;
+static const uint64_t ENG_MAT_APPLY_TEX_ONE_FNV1A = 0xa7c758f1998663b9ull;
+static const uint64_t ENG_UPDATE_CB_FNV1A = 0xb53c3896abfb40e9ull;
+static const uint64_t ENG_OCC_UPDATE_FNV1A = 0xd19ac3f8e0c383a0ull;
+static const uint64_t ENG_OCC_MARK_INVIS_FNV1A = 0xdeeb92c6b247f6e5ull;
+static const uint64_t ENG_OCC_MARK_VIS_FNV1A = 0x6862ca69a695ff5aull;
+static const uint64_t ENG_OCC_MARK_STATE6_FNV1A = 0x68335897dfedefd2ull;
+static const uint64_t ENG_OCC_PUSH_BACK_FNV1A = 0xcff044f4c7ccb9aaull;
 
 static uint64_t g_engine_image_base = 0;
+static int g_has_upload_const = 0;
 static int g_has_yebis_factor = 0;
 static int g_engine_enabled = 0;
 
 static _Atomic uint64_t g_upload_const_calls = 0;
 static _Atomic uint64_t g_yebis_wrap_calls = 0;
 static _Atomic uint64_t g_yebis_factor_calls = 0;
+static _Atomic uint64_t g_frustum_test_calls = 0;
+static _Atomic uint64_t g_mat_apply_tex_calls = 0;
+static _Atomic uint64_t g_update_cb_calls = 0;
+static _Atomic uint64_t g_occ_mark_invis_calls = 0;
+static _Atomic uint64_t g_occ_update_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -135,7 +205,34 @@ static inline float engine_load_f32(const uint8_t *p) {
 }
 
 static inline void engine_store_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void engine_store_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void engine_store_i32(uint8_t *p, int32_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void engine_store_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void engine_store_f32(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
+
+static inline uint32_t engine_f32_bits(float v) {
+    uint32_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+#if defined(__ARM_NEON)
+static inline float32x4_t engine_load_f32x4(const uint8_t *p) {
+    float tmp[4];
+    memcpy(tmp, p, sizeof(tmp));
+    return vld1q_f32(tmp);
+}
+static inline uint32x4_t engine_load_u32x4(const uint8_t *p) {
+    uint32_t tmp[4];
+    memcpy(tmp, p, sizeof(tmp));
+    return vld1q_u32(tmp);
+}
+static inline void engine_store_f32x4(uint8_t *p, float32x4_t v) {
+    float tmp[4];
+    vst1q_f32(tmp, v);
+    memcpy(p, tmp, sizeof(tmp));
+}
+#endif
 
 static inline float engine_rc_get_xmm_f32(const BbCpu *cpu, size_t off) {
     float v = 0.0f;
@@ -160,7 +257,7 @@ static inline float engine_neg_f32(float v) {
 
 static inline void engine_yebis_assert(uint32_t msg_off, uint32_t func_off) {
     const uint64_t base = g_engine_image_base;
-    bb_guest_call2((const void *)(uintptr_t)(base + ENG_YEBIS_ASSERT_PLT_OFFSET),
+    bb_guest_call_abi2((const void *)(uintptr_t)(base + ENG_YEBIS_ASSERT_PLT_OFFSET),
                    base + msg_off, base + func_off);
 }
 
@@ -179,7 +276,7 @@ static void upload_constants_core(uint8_t *entry, uint8_t *ctx, const uint8_t *s
     uint64_t handle = (uint64_t)(uintptr_t)(ctx + 0x10);
     const uint64_t size = (uint64_t)engine_load_u32(bind + 0x2c);
 
-    const uint64_t dst = bb_guest_call3(
+    const uint64_t dst = bb_guest_call_abi3(
         (const void *)(uintptr_t)(base + ENG_UPLOAD_ALLOC_BUCKET_OFFSET),
         (uint64_t)(uintptr_t)(ctx + 0xb3e0),
         (uint64_t)(uintptr_t)&handle,
@@ -187,7 +284,7 @@ static void upload_constants_core(uint8_t *entry, uint8_t *ctx, const uint8_t *s
     if (!dst) return;
 
     const uint64_t key = (uint64_t)(uintptr_t)(bind + 0x18);
-    bb_guest_call3(
+    bb_guest_call_abi3(
         (const void *)(uintptr_t)(base + ENG_UPLOAD_MEMCPY_PLT_OFFSET),
         dst,
         (uint64_t)(uintptr_t)src,
@@ -235,12 +332,12 @@ static void upload_constants_core(uint8_t *entry, uint8_t *ctx, const uint8_t *s
     }
 
     if (engine_load_u32(entry + 0x10) == 0xffffu) {
-        bb_guest_call2((const void *)(uintptr_t)(base + ENG_UPLOAD_GROW_OFFSET),
+        bb_guest_call_abi2((const void *)(uintptr_t)(base + ENG_UPLOAD_GROW_OFFSET),
                        (uint64_t)(uintptr_t)entry,
                        (uint64_t)(uintptr_t)ctx);
     }
 
-    const uint64_t new_slot = bb_guest_call1(
+    const uint64_t new_slot = bb_guest_call_abi1(
         (const void *)(uintptr_t)(base + ENG_UPLOAD_ALLOC_SLOT_OFFSET),
         (uint64_t)(uintptr_t)entry);
     if (!new_slot) return;
@@ -302,7 +399,7 @@ static int32_t yebis_factor_core(uint8_t *self, float *out_factor,
     }
 
     if (self[0x6d5] != 0u) {
-        bb_guest_call1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
+        bb_guest_call_abi1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
     }
 
     float scale = 1.0f;
@@ -325,7 +422,7 @@ static int32_t yebis_factor_core(uint8_t *self, float *out_factor,
         const float znear = engine_load_f32(self + 0x57c);
         const float zfar = engine_load_f32(self + 0x580);
         if (self[0x6d5] != 0u) {
-            bb_guest_call1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
+            bb_guest_call_abi1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
         }
 
         if (lo <= 0 && hi > 0) {
@@ -343,7 +440,7 @@ static int32_t yebis_factor_core(uint8_t *self, float *out_factor,
             const float c58 = engine_load_f32(self + 0xc58);
             const float tmp = (offset * c58) + engine_load_f32(self + 0xc5c);
             if (self[0x6d5] != 0u) {
-                bb_guest_call1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
+                bb_guest_call_abi1((const void *)(uintptr_t)dirty_fn, (uint64_t)(uintptr_t)self);
             }
             const float s_mul = scale * c58;
             float dscale = 0.0f;
@@ -529,10 +626,586 @@ static void native_yebis_factor_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
+/* Exact equivalent of 0x0e4a6b0 (Frustum::testPlane).
+ * Matches `vandps (xyz mask)`, `vaddps (0,0,0,1)`, tree-reduced dot product,
+ * double `vhaddps`, and ordered strict `dot > 0.0f` (`vucomiss` + `seta`). */
+static uint32_t frustum_test_plane_core(const uint8_t *frustum, const uint8_t *mask_ptr) {
+    if (!frustum || !mask_ptr) return 0u;
+    const uint32_t count = engine_load_u32(frustum + 0x08u);
+    if (count == 0u) return 0u;
+    const uint8_t *entries = (const uint8_t *)(uintptr_t)engine_load_u64(frustum + 0x00u);
+    if (!entries) return 0u;
+
+    uint32_t inside = 0u;
+#if defined(__ARM_NEON)
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const float32x4_t w_one = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float32x4_t c0 = engine_load_f32x4(frustum + 0x10u);
+    const float32x4_t c1 = engine_load_f32x4(frustum + 0x20u);
+    const float32x4_t c2 = engine_load_f32x4(frustum + 0x30u);
+    const float32x4_t c3 = engine_load_f32x4(frustum + 0x40u);
+    const float32x4_t mask = engine_load_f32x4(mask_ptr);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32x4_t raw = engine_load_u32x4(entries + (size_t)i * 16u);
+        const float32x4_t p = vaddq_f32(w_one, vreinterpretq_f32_u32(vandq_u32(xyz_mask, raw)));
+        const float32x4_t t0 = vaddq_f32(vmulq_f32(c0, vdupq_laneq_f32(p, 0)),
+                                         vmulq_f32(c1, vdupq_laneq_f32(p, 1)));
+        const float32x4_t t1 = vaddq_f32(vmulq_f32(c2, vdupq_laneq_f32(p, 2)),
+                                         vmulq_f32(c3, vdupq_laneq_f32(p, 3)));
+        const float32x4_t prod = vmulq_f32(mask, vaddq_f32(t0, t1));
+        float f[4];
+        vst1q_f32(f, prod);
+        const float dot = (f[0] + f[1]) + (f[2] + f[3]);
+        if (dot > 0.0f) ++inside;
+    }
+#else
+    float c0[4], c1[4], c2[4], c3[4], mask[4];
+    memcpy(c0, frustum + 0x10u, 16u);
+    memcpy(c1, frustum + 0x20u, 16u);
+    memcpy(c2, frustum + 0x30u, 16u);
+    memcpy(c3, frustum + 0x40u, 16u);
+    memcpy(mask, mask_ptr, 16u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        float e[4];
+        memcpy(e, entries + (size_t)i * 16u, 16u);
+        const float p0 = 0.0f + e[0];
+        const float p1 = 0.0f + e[1];
+        const float p2 = 0.0f + e[2];
+        const float p3 = 1.0f;
+        float f[4];
+        for (int k = 0; k < 4; ++k) {
+            const float t0 = (c0[k] * p0) + (c1[k] * p1);
+            const float t1 = (c2[k] * p2) + (c3[k] * p3);
+            f[k] = mask[k] * (t0 + t1);
+        }
+        const float dot = (f[0] + f[1]) + (f[2] + f[3]);
+        if (dot > 0.0f) ++inside;
+    }
+#endif
+    if (count == inside) return 0u;
+    return (inside == 0u) ? 2u : 1u;
+}
+
+/* Exact equivalent of 0x0eddff0 (FD4::MaterialParameters::applyTextures)
+ * with 0x0edfb60 inlined directly. */
+static void mat_apply_textures_core(uint8_t *mat, uint8_t *target) {
+    if (!mat || !target) return;
+    uint32_t mask = engine_load_u32(mat + 0x104u);
+    if (mask == 0u) return;
+
+    uint8_t *slot = mat + 0x108u;
+    const float cur_time = engine_load_f32(target + 0x48u);
+    const float rate = engine_load_f32(target + 0xf0u);
+    for (uint32_t idx = 0u; idx <= 15u && mask != 0u; ++idx, slot += 0x14u, mask >>= 1u) {
+        if ((mask & 1u) == 0u) continue;
+        const int32_t tex_slot = engine_load_i32(slot + 0x00u);
+        if (tex_slot < 0) continue;
+        const float prev_time = engine_load_f32(slot + 0x10u);
+        const float acc = engine_load_f32(slot + 0x0cu);
+        const float next = ((cur_time - prev_time) * rate) + acc;
+        engine_store_f32(slot + 0x0cu, next);
+        engine_store_f32(slot + 0x10u, cur_time);
+        if ((uint32_t)tex_slot > 0x13u) continue;
+        const float v0 = next * engine_load_f32(slot + 0x04u);
+        const float v1 = next * engine_load_f32(slot + 0x08u);
+        const uint64_t packed = (uint64_t)engine_f32_bits(v0) |
+                                ((uint64_t)engine_f32_bits(v1) << 32);
+        const uint32_t prev_bits = engine_load_u32(target + 0x4cu);
+        engine_store_u32(target + 0x4cu, prev_bits | (1u << (uint32_t)tex_slot));
+        engine_store_u64(target + 0x50u + (size_t)(uint32_t)tex_slot * 8u, packed);
+    }
+}
+
+/* Exact equivalent of 0x2168a20 (CG::GraphicsContext::updateConstantBuffer).
+ * Calls upload_constants_core directly when bind[0x3b] & 4 (and 0x26adb90 verified). */
+static void update_const_buf_core(uint8_t *ctx, const uint8_t *stage_tbl, uint8_t *bind,
+                                  uint32_t a3, uint64_t a4, const void *src,
+                                  uint32_t a6, uint32_t a7, uint64_t rc_rsp) {
+    if (!ctx || !bind) return;
+    const uint64_t base = g_engine_image_base;
+    const uint64_t gnm_ctx = (uint64_t)(uintptr_t)(ctx + 0x10u);
+    const uint8_t flags = bind[0x3bu];
+
+    if (flags & 0x04u) {
+        if (g_has_upload_const) {
+            upload_constants_core(ctx + 0xb3c0u, ctx, stage_tbl, bind, src);
+        } else {
+            bb_guest_call_abi5((const void *)(uintptr_t)(base + ENG_UPLOAD_CONST_OFFSET),
+                           (uint64_t)(uintptr_t)(ctx + 0xb3c0u),
+                           (uint64_t)(uintptr_t)ctx,
+                           (uint64_t)(uintptr_t)stage_tbl,
+                           (uint64_t)(uintptr_t)bind,
+                           (uint64_t)(uintptr_t)src);
+        }
+        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+        return;
+    }
+
+    if (flags & 0x20u) {
+        bb_guest_call_abi3((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLAG20_OFFSET),
+                       (uint64_t)(uintptr_t)(ctx + 0xb558u),
+                       (uint64_t)(uintptr_t)ctx,
+                       (uint64_t)(uintptr_t)bind);
+    }
+    if (flags & 0x40u) {
+        bb_guest_call_abi3((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLAG40_OFFSET),
+                       (uint64_t)(uintptr_t)(ctx + 0xb558u),
+                       (uint64_t)(uintptr_t)ctx,
+                       (uint64_t)(uintptr_t)bind);
+    }
+
+    const uint8_t kind = bind[0x38u];
+    uint8_t *sub = bind + 0x18u;
+    if ((uint32_t)(kind - 2u) < 3u) {
+        if (rc_rsp != 0u) {
+            a6 = engine_load_u32((const uint8_t *)(uintptr_t)(rc_rsp + 8u));
+            a7 = engine_load_u32((const uint8_t *)(uintptr_t)(rc_rsp + 16u));
+        }
+        struct UpdateCbDesc {
+            uint64_t src;
+            uint32_t a6;
+            uint32_t a7;
+        } desc = {(uint64_t)(uintptr_t)src, a6, a7};
+        bb_guest_call_abi6((const void *)(uintptr_t)(base + ENG_UPDATE_CB_KIND234_OFFSET),
+                           gnm_ctx,
+                           (uint64_t)(uintptr_t)sub,
+                           (uint64_t)(uintptr_t)&desc,
+                           (uint64_t)a3,
+                           a4,
+                           1u);
+        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+        return;
+    }
+    if (kind == 1u) {
+        uint32_t off = 0u;
+        uint32_t size = 0u;
+        if (a4 != 0u) {
+            const uint8_t *range = (const uint8_t *)(uintptr_t)a4;
+            off = engine_load_u32(range + 0x00u);
+            size = engine_load_u32(range + 0x0cu) - off;
+        } else {
+            size = engine_load_u32(sub + 0x14u);
+        }
+        const uint64_t aligned_size = ((uint64_t)size + 3ull) & 0x1fffffffcull;
+        bb_guest_call_abi5((const void *)(uintptr_t)(base + ENG_UPDATE_CB_KIND1_OFFSET),
+                       gnm_ctx,
+                       (uint64_t)(uintptr_t)sub,
+                       (uint64_t)(uintptr_t)src,
+                       (uint64_t)off,
+                       aligned_size);
+        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+    }
+}
+
+enum { ENG_OCC_MAX_DEPTH = 256u };
+
+/* Exact equivalent of 0x2288250 (OcclusionNode::markChildrenInvisible). */
+static void occ_mark_children_invisible_depth(uint8_t *node, uint32_t depth) {
+    if (!node || depth >= ENG_OCC_MAX_DEPTH) return;
+    if (engine_load_i32(node + 0x88u) == 0) return;
+    engine_store_i32(node + 0x88u, 2);
+    const uint64_t beg = engine_load_u64(node + 0x28u);
+    const uint64_t end = engine_load_u64(node + 0x30u);
+    const int32_t n = (int32_t)((end - beg) >> 3);
+    for (int32_t i = 0; i < n; ++i) {
+        const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x28u);
+        uint8_t *child = (uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+        occ_mark_children_invisible_depth(child, depth + 1u);
+    }
+}
+static void occ_mark_children_invisible_core(uint8_t *node) {
+    occ_mark_children_invisible_depth(node, 0u);
+}
+
+/* Inlined exact equivalent of 0x22882b0 (called by 0x2287fc0). */
+static void occ_mark_state6_recursive(uint8_t *node, uint32_t depth) {
+    if (!node || depth >= ENG_OCC_MAX_DEPTH) return;
+    if (engine_load_i32(node + 0x88u) == 0) return;
+    engine_store_i32(node + 0x88u, 6);
+    const uint64_t query = engine_load_u64(node + 0x80u);
+    if (query != 0u) {
+        const uint64_t owner = engine_load_u64(node + 0x10u);
+        bb_guest_call_abi2((const void *)(uintptr_t)(g_engine_image_base + ENG_OCC_RELEASE_QUERY_OFFSET),
+                       owner + 0x10u, query);
+        engine_store_u64(node + 0x80u, 0u);
+    }
+    node[0x54u] = 1u;
+    const uint64_t beg = engine_load_u64(node + 0x28u);
+    const uint64_t end = engine_load_u64(node + 0x30u);
+    const int32_t n = (int32_t)((end - beg) >> 3);
+    for (int32_t i = 0; i < n; ++i) {
+        const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x28u);
+        uint8_t *child = (uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+        occ_mark_state6_recursive(child, depth + 1u);
+    }
+}
+
+/* Inlined exact equivalent of 0x2287fc0 (OcclusionNode::markVisibleRecursive). */
+static void occ_mark_visible_recursive(uint8_t *node, int mark_grandchildren) {
+    engine_store_i32(node + 0x48u, 0);
+    const uint64_t beg = engine_load_u64(node + 0x28u);
+    const uint64_t end = engine_load_u64(node + 0x30u);
+    const int32_t n = (int32_t)((end - beg) >> 3);
+    engine_store_i32(node + 0x88u, 3);
+    for (int32_t i = 0; i < n; ++i) {
+        const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x28u);
+        uint8_t *child = (uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+        if (!child || engine_load_i32(child + 0x88u) == 0) continue;
+        engine_store_i32(child + 0x88u, 7);
+        const uint64_t cq = engine_load_u64(child + 0x80u);
+        if (cq != 0u) {
+            const uint64_t owner = engine_load_u64(child + 0x10u);
+            bb_guest_call_abi2((const void *)(uintptr_t)(g_engine_image_base + ENG_OCC_RELEASE_QUERY_OFFSET),
+                           owner + 0x10u, cq);
+            engine_store_u64(child + 0x80u, 0u);
+        }
+        child[0x54u] = 1u;
+        if (mark_grandchildren) {
+            const uint64_t gbeg = engine_load_u64(child + 0x28u);
+            const uint64_t gend = engine_load_u64(child + 0x30u);
+            const int32_t gn = (int32_t)((gend - gbeg) >> 3);
+            for (int32_t j = 0; j < gn; ++j) {
+                const uint8_t *garr = (const uint8_t *)(uintptr_t)engine_load_u64(child + 0x28u);
+                uint8_t *gc = (uint8_t *)(uintptr_t)engine_load_u64(garr + (size_t)j * 8u);
+                occ_mark_state6_recursive(gc, 0u);
+            }
+        }
+    }
+}
+
+/* Fast-path inline of 0x2286bf0 (std::vector<OcclusionNode*>::push_back) for local &node. */
+static inline void occ_push_node(uint8_t *vec, uint8_t *node) {
+    const uint64_t end = engine_load_u64(vec + 0x10u);
+    const uint64_t cap = engine_load_u64(vec + 0x18u);
+    if (end != 0u && end != cap) {
+        engine_store_u64((uint8_t *)(uintptr_t)end, (uint64_t)(uintptr_t)node);
+        engine_store_u64(vec + 0x10u, end + 8u);
+        return;
+    }
+    uint64_t tmp = (uint64_t)(uintptr_t)node;
+    bb_guest_call_abi2((const void *)(uintptr_t)(g_engine_image_base + ENG_OCC_PUSH_BACK_OFFSET),
+                   (uint64_t)(uintptr_t)vec,
+                   (uint64_t)(uintptr_t)&tmp);
+}
+
+static int occ_aabb_outside_camera(const float center[4], const float extent[4],
+                                   const uint8_t *mgr, const uint8_t *ctx) {
+    const uint8_t *cam_obj = (const uint8_t *)(uintptr_t)engine_load_u64(ctx + 0x00u);
+    const float radius = engine_load_f32(mgr + 0xb0u);
+    const float r2 = radius * radius;
+    float dist_sq = 0.0f;
+#if defined(__ARM_NEON)
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const float32x4_t w_one = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float32x4_t c = vld1q_f32(center);
+    const float32x4_t e = vld1q_f32(extent);
+    const uint32x4_t bmin_i = vandq_u32(vreinterpretq_u32_f32(vsubq_f32(c, e)), xyz_mask);
+    const uint32x4_t bmax_i = vandq_u32(vreinterpretq_u32_f32(vaddq_f32(c, e)), xyz_mask);
+    const float32x4_t bmin = vreinterpretq_f32_u32(vorrq_u32(bmin_i, vreinterpretq_u32_f32(w_one)));
+    const float32x4_t bmax = vreinterpretq_f32_u32(vorrq_u32(bmax_i, vreinterpretq_u32_f32(w_one)));
+    const uint32x4_t cam_raw = engine_load_u32x4(cam_obj + 0x80u);
+    const float32x4_t cam = vreinterpretq_f32_u32(
+        vorrq_u32(vandq_u32(cam_raw, xyz_mask), vreinterpretq_u32_f32(w_one)));
+    const float32x4_t d_lo = vsubq_f32(cam, bmin);
+    const float32x4_t d_hi = vsubq_f32(cam, bmax);
+    const uint32x4_t m_lo = vcltq_f32(cam, bmin);
+    const uint32x4_t m_hi = vcltq_f32(bmax, cam);
+    const uint32x4_t lo_sel = vandq_u32(vreinterpretq_u32_f32(d_lo), m_lo);
+    const uint32x4_t hi_sel = vandq_u32(vreinterpretq_u32_f32(d_hi), m_hi);
+    const float32x4_t delta = vreinterpretq_f32_u32(vorrq_u32(hi_sel, vbicq_u32(lo_sel, m_hi)));
+    const float32x4_t sq = vmulq_f32(delta, delta);
+    float s[4];
+    vst1q_f32(s, sq);
+    dist_sq = (s[0] + s[1]) + s[2];
+#else
+    float cam_f[4];
+    memcpy(cam_f, cam_obj + 0x80u, 16u);
+    float s[3];
+    for (int k = 0; k < 3; ++k) {
+        const float bmin = center[k] - extent[k];
+        const float bmax = center[k] + extent[k];
+        const float d_lo = cam_f[k] - bmin;
+        const float d_hi = cam_f[k] - bmax;
+        const int is_lo = (cam_f[k] < bmin);
+        const int is_hi = (bmax < cam_f[k]);
+        const float delta = is_hi ? d_hi : (is_lo ? d_lo : 0.0f);
+        s[k] = delta * delta;
+    }
+    dist_sq = (s[0] + s[1]) + s[2];
+#endif
+    return dist_sq > r2;
+}
+
+/* Exact equivalent of 0x2287920 (OcclusionNode::updateQueryState). */
+static void occ_update_query_state_depth(uint8_t *node, uint8_t *ctx, uint32_t depth) {
+    if (!node || !ctx || depth >= ENG_OCC_MAX_DEPTH) return;
+    uint8_t *mgr = (uint8_t *)(uintptr_t)engine_load_u64(node + 0x18u);
+    if (!mgr) return;
+
+    float center[4];
+    float extent[4];
+#if defined(__ARM_NEON)
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t a = engine_load_f32x4(node + 0x90u);
+    const float32x4_t b = engine_load_f32x4(node + 0xa0u);
+    const float32x4_t diff = vsubq_f32(b, a);
+    const float32x4_t rad_v = vreinterpretq_f32_u32(
+        vandq_u32(vreinterpretq_u32_f32(vmulq_f32(diff, half)), xyz_mask));
+    const float32x4_t rad_sq = vmulq_f32(rad_v, rad_v);
+    float rs[4];
+    vst1q_f32(rs, rad_sq);
+    engine_store_f32(node + 0xb0u, sqrtf((rs[0] + rs[1]) + (rs[2] + rs[3])));
+    const float32x4_t c = vmulq_f32(vaddq_f32(a, b), half);
+    vst1q_f32(center, c);
+    engine_store_f32x4(node + 0x60u, c);
+    const float32x4_t pad = vdupq_n_f32(engine_load_f32(mgr + 0xa0u));
+    const float scale = engine_load_f32(mgr + 0x9cu) * 0.5f;
+    const float32x4_t ext = vmulq_f32(vaddq_f32(diff, pad), vdupq_n_f32(scale));
+    vst1q_f32(extent, ext);
+    engine_store_f32x4(node + 0x70u, ext);
+#else
+    float a[4], b[4], diff[4], rs[4];
+    memcpy(a, node + 0x90u, 16u);
+    memcpy(b, node + 0xa0u, 16u);
+    const float pad = engine_load_f32(mgr + 0xa0u);
+    const float scale = engine_load_f32(mgr + 0x9cu) * 0.5f;
+    for (int k = 0; k < 4; ++k) {
+        diff[k] = b[k] - a[k];
+        const float rv = (k < 3) ? (diff[k] * 0.5f) : 0.0f;
+        rs[k] = rv * rv;
+        center[k] = (a[k] + b[k]) * 0.5f;
+        extent[k] = (diff[k] + pad) * scale;
+    }
+    engine_store_f32(node + 0xb0u, sqrtf((rs[0] + rs[1]) + (rs[2] + rs[3])));
+    memcpy(node + 0x60u, center, 16u);
+    memcpy(node + 0x70u, extent, 16u);
+#endif
+
+    const uint64_t base = g_engine_image_base;
+    const int32_t state = engine_load_i32(node + 0x88u);
+    switch (state) {
+    case 1: {
+        if (occ_aabb_outside_camera(center, extent, mgr, ctx)) {
+            uint8_t *query = (uint8_t *)(uintptr_t)engine_load_u64(node + 0x80u);
+            if (query != NULL && engine_load_i32(query + 0x18u) == 4) {
+                const uint64_t ts = engine_load_u64(query + 0x20u);
+                engine_store_i32(query + 0x18u, 0);
+                engine_store_u64(query + 0x20u, 0u);
+                const uint64_t thresh = (uint64_t)engine_load_u32(
+                    (const uint8_t *)(uintptr_t)(base + ENG_OCC_GLOBAL_TS_THRESH_OFFSET));
+                if (ts > thresh) {
+                    occ_mark_visible_recursive(node, 1);
+                    break;
+                }
+            }
+            occ_push_node(mgr + 0x320u, node);
+            break;
+        }
+        occ_mark_visible_recursive(node, 1);
+        break;
+    }
+    case 2:
+    case 6:
+        return;
+    case 3: {
+        const uint64_t beg = engine_load_u64(node + 0x28u);
+        const uint64_t end = engine_load_u64(node + 0x30u);
+        const int32_t n = (int32_t)((end - beg) >> 3);
+        const uint8_t *arr = (const uint8_t *)(uintptr_t)beg;
+        for (int32_t i = 0; i < n; ++i) {
+            const uint8_t *child = (const uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+            if (!child) continue;
+            const uint8_t *cmgr = (const uint8_t *)(uintptr_t)engine_load_u64(child + 0x18u);
+            if (!cmgr) continue;
+            if (engine_load_i32(child + 0x4cu) > engine_load_i32(cmgr + 0x178u) ||
+                engine_load_i32(child + 0x88u) > 2) {
+                engine_store_i32(node + 0x48u, 0);
+                goto recurse_children;
+            }
+        }
+        {
+            const int32_t old = engine_load_i32(node + 0x48u);
+            engine_store_i32(node + 0x48u, (int32_t)((uint32_t)old + 1u));
+            const int32_t s3_thresh = engine_load_i32(
+                (const uint8_t *)(uintptr_t)(base + ENG_OCC_GLOBAL_S3_THRESH_OFFSET));
+            if (old >= s3_thresh && occ_aabb_outside_camera(center, extent, mgr, ctx)) {
+                engine_store_i32(node + 0x48u, 0);
+                const uint8_t *query = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x80u);
+                int32_t next_state = 4;
+                if (query != NULL) {
+                    const int32_t qs = engine_load_i32(query + 0x18u);
+                    if (qs == 1 || qs == 2 || qs == 3) next_state = 7;
+                }
+                occ_push_node(mgr + 0x320u, node);
+                engine_store_i32(node + 0x88u, next_state);
+            }
+        }
+        break;
+    }
+    case 4:
+    case 5: {
+        const int mark_gc = (state != 4);
+        if (occ_aabb_outside_camera(center, extent, mgr, ctx)) {
+            uint8_t *query = (uint8_t *)(uintptr_t)engine_load_u64(node + 0x80u);
+            if (query != NULL && engine_load_i32(query + 0x18u) == 4) {
+                const uint64_t ts = engine_load_u64(query + 0x20u);
+                engine_store_i32(query + 0x18u, 0);
+                engine_store_u64(query + 0x20u, 0u);
+                const uint64_t thresh = (uint64_t)engine_load_u32(
+                    (const uint8_t *)(uintptr_t)(base + ENG_OCC_GLOBAL_TS_THRESH_OFFSET));
+                if (ts > thresh) {
+                    occ_mark_visible_recursive(node, mark_gc);
+                    break;
+                }
+                occ_push_node(mgr + 0x320u, node);
+                engine_store_i32(node + 0x88u, 1);
+                if (engine_load_i32(node + 0x8cu) == 1 && mgr[0x176u] != 0u) {
+                    const int32_t frame_off = engine_load_i32(
+                        (const uint8_t *)(uintptr_t)(base + ENG_OCC_GLOBAL_FRAME_OFFSET));
+                    const int32_t target = (int32_t)((uint32_t)engine_load_i32(mgr + 0x178u) +
+                                                     (uint32_t)frame_off);
+                    const int32_t cur = engine_load_i32(node + 0x4cu);
+                    engine_store_i32(node + 0x4cu, (cur >= target) ? cur : target);
+                }
+                const uint64_t beg = engine_load_u64(node + 0x28u);
+                const uint64_t end = engine_load_u64(node + 0x30u);
+                const int32_t n = (int32_t)((end - beg) >> 3);
+                for (int32_t i = 0; i < n; ++i) {
+                    const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x28u);
+                    uint8_t *child = (uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+                    occ_mark_children_invisible_core(child);
+                }
+                break;
+            }
+            occ_push_node(mgr + 0x320u, node);
+            break;
+        }
+        occ_mark_visible_recursive(node, mark_gc);
+        break;
+    }
+    case 7: {
+        if (!occ_aabb_outside_camera(center, extent, mgr, ctx)) {
+            occ_mark_visible_recursive(node, 1);
+            return;
+        }
+        const uint8_t *query = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x80u);
+        if (query == NULL) {
+            occ_push_node(mgr + 0x320u, node);
+            engine_store_i32(node + 0x88u, 5);
+            break;
+        }
+        const int32_t qs = engine_load_i32(query + 0x18u);
+        occ_push_node(mgr + 0x320u, node);
+        if (qs == 1 || qs == 2 || qs == 3) return;
+        engine_store_i32(node + 0x88u, 5);
+        break;
+    }
+    default:
+        return;
+    }
+
+recurse_children: {
+    const uint64_t beg = engine_load_u64(node + 0x28u);
+    const uint64_t end = engine_load_u64(node + 0x30u);
+    const int32_t n = (int32_t)((end - beg) >> 3);
+    for (int32_t i = 0; i < n; ++i) {
+        const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(node + 0x28u);
+        uint8_t *child = (uint8_t *)(uintptr_t)engine_load_u64(arr + (size_t)i * 8u);
+        occ_update_query_state_depth(child, ctx, depth + 1u);
+    }
+}
+}
+static void occ_update_query_state_core(uint8_t *node, uint8_t *ctx) {
+    occ_update_query_state_depth(node, ctx, 0u);
+}
+
+static ABI uint32_t native_frustum_test_plane(const void *frustum, const void *mask_ptr) {
+    atomic_fetch_add_explicit(&g_frustum_test_calls, 1u, memory_order_relaxed);
+    return frustum_test_plane_core((const uint8_t *)frustum, (const uint8_t *)mask_ptr);
+}
+
+static void native_frustum_test_plane_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    atomic_fetch_add_explicit(&g_frustum_test_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)frustum_test_plane_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                   (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_mat_apply_textures(void *mat, void *target) {
+    atomic_fetch_add_explicit(&g_mat_apply_tex_calls, 1u, memory_order_relaxed);
+    mat_apply_textures_core((uint8_t *)mat, (uint8_t *)target);
+}
+
+static void native_mat_apply_textures_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    atomic_fetch_add_explicit(&g_mat_apply_tex_calls, 1u, memory_order_relaxed);
+    mat_apply_textures_core((uint8_t *)(uintptr_t)regs->r[7],
+                            (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_update_const_buf(void *ctx, const void *stage_tbl, void *bind,
+                                        uint32_t a3, uint64_t a4, const void *src,
+                                        uint32_t a6, uint32_t a7) {
+    atomic_fetch_add_explicit(&g_update_cb_calls, 1u, memory_order_relaxed);
+    update_const_buf_core((uint8_t *)ctx, (const uint8_t *)stage_tbl, (uint8_t *)bind,
+                          a3, a4, src, a6, a7, 0u);
+}
+
+static void native_update_const_buf_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    atomic_fetch_add_explicit(&g_update_cb_calls, 1u, memory_order_relaxed);
+    update_const_buf_core((uint8_t *)(uintptr_t)regs->r[7],
+                          (const uint8_t *)(uintptr_t)regs->r[6],
+                          (uint8_t *)(uintptr_t)regs->r[2],
+                          (uint32_t)regs->r[1],
+                          regs->r[8],
+                          (const void *)(uintptr_t)regs->r[9],
+                          0u, 0u, regs->r[4]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_occ_mark_invis(void *node) {
+    atomic_fetch_add_explicit(&g_occ_mark_invis_calls, 1u, memory_order_relaxed);
+    occ_mark_children_invisible_core((uint8_t *)node);
+}
+
+static void native_occ_mark_invis_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    atomic_fetch_add_explicit(&g_occ_mark_invis_calls, 1u, memory_order_relaxed);
+    occ_mark_children_invisible_core((uint8_t *)(uintptr_t)regs->r[7]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_occ_update_query_state(void *node, void *ctx) {
+    atomic_fetch_add_explicit(&g_occ_update_calls, 1u, memory_order_relaxed);
+    occ_update_query_state_core((uint8_t *)node, (uint8_t *)ctx);
+}
+
+static void native_occ_update_query_state_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call();
+    atomic_fetch_add_explicit(&g_occ_update_calls, 1u, memory_order_relaxed);
+    occ_update_query_state_core((uint8_t *)(uintptr_t)regs->r[7],
+                                (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static int engine_verify_hash(uint64_t image_base, uint32_t offset, uint32_t size,
+                              uint64_t expected_hash) {
+    const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
+    return engine_fnv1a_64(code, size) == expected_hash;
+}
+
 static int engine_install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                               uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
-    const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
-    if (engine_fnv1a_64(code, size) != expected_hash) return 0;
+    if (!engine_verify_hash(image_base, offset, size, expected_hash)) return 0;
     bbcpu_set_native(image_base + offset, native_fn);
     bbcpu_set_native_rc(image_base + offset, rc_fn);
     bbcpu_recomp_exclude(image_base + offset, size);
@@ -553,6 +1226,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_UPLOAD_CONST_FNV1A,
                                       (const void *)native_upload_constants,
                                       native_upload_constants_rc);
+    g_has_upload_const = uc;
     const int yf = engine_install_one(image_base, ENG_YEBIS_FACTOR_OFFSET, ENG_YEBIS_FACTOR_SIZE,
                                       ENG_YEBIS_FACTOR_FNV1A,
                                       (const void *)native_yebis_factor,
@@ -562,15 +1236,64 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_YEBIS_WRAP_FNV1A,
                                       (const void *)native_yebis_wrap,
                                       native_yebis_wrap_rc);
+    const int ft = engine_install_one(image_base, ENG_FRUSTUM_TEST_OFFSET, ENG_FRUSTUM_TEST_SIZE,
+                                      ENG_FRUSTUM_TEST_FNV1A,
+                                      (const void *)native_frustum_test_plane,
+                                      native_frustum_test_plane_rc);
+    const int mat_helper_ok = engine_verify_hash(image_base, ENG_MAT_APPLY_TEX_ONE_OFFSET,
+                                                 ENG_MAT_APPLY_TEX_ONE_SIZE,
+                                                 ENG_MAT_APPLY_TEX_ONE_FNV1A);
+    const int mt = mat_helper_ok
+        ? engine_install_one(image_base, ENG_MAT_APPLY_TEX_OFFSET, ENG_MAT_APPLY_TEX_SIZE,
+                             ENG_MAT_APPLY_TEX_FNV1A,
+                             (const void *)native_mat_apply_textures,
+                             native_mat_apply_textures_rc)
+        : 0;
+    const int cb = engine_install_one(image_base, ENG_UPDATE_CB_OFFSET, ENG_UPDATE_CB_SIZE,
+                                      ENG_UPDATE_CB_FNV1A,
+                                      (const void *)native_update_const_buf,
+                                      native_update_const_buf_rc);
+    const int omi = engine_install_one(image_base, ENG_OCC_MARK_INVIS_OFFSET,
+                                       ENG_OCC_MARK_INVIS_SIZE, ENG_OCC_MARK_INVIS_FNV1A,
+                                       (const void *)native_occ_mark_invis,
+                                       native_occ_mark_invis_rc);
+    const int occ_helpers_ok =
+        omi &&
+        engine_verify_hash(image_base, ENG_OCC_MARK_VIS_OFFSET, ENG_OCC_MARK_VIS_SIZE,
+                           ENG_OCC_MARK_VIS_FNV1A) &&
+        engine_verify_hash(image_base, ENG_OCC_MARK_STATE6_OFFSET, ENG_OCC_MARK_STATE6_SIZE,
+                           ENG_OCC_MARK_STATE6_FNV1A) &&
+        engine_verify_hash(image_base, ENG_OCC_PUSH_BACK_OFFSET, ENG_OCC_PUSH_BACK_SIZE,
+                           ENG_OCC_PUSH_BACK_FNV1A);
+    const int oup = occ_helpers_ok
+        ? engine_install_one(image_base, ENG_OCC_UPDATE_OFFSET, ENG_OCC_UPDATE_SIZE,
+                             ENG_OCC_UPDATE_FNV1A,
+                             (const void *)native_occ_update_query_state,
+                             native_occ_update_query_state_rc)
+        : 0;
 
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
     if (!yf) printf("Engine native: unexpected yebisFactor (0xbdbe90), left to the game\n");
-    if (uc || yw || yf) {
+    if (!ft) printf("Engine native: unexpected frustumTestPlane (0xe4a6b0), left to the game\n");
+    if (!mt) {
+        printf("Engine native: unexpected matApplyTextures (0xeddff0%s), left to the game\n",
+               mat_helper_ok ? "" : "/helper 0xedfb60");
+    }
+    if (!cb) printf("Engine native: unexpected updateConstBuf (0x2168a20), left to the game\n");
+    if (!omi) printf("Engine native: unexpected occMarkChildrenInvis (0x2288250), left to the game\n");
+    if (!oup) {
+        printf("Engine native: unexpected occUpdateQueryState (0x2287920%s), left to the game\n",
+               occ_helpers_ok ? "" : "/helper");
+    }
+    const int total = uc + yw + yf + ft + mt + cb + omi + oup;
+    if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 3 kernels enabled "
-               "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d; 0x1d6f9d0 left to recomp)\n",
-               uc + yw + yf, uc, yw, yf);
+        printf("Engine native: %d of 8 kernels enabled "
+               "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
+               "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
+               "occUpdateQueryState=%d; 0x1d6f9d0 left to recomp)\n",
+               total, uc, yw, yf, ft, mt, cb, omi, oup);
     }
 }
 
@@ -579,14 +1302,27 @@ void runtime_engine_native_report(void) {
     const uint64_t uc = atomic_load_explicit(&g_upload_const_calls, memory_order_relaxed);
     const uint64_t yw = atomic_load_explicit(&g_yebis_wrap_calls, memory_order_relaxed);
     const uint64_t yf = atomic_load_explicit(&g_yebis_factor_calls, memory_order_relaxed);
-    printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu\n",
-           (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf);
+    const uint64_t ft = atomic_load_explicit(&g_frustum_test_calls, memory_order_relaxed);
+    const uint64_t mt = atomic_load_explicit(&g_mat_apply_tex_calls, memory_order_relaxed);
+    const uint64_t cb = atomic_load_explicit(&g_update_cb_calls, memory_order_relaxed);
+    const uint64_t omi = atomic_load_explicit(&g_occ_mark_invis_calls, memory_order_relaxed);
+    const uint64_t oup = atomic_load_explicit(&g_occ_update_calls, memory_order_relaxed);
+    printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
+           "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
+           "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu\n",
+           (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
+           (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
+           (unsigned long long)omi, (unsigned long long)oup);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
 void runtime_engine_native_set_test_base(uint64_t image_base, int has_yebis_factor) {
     g_engine_image_base = image_base;
     g_has_yebis_factor = has_yebis_factor;
+}
+
+void runtime_engine_native_set_test_upload_const(int has_upload_const) {
+    g_has_upload_const = has_upload_const;
 }
 
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
@@ -598,15 +1334,25 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[3] = {
+    const struct Entry entries[8] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
          (const void *)native_yebis_wrap, native_yebis_wrap_rc},
         {ENG_YEBIS_FACTOR_OFFSET, ENG_YEBIS_FACTOR_SIZE,
          (const void *)native_yebis_factor, native_yebis_factor_rc},
+        {ENG_FRUSTUM_TEST_OFFSET, ENG_FRUSTUM_TEST_SIZE,
+         (const void *)native_frustum_test_plane, native_frustum_test_plane_rc},
+        {ENG_MAT_APPLY_TEX_OFFSET, ENG_MAT_APPLY_TEX_SIZE,
+         (const void *)native_mat_apply_textures, native_mat_apply_textures_rc},
+        {ENG_UPDATE_CB_OFFSET, ENG_UPDATE_CB_SIZE,
+         (const void *)native_update_const_buf, native_update_const_buf_rc},
+        {ENG_OCC_MARK_INVIS_OFFSET, ENG_OCC_MARK_INVIS_SIZE,
+         (const void *)native_occ_mark_invis, native_occ_mark_invis_rc},
+        {ENG_OCC_UPDATE_OFFSET, ENG_OCC_UPDATE_SIZE,
+         (const void *)native_occ_update_query_state, native_occ_update_query_state_rc},
     };
-    const int n = max_count < 3 ? max_count : 3;
+    const int n = max_count < 8 ? max_count : 8;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

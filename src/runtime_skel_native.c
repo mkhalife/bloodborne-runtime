@@ -326,7 +326,7 @@ static uint32_t get_bone_matrices_core(const uint8_t *skel, uint8_t *out,
         } else if (obj40) {
             const uint64_t vtbl = skel_load_u64((const uint8_t *)(uintptr_t)obj40);
             const uint64_t fn = skel_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x30));
-            bb_guest_call3((const void *)(uintptr_t)fn, obj40, (uint64_t)(uintptr_t)out, idx);
+            bb_guest_call_abi3((const void *)(uintptr_t)fn, obj40, (uint64_t)(uintptr_t)out, idx);
         }
         out += 48u;
     }
@@ -400,8 +400,8 @@ static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
     _Alignas(16) uint8_t world_mat[64];
     const uint64_t vtbl40 = skel_load_u64((const uint8_t *)(uintptr_t)obj40);
     const uint64_t fn_get_world = skel_load_u64((const uint8_t *)(uintptr_t)(vtbl40 + 0x28));
-    if ((int32_t)bb_guest_call3((const void *)(uintptr_t)fn_get_world, obj40,
-                                (uint64_t)(uintptr_t)world_mat, 0) == 0) {
+    if ((int32_t)bb_guest_call_abi3((const void *)(uintptr_t)fn_get_world, obj40,
+                                    (uint64_t)(uintptr_t)world_mat, 0) == 0) {
         return 0;
     }
 
@@ -417,8 +417,8 @@ static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
         fn_get_bones == g_skel_image_base + GET_BONE_MATRICES_OFFSET) {
         n = get_bone_matrices_core((const uint8_t *)(uintptr_t)obj60, out, count, first);
     } else {
-        n = (uint32_t)bb_guest_call4((const void *)(uintptr_t)fn_get_bones, obj60,
-                                     (uint64_t)(uintptr_t)out, count, first);
+        n = (uint32_t)bb_guest_call_abi4((const void *)(uintptr_t)fn_get_bones, obj60,
+                                         (uint64_t)(uintptr_t)out, count, first);
     }
     if (n == 0) return 0;
 

@@ -27,7 +27,7 @@ enum {
 static uint64_t image;
 static uint64_t game(uint64_t offset, int count, uint64_t a, uint64_t b) {
     const uint64_t args[3] = {a, b, 0};
-    return bbcpu_call((uintptr_t)(image + offset), count, args);
+    return bbcpu_call_abi((uintptr_t)(image + offset), count, args);
 }
 static uint64_t self_id(void) {
     static __thread uint64_t id;
