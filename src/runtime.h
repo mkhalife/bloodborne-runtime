@@ -21,6 +21,8 @@ typedef void (ABI *GuestCallback)(void);
 /* Calls guest function fn with up to 6 integer/pointer arguments: through bbcpu when guest code
  * is translated (docs/ARM64_NATIVE.md), else directly. Host functions are called directly. */
 uint64_t runtime_guest_call(const void *fn, int count, const uint64_t *args);
+uint64_t runtime_guest_call_abi(const void *fn, int count, const uint64_t *args);
+void runtime_guest_memcpy(void *dst, const void *src, size_t size);
 void runtime_start(uint64_t capabilities);
 uintptr_t runtime_resolve(const char *name, int is_data);
 /* A host version of an import the loader would bind to a linked module's export at `native`

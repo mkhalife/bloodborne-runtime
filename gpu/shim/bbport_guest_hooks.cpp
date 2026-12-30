@@ -526,8 +526,12 @@ void __attribute__((sysv_abi)) GxQueryEndHook(u64, const Core::GuestRegisterSnap
 // From deadinside28/bloodborne_pc 0.7 (0fc2921, gpu/shim/bbport_engine_fixes.cpp), which took them
 // from SrShadowy's fork (extra/core/engine_fixes); its light-grid setting is not taken.
 namespace {
-/// vcvttss2si rcx, xmm0: the frame's play time in ms (xmm0 = dt * 1000), added to the save's play
-/// time (GameDataMan + 0x94) right after.
+/// Entry of the frame play-time update function (default hook target keeps the function
+/// eligible for ahead-of-time recompilation).
+constexpr u64 PlayTimeEntry = 0x193ac10;
+constexpr std::array<u8, 6> PlayTimeEntryCode = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+constexpr std::uint32_t PlayTimeMaxMs = 0xd693a018u;
+/// vcvttss2si rcx, xmm0: legacy mid-function hook (BB_FIX_PLAY_TIME=mid), where xmm0 = dt * 1000.
 constexpr u64 PlayTimeConvert = 0x19419de;
 constexpr std::array<u8, 5> PlayTimeConvertCode = {0xc4, 0xe1, 0xfa, 0x2c, 0xc8};
 /// Havok's 96-byte hit collector push_back (rdi = the array, rsi = the hit).
@@ -538,6 +542,61 @@ constexpr u64 CharaStep = 0x1c43ee0;
 constexpr std::array<u8, 6> CharaStepEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 constexpr u64 GameDataMan = 0x553b130;
 std::atomic<u64> hits_dropped{0}, chara_ids_cleared{0};
+
+// Entry-level play-time carry: compares monotonic wall time delta with the game's integer ms
+// advance in GameDataMan + 0x94 and adds accumulated sub-millisecond remainder back cleanly.
+void __attribute__((sysv_abi)) PlayTimeEntryHook(u64, const Core::GuestRegisterSnapshot*) {
+    static bool initialized = false;
+    static std::uint32_t prev_game = 0;
+    static u64 prev_wall_ns = 0;
+    static double carry_ms = 0.0;
+
+    u64 manager = 0;
+    std::memcpy(&manager, reinterpret_cast<const void*>(ImageBase + GameDataMan), sizeof(manager));
+    if (manager < 0x100000000ull) {
+        initialized = false;
+        carry_ms = 0.0;
+        return;
+    }
+
+    auto* field = reinterpret_cast<u8*>(manager + 0x94);
+    std::uint32_t game_ms = 0;
+    std::memcpy(&game_ms, field, sizeof(game_ms));
+
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const u64 wall_ns = static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+
+    if (!initialized || wall_ns <= prev_wall_ns || game_ms < prev_game) {
+        initialized = true;
+        prev_game = game_ms;
+        prev_wall_ns = wall_ns;
+        carry_ms = 0.0;
+        return;
+    }
+
+    const std::uint32_t delta_game = game_ms - prev_game;
+    const double dt_wall_ms = double(wall_ns - prev_wall_ns) / 1000000.0;
+    prev_wall_ns = wall_ns;
+
+    if (delta_game > 0 && delta_game <= 100 && dt_wall_ms > double(delta_game) &&
+        dt_wall_ms < double(delta_game) + 2.0) {
+        const double frac = dt_wall_ms - double(delta_game);
+        carry_ms += (frac < 0.999) ? frac : 0.999;
+        const std::uint32_t add_ms = static_cast<std::uint32_t>(carry_ms);
+        if (add_ms > 0) {
+            carry_ms -= double(add_ms);
+            if (game_ms < PlayTimeMaxMs) {
+                const std::uint32_t room = PlayTimeMaxMs - game_ms;
+                game_ms += (add_ms < room) ? add_ms : room;
+                std::memcpy(field, &game_ms, sizeof(game_ms));
+            }
+        }
+    } else {
+        carry_ms = 0.0;
+    }
+    prev_game = game_ms;
+}
 
 // The game truncates each frame's milliseconds: at 60 FPS (16.67 ms) a frame counted 16 ms and the
 // play time ran 4 % slow, more the higher the frame rate. The fraction is carried to the next frame
@@ -627,7 +686,19 @@ void InstallEngineFixes() {
         return Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + offset), code, offset, hook)
                    ? "on" : "not installed (other code there)";
     };
-    const char* play = install("BB_FIX_PLAY_TIME", PlayTimeConvert, PlayTimeConvertCode, PlayTimeHook);
+    const char* play = "off";
+    const char* play_env = std::getenv("BB_FIX_PLAY_TIME");
+    if (!play_env || play_env[0] != '0') {
+        if (play_env && std::strcmp(play_env, "mid") == 0) {
+            play = Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + PlayTimeConvert),
+                                              PlayTimeConvertCode, PlayTimeConvert, PlayTimeHook)
+                       ? "on (mid)" : "not installed (other code there)";
+        } else {
+            play = Core::InstallGuestCodeHook(reinterpret_cast<void*>(ImageBase + PlayTimeEntry),
+                                              PlayTimeEntryCode, PlayTimeEntry, PlayTimeEntryHook)
+                       ? "on" : "not installed (other code there)";
+        }
+    }
     const char* hits = install("BB_FIX_HIT_COLLECTOR", HitPushBack, HitPushBackEntry, HitPushBackHook);
     const char* chara = install("BB_FIX_CHARA_ID", CharaStep, CharaStepEntry, CharaStepHook);
     std::printf("Engine fixes (bbport 0.7): high frame rate play time %s, hit collector cap %s, save "

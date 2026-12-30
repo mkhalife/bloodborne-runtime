@@ -216,6 +216,43 @@ static void fast_slow_stress(void) {
     }
     atomic_store_explicit(&ctx.stop,1,memory_order_release);
     for (int i=0;i<3;++i) assert(pthread_join(h[i],NULL)==0);
+
+    /* 8-thread producer/consumer contention storm (4 producers + 4 consumers). */
+    enum { STORM_PRODS = 4, STORM_CONS = 4 };
+    uint32_t storm_id=0;
+    assert(create(&storm_id,"storm",1,0,32,NULL)==0);
+    RaceCtx sctx;
+    atomic_init(&sctx.id,storm_id);
+    atomic_init(&sctx.stop,0);
+    atomic_init(&sctx.completed,0);
+    pthread_t prods[STORM_PRODS], cons[STORM_CONS];
+    for (int i=0;i<STORM_CONS;++i) assert(pthread_create(&cons[i],NULL,fast_slow_waiter,&sctx)==0);
+    for (int i=0;i<STORM_PRODS;++i) assert(pthread_create(&prods[i],NULL,fast_slow_signaler,&sctx)==0);
+    for (int i=0;i<STORM_PRODS;++i) assert(pthread_join(prods[i],NULL)==0);
+    for (int i=0;i<STORM_CONS;++i) assert(pthread_join(cons[i],NULL)==0);
+    assert(atomic_load(&sctx.completed)==STORM_CONS);
+    assert((uint32_t)poll_sem(storm_id,1)==0x80020010);
+    assert(delete_sem(storm_id)==0);
+
+    /* 8-thread storm racing with sem_cancel and sem_delete. */
+    atomic_store(&ctx.id,0);
+    atomic_store(&ctx.stop,0);
+    pthread_t storm_h[8];
+    for (int i=0;i<8;++i) assert(pthread_create(&storm_h[i],NULL,race_hammer,&ctx)==0);
+    for (int round=0;round<24;++round) {
+        uint32_t rid=0;
+        assert(create(&rid,"storm_race",1,0,4,NULL)==0);
+        atomic_store_explicit(&ctx.id,rid,memory_order_release);
+        const struct timespec nap={0,400000};
+        nanosleep(&nap,NULL);
+        int32_t woken=0;
+        assert(cancel_sem(rid,2,&woken)==0);
+        nanosleep(&nap,NULL);
+        atomic_store_explicit(&ctx.id,0,memory_order_release);
+        assert(delete_sem(rid)==0);
+    }
+    atomic_store_explicit(&ctx.stop,1,memory_order_release);
+    for (int i=0;i<8;++i) assert(pthread_join(storm_h[i],NULL)==0);
 }
 int main(int argc,char **argv) {
     setup();

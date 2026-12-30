@@ -30,7 +30,6 @@ typedef struct TlsMutexPool {
     unsigned count[MUTEX_KIND_COUNT];
 } TlsMutexPool;
 static _Atomic size_t created, locks, unlocks;
-static _Atomic uint64_t next_thread_tag = 1;
 static pthread_once_t mutex_attr_once = PTHREAD_ONCE_INIT;
 static _Atomic int mutex_attrs_ready;
 static pthread_mutexattr_t attr_errorcheck, attr_recursive, attr_normal;
@@ -38,16 +37,10 @@ static pthread_key_t mutex_pool_key;
 static int fast_normal_mutex;
 static int mutex_stats_enabled;
 static int pthread_probe_enabled;
-static _Thread_local uint64_t tls_thread_tag;
 static _Thread_local TlsMutexPool *tls_pool;
 static _Thread_local bool tls_pool_exiting;
 static inline uint64_t current_thread_tag(void) {
-    uint64_t t = tls_thread_tag;
-    if (__builtin_expect(!t, 0)) {
-        t = atomic_fetch_add_explicit(&next_thread_tag, 1, memory_order_relaxed);
-        tls_thread_tag = t;
-    }
-    return t;
+    return (uint64_t)(uintptr_t)pthread_self();
 }
 static void mutex_pool_dtor(void *p) {
     tls_pool_exiting = true;

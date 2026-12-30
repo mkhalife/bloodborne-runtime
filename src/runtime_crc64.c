@@ -68,7 +68,7 @@ static ABI uint64_t native_crc64_update(uint64_t *crc_ptr, const uint8_t *data, 
 
 static void native_crc64_update_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = native_crc64_update((uint64_t *)(uintptr_t)regs->r[7],
                                      (const uint8_t *)(uintptr_t)regs->r[6], (size_t)regs->r[2]);
     uint64_t ret = 0;

@@ -37,7 +37,18 @@ typedef struct { uint64_t stack_canary; int32_t need_libc_internal; } ImportedDa
 static ImportedData *imported_data;
 static _Atomic size_t memory_calls;
 static _Thread_local size_t memory_calls_local;
+static _Atomic int mem_stats_enabled = -1;
+static inline int is_mem_stats_enabled(void) {
+    int v = atomic_load_explicit(&mem_stats_enabled, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *env = getenv("BB_MEM_STATS");
+        v = (env && env[0] == '1') ? 1 : 0;
+        atomic_store_explicit(&mem_stats_enabled, v, memory_order_relaxed);
+    }
+    return v;
+}
 static inline void count_memory_call(void) {
+    if (__builtin_expect(!is_mem_stats_enabled(), 1)) return;
     if (++memory_calls_local >= 4096) {
         atomic_fetch_add_explicit(&memory_calls, memory_calls_local, memory_order_relaxed);
         memory_calls_local = 0;
@@ -95,6 +106,9 @@ void runtime_start(uint64_t flags) {
     capabilities = flags;
     const char *watch = getenv("BB_JIT_WATCH");
     memory_watch = watch && *watch;
+    const char *ms = getenv("BB_MEM_STATS");
+    atomic_store_explicit(&mem_stats_enabled, (ms && ms[0] == '1') ? 1 : 0,
+                          memory_order_relaxed);
     if (!(flags & 1)) return;
     static ImportedData host_data;
     imported_data = runtime_low_map(sizeof(ImportedData), PROT_READ | PROT_WRITE);
@@ -161,6 +175,22 @@ uint64_t runtime_guest_call(const void *fn, int count, const uint64_t *args) {
     for (int i = 0; i < count && i < 6; ++i) a[i] = args[i];
     typedef uint64_t (ABI *Function)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     return ((Function)fn)(a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+uint64_t runtime_guest_call_abi(const void *fn, int count, const uint64_t *args) {
+    if (bbcpu_enabled() && bbcpu_is_guest((uintptr_t)fn))
+        return bbcpu_call_abi((uintptr_t)fn, count, args);
+    uint64_t a[6] = {0};
+    for (int i = 0; i < count && i < 6; ++i) a[i] = args[i];
+    typedef uint64_t (ABI *Function)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    return ((Function)fn)(a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+void runtime_guest_memcpy(void *dst, const void *src, size_t size) {
+    if (!dst || !src || !size) return;
+    count_memory_call();
+    runtime_memory_prepare_cpu_write((uintptr_t)dst, size);
+    memcpy(dst, src, size);
+    if (memory_watch) bbcpu_watch_write((uintptr_t)dst, size);
+    runtime_memory_note_cpu_write((uintptr_t)dst, size);
 }
 static ABI int guest_atexit(GuestCallback callback) {
     if (!callback) return -1;

@@ -444,7 +444,7 @@ static ABI uint64_t native_adler32(uint64_t adler, const uint8_t *buf, uint32_t 
 
 static void native_adler32_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_adler32_calls, 1u, memory_order_relaxed);
     regs->r[0] = adler32_core(regs->r[7], (const uint8_t *)(uintptr_t)regs->r[6],
                               (uint32_t)regs->r[2]);
@@ -458,7 +458,7 @@ static ABI void native_inflate_fast(void *strm, uint32_t start) {
 
 static void native_inflate_fast_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_inflate_fast_calls, 1u, memory_order_relaxed);
     inflate_fast_core((uint8_t *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6]);
     regs->rip = zlib_pop_ret_rc(regs);

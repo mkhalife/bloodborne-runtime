@@ -55,7 +55,7 @@ static ABI void *native_memcpy_entry(void *dst, const void *src, uint64_t size) 
 
 static void native_memcpy_blocks_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     native_memcpy_blocks((void *)(uintptr_t)regs->r[7], (const void *)(uintptr_t)regs->r[6],
                          regs->r[2]);
     uint64_t ret = 0;
@@ -66,7 +66,7 @@ static void native_memcpy_blocks_rc(BbCpu *cpu) {
 
 static void native_memcpy_entry_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     void *dst = (void *)(uintptr_t)regs->r[7];
     native_memcpy_blocks(dst, (const void *)(uintptr_t)regs->r[6], regs->r[2]);
     regs->r[0] = (uint64_t)(uintptr_t)dst;

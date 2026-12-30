@@ -2193,7 +2193,7 @@ static ABI void native_fmod_dc54a0(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc54a0_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc54a0_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], fmod_cpu_read_xmm0_f32(cpu),
                      fmod_cpu_read_xmm1_f32(cpu));
@@ -2207,7 +2207,7 @@ static ABI void native_fmod_dc5560(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5560_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc5560_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], fmod_cpu_read_xmm0_f32(cpu),
                      fmod_cpu_read_xmm1_f32(cpu));
@@ -2221,7 +2221,7 @@ static ABI void native_fmod_dc5610(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5610_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc5610_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
                      (const float *)(uintptr_t)regs->r[8]);
@@ -2235,7 +2235,7 @@ static ABI void native_fmod_dc5750(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5750_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc5750_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
                      (const float *)(uintptr_t)regs->r[8]);
@@ -2249,7 +2249,7 @@ static ABI void native_fmod_dc5870(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5870_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc5870_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
                      (const float *)(uintptr_t)regs->r[8]);
@@ -2264,7 +2264,7 @@ static ABI void native_fmod_dc5990(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5990_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const float *const g11 =
         (const float *)(uintptr_t)fmod_load_u64((const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
     fmod_dc5990_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
@@ -2281,7 +2281,7 @@ static ABI void native_fmod_dc5af0(const float *in, float *out, uint32_t count,
 
 static void native_fmod_dc5af0_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     fmod_dc5af0_core((const float *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
                      (uint32_t)regs->r[2], (const float *)(uintptr_t)regs->r[1],
                      (const float *)(uintptr_t)regs->r[8]);
@@ -2295,7 +2295,7 @@ static ABI int32_t native_fmod_mix_ramp(void *self_ptr, float *out, const float 
 
 static void native_fmod_mix_ramp_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)fmod_mix_ramp_core(
         (void *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
         (const float *)(uintptr_t)regs->r[2], (int32_t)regs->r[1], (int32_t)regs->r[8],
@@ -2310,7 +2310,7 @@ static ABI int32_t native_fmod_mix_matrix(void *self_ptr, float *out, const floa
 
 static void native_fmod_mix_matrix_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)fmod_mix_matrix_core(
         (void *)(uintptr_t)regs->r[7], (float *)(uintptr_t)regs->r[6],
         (const float *)(uintptr_t)regs->r[2], (int32_t)regs->r[1], (int32_t)regs->r[8],
@@ -2325,7 +2325,7 @@ static ABI int32_t native_fmod_lowpass(void *self_ptr, const float *in, float *o
 
 static void native_fmod_lowpass_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)fmod_lowpass_core(
         (void *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
         (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1], (int32_t)regs->r[8]);
@@ -2339,7 +2339,7 @@ static ABI int32_t native_fmod_echo(void *self_ptr, const float *in, float *out,
 
 static void native_fmod_echo_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)fmod_echo_core(
         (void *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
         (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1], (int32_t)regs->r[8]);

@@ -292,7 +292,7 @@ static inline void skel_qs_to_mat3x4(const uint8_t *qs, uint8_t *out) {
 #endif
 }
 
-static uint32_t get_bone_matrices_core(const uint8_t *skel, uint8_t *out,
+static uint32_t get_bone_matrices_core(BbCpu *cpu, const uint8_t *skel, uint8_t *out,
                                        uint32_t count, uint32_t first) {
     const uint64_t obj40_holder = skel_load_u64(skel + 0x40);
     const uint64_t obj40 = obj40_holder ? skel_load_u64((const uint8_t *)(uintptr_t)obj40_holder) : 0;
@@ -326,7 +326,8 @@ static uint32_t get_bone_matrices_core(const uint8_t *skel, uint8_t *out,
         } else if (obj40) {
             const uint64_t vtbl = skel_load_u64((const uint8_t *)(uintptr_t)obj40);
             const uint64_t fn = skel_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x30));
-            bb_guest_call_abi3((const void *)(uintptr_t)fn, obj40, (uint64_t)(uintptr_t)out, idx);
+            const uint64_t args[3] = {obj40, (uint64_t)(uintptr_t)out, idx};
+            bbcpu_call_abi_cpu(cpu, (uintptr_t)fn, 3, args);
         }
         out += 48u;
     }
@@ -390,7 +391,7 @@ static void transform_matrices_world(uint8_t *out, uint32_t n, const uint8_t *wo
 #endif
 }
 
-static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
+static int get_world_bone_matrices_core(BbCpu *cpu, const uint8_t *skel, uint8_t *out,
                                         uint32_t count, uint32_t first) {
     const uint64_t obj40_holder = skel_load_u64(skel + 0x40);
     if (!obj40_holder) return 0;
@@ -400,8 +401,8 @@ static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
     _Alignas(16) uint8_t world_mat[64];
     const uint64_t vtbl40 = skel_load_u64((const uint8_t *)(uintptr_t)obj40);
     const uint64_t fn_get_world = skel_load_u64((const uint8_t *)(uintptr_t)(vtbl40 + 0x28));
-    if ((int32_t)bb_guest_call_abi3((const void *)(uintptr_t)fn_get_world, obj40,
-                                    (uint64_t)(uintptr_t)world_mat, 0) == 0) {
+    const uint64_t world_args[3] = {obj40, (uint64_t)(uintptr_t)world_mat, 0};
+    if ((int32_t)bbcpu_call_abi_cpu(cpu, (uintptr_t)fn_get_world, 3, world_args) == 0) {
         return 0;
     }
 
@@ -415,10 +416,10 @@ static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
     uint32_t n = 0;
     if (g_has_get_bone_matrices && g_skel_image_base &&
         fn_get_bones == g_skel_image_base + GET_BONE_MATRICES_OFFSET) {
-        n = get_bone_matrices_core((const uint8_t *)(uintptr_t)obj60, out, count, first);
+        n = get_bone_matrices_core(cpu, (const uint8_t *)(uintptr_t)obj60, out, count, first);
     } else {
-        n = (uint32_t)bb_guest_call_abi4((const void *)(uintptr_t)fn_get_bones, obj60,
-                                         (uint64_t)(uintptr_t)out, count, first);
+        const uint64_t bone_args[4] = {obj60, (uint64_t)(uintptr_t)out, count, first};
+        n = (uint32_t)bbcpu_call_abi_cpu(cpu, (uintptr_t)fn_get_bones, 4, bone_args);
     }
     if (n == 0) return 0;
 
@@ -428,13 +429,13 @@ static int get_world_bone_matrices_core(const uint8_t *skel, uint8_t *out,
 
 static ABI uint32_t native_get_bone_matrices(const void *skel, void *out,
                                              uint32_t count, uint32_t first) {
-    return get_bone_matrices_core((const uint8_t *)skel, (uint8_t *)out, count, first);
+    return get_bone_matrices_core(NULL, (const uint8_t *)skel, (uint8_t *)out, count, first);
 }
 
 static void native_get_bone_matrices_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
-    const uint32_t n = get_bone_matrices_core((const uint8_t *)(uintptr_t)regs->r[7],
+    bbcpu_note_native_call_cpu(cpu);
+    const uint32_t n = get_bone_matrices_core(cpu, (const uint8_t *)(uintptr_t)regs->r[7],
                                               (uint8_t *)(uintptr_t)regs->r[6],
                                               (uint32_t)regs->r[2],
                                               (uint32_t)regs->r[1]);
@@ -444,13 +445,13 @@ static void native_get_bone_matrices_rc(BbCpu *cpu) {
 
 static ABI int native_get_world_bone_matrices(const void *skel, void *out,
                                               uint32_t count, uint32_t first) {
-    return get_world_bone_matrices_core((const uint8_t *)skel, (uint8_t *)out, count, first);
+    return get_world_bone_matrices_core(NULL, (const uint8_t *)skel, (uint8_t *)out, count, first);
 }
 
 static void native_get_world_bone_matrices_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
-    const int n = get_world_bone_matrices_core((const uint8_t *)(uintptr_t)regs->r[7],
+    bbcpu_note_native_call_cpu(cpu);
+    const int n = get_world_bone_matrices_core(cpu, (const uint8_t *)(uintptr_t)regs->r[7],
                                                (uint8_t *)(uintptr_t)regs->r[6],
                                                (uint32_t)regs->r[2],
                                                (uint32_t)regs->r[1]);

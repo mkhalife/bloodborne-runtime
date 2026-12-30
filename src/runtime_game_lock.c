@@ -73,14 +73,14 @@ static inline uint64_t pop_ret(BbGuestRegs *regs) {
 
 static void game_lock_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)game_lock(regs->r[7]);
     regs->rip = pop_ret(regs);
 }
 
 static void game_unlock_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->r[0] = (uint64_t)(uint32_t)game_unlock(regs->r[7]);
     regs->rip = pop_ret(regs);
 }

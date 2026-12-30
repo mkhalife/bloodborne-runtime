@@ -146,7 +146,7 @@ static ABI void native_prefetch_into_l2_nop(void *cmdbuf, uint64_t gpu_addr, uin
 
 static void native_prefetch_into_l2_nop_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     regs->rip = pop_ret_rc(regs);
 }
 
@@ -179,7 +179,7 @@ static ABI void native_draw_index_auto(void *cmdbuf, uint32_t index_count) {
 
 static void native_draw_index_auto_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
     draw_index_auto_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6], hook,
@@ -216,7 +216,7 @@ static ABI void native_draw_index(void *cmdbuf, uint32_t index_count, uint64_t i
 
 static void native_draw_index_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
     draw_index_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6], regs->r[2], hook,
@@ -253,7 +253,7 @@ static ABI void native_draw_index_offset(void *cmdbuf, uint32_t index_offset, ui
 
 static void native_draw_index_offset_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     RuntimeGnmDrawHook hook = __atomic_load_n(&g_draw_hook, __ATOMIC_ACQUIRE);
     draw_index_offset_impl((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6],
@@ -308,7 +308,7 @@ static ABI void native_surface_copy_buffer(void *cmdbuf, uint64_t dst, uint32_t 
 
 static void native_surface_copy_buffer_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     native_surface_copy_buffer((void *)(uintptr_t)regs->r[7], regs->r[6], (uint32_t)regs->r[2],
                                regs->r[1], (uint32_t)regs->r[8], regs->r[9]);
@@ -328,7 +328,7 @@ static ABI void native_surface_copy_buffers(void *cmdbuf, uint32_t dst_mem_type,
 
 static void native_surface_copy_buffers_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     native_surface_copy_buffers((void *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6],
                                 (uint32_t)regs->r[2],
@@ -350,7 +350,7 @@ static ABI void native_surface_copy_buffer_by_compute(void *ctx, const void *dst
 
 static void native_surface_copy_buffer_by_compute_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     native_surface_copy_buffer_by_compute((void *)(uintptr_t)regs->r[7],
                                           (const void *)(uintptr_t)regs->r[6],
@@ -425,7 +425,7 @@ static ABI void native_surface_fill_buffer(void *ctx, const void *dst_buf, uint6
 
 static void native_surface_fill_buffer_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     native_surface_fill_buffer((void *)(uintptr_t)regs->r[7],
                                (const void *)(uintptr_t)regs->r[6], regs->r[2], regs->r[1],

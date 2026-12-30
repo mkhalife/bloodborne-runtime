@@ -313,7 +313,7 @@ if (BUILD_TESTING)
     set(BB_TESTS "")
 
     # The tests that run the runtime's services link them as the game does.
-    foreach(test runtime sema online)
+    foreach(test runtime sema rwlock online)
         add_executable(${test}-test EXCLUDE_FROM_ALL tests/test_${test}.c ${BB_RUNTIME_SOURCES}
                        src/platform.c)
         target_link_libraries(${test}-test PRIVATE bb-runtime)
@@ -445,7 +445,7 @@ if (BUILD_TESTING)
     if (APPLE AND BB_SANITIZE)
         # The runtime maps the guest's address space at fixed addresses and sets up its module TLS;
         # under the sanitizers (which keep the address space for themselves) that cannot be done.
-        set_tests_properties(runtime-test sema-test file-mods-test PROPERTIES DISABLED TRUE)
+        set_tests_properties(runtime-test sema-test rwlock-test file-mods-test PROPERTIES DISABLED TRUE)
     endif()
 
     # The loader test builds a guest image with 4 KiB pages; macOS has 16 KiB ones.
