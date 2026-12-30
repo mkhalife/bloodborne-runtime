@@ -46,6 +46,7 @@ GetMTLBuffer get_mtl_buffer;
 Stats stats;
 
 id<MTLBuffer> null_buffer;
+u64 null_buffer_length = 0;
 id<MTLTexture> null_texture;
 id<MTLSamplerState> null_sampler;
 
@@ -74,6 +75,10 @@ std::vector<id<MTLBuffer>> address_buffers;
 /// Device-address buffers >= kDeclaredMinBytes (declared on encoders when fenced ordering is off;
 /// all buffers stay resident in the queue's residency set).
 std::vector<id<MTLBuffer>> declared_buffers;
+/// Per-MTLBuffer refcounts for suballocated MoltenVK buffers (multiple VkBuffers may share one
+/// backing MTLBuffer; guarded by maps_mutex, updated in lock order registered_mutex -> maps_mutex).
+std::unordered_map<const void*, u32> address_refcounts;
+std::unordered_map<const void*, u32> declared_refcounts;
 std::shared_ptr<const std::vector<id<MTLResource>>> declared_snapshot;
 id<MTLResidencySet> residency;
 std::atomic<u32> address_generation{0};
@@ -111,12 +116,19 @@ GetMTLBuffer FindGetMTLBuffer() {
 struct RegisteredBuffer {
     id<MTLBuffer> buffer;
     u64 offset{};
+    u64 length{};
+    bool has_address{};      ///< DeviceAddressTaken recorded for this VkBuffer
+    bool address_declared{}; ///< counted in declared_refcounts while not retiring/gone
+    bool retiring{};         ///< BufferRetiring called; skip future DeviceAddressTaken/declares
 };
 
-/// Unretained lookup result: the owning VkBuffer stays alive past active GPU ticks.
+/// Lookup result: unretained on the registered fast path (the owning VkBuffer stays alive past
+/// active GPU ticks); `fallback` holds a strong owner only when resolved directly from MoltenVK.
 struct BufferRef {
     __unsafe_unretained id<MTLBuffer> buffer{};
     u64 offset{};
+    u64 length{};
+    id<MTLBuffer> fallback{};
 };
 
 /// The MTLBuffer behind a VkBuffer and where the VkBuffer starts in it (MoltenVK suballocates
@@ -132,6 +144,7 @@ RegisteredBuffer ResolveFromDriver(VkBuffer buffer) {
         return ref;
     }
     ref.buffer = mtl;
+    ref.length = mtl.length;
     if (get_address && mtl.gpuAddress) {
         VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         info.buffer = buffer;
@@ -160,23 +173,25 @@ BufferRef ResolveBuffer(VkBuffer buffer) {
         VkBuffer key{};
         __unsafe_unretained id<MTLBuffer> mtl{};
         u64 offset{};
+        u64 length{};
         u64 gen{~0ull};
     };
     thread_local std::array<Entry, 16> cache{};
     const u64 generation = registered_generation.load(std::memory_order_acquire);
     Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(buffer), 60)];
     if (slot.key == buffer && slot.gen == generation) {
-        return {slot.mtl, slot.offset};
+        return {slot.mtl, slot.offset, slot.length};
     }
     {
         std::shared_lock lock{registered_mutex};
         if (auto it = registered.find(buffer); it != registered.end()) {
-            slot = {buffer, it->second.buffer, it->second.offset, generation};
-            return {it->second.buffer, it->second.offset};
+            slot = {buffer, it->second.buffer, it->second.offset, it->second.length, generation};
+            return {it->second.buffer, it->second.offset, it->second.length};
         }
     }
-    const RegisteredBuffer ref = ResolveFromDriver(buffer);
-    return {(__bridge id<MTLBuffer>)(__bridge void*)ref.buffer, ref.offset};
+    RegisteredBuffer ref = ResolveFromDriver(buffer);
+    __unsafe_unretained id<MTLBuffer> raw = ref.buffer;
+    return {raw, ref.offset, ref.length, std::move(ref.buffer)};
 }
 
 id<MTLTexture> ExportTexture(VkImage image, VkImageView view) {
@@ -225,16 +240,29 @@ void* TextureOfView(VkImageView view) {
         __unsafe_unretained id<MTLTexture> val{};
         u64 gen{~0ull};
     };
-    thread_local std::array<Entry, 512> cache{};
+    // 2-way set-associative (256 sets x 2 ways = 512 entries): avoids direct-mapped thrashing
+    // into views_mutex when two views alias the same slot.
+    struct Set {
+        Entry ways[2]{};
+        u8 next_victim{};
+    };
+    thread_local std::array<Set, 256> cache{};
     const u64 gen = views_generation.load(std::memory_order_acquire);
-    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 55)];
-    if (slot.key == view && slot.gen == gen) {
-        return (__bridge void*)slot.val;
+    Set& set = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 56)];
+    if (set.ways[0].key == view && set.ways[0].gen == gen) {
+        set.next_victim = 1;
+        return (__bridge void*)set.ways[0].val;
     }
+    if (set.ways[1].key == view && set.ways[1].gen == gen) {
+        set.next_victim = 0;
+        return (__bridge void*)set.ways[1].val;
+    }
+    Entry& victim = set.ways[set.next_victim & 1];
     {
         std::shared_lock lock{views_mutex};
         if (auto it = views.find(view); it != views.end()) {
-            slot = {view, it->second, gen};
+            victim = {view, it->second, gen};
+            set.next_victim ^= 1;
             return (__bridge void*)it->second;
         }
     }
@@ -245,7 +273,8 @@ void* TextureOfView(VkImageView view) {
         if (!inserted) {
             return (__bridge void*)it->second;
         }
-        slot = {view, texture, gen};
+        victim = {view, texture, gen};
+        set.next_victim ^= 1;
         return (__bridge void*)it->second;
     }
     return nullptr;
@@ -714,7 +743,11 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
         return;
     }
     using Kind = Metal::ShaderBinding::Kind;
-    std::array<u32, Metal::kMaxBuffers> sizes{};
+    const bool need_sizes = shader->buffer_size_buffer != ~0u;
+    std::array<u32, Metal::kMaxBuffers> sizes;
+    if (__builtin_expect(need_sizes, 0)) {
+        sizes.fill(0);
+    }
     for (const auto& b : shader->bindings) {
         if (b.kind == Kind::PushConstants) {
             continue;
@@ -730,10 +763,10 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
                     bound && bound->buffer ? bound->buffer : null_buffer;
                 const u64 off = bound && bound->buffer ? bound->offset : 0;
                 SetBuffer(o, stage, buf, off, slot);
-                if (slot < sizes.size()) {
+                if (__builtin_expect(need_sizes && slot < sizes.size(), 0)) {
                     sizes[slot] = bound && bound->buffer
                                       ? u32(std::min<u64>(bound->size, 0xffffffffu))
-                                      : u32(null_buffer.length);
+                                      : u32(null_buffer_length);
                 }
                 break;
             }
@@ -821,7 +854,7 @@ bool PrepareDraw(Owned& o) {
         ++stats.skipped_discard;
         return false;
     }
-    id<MTLRenderCommandEncoder> enc = o.render;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = o.render;
     auto& c = o.cache;
     if (c.pipeline != p.state) {
         c.pipeline = p.state;
@@ -1134,6 +1167,7 @@ void Init(VkDevice dev, id<MTLCommandQueue> q, PFN_vkExportMetalObjectsEXT expor
                     "bound\n");
     }
     null_buffer = [device newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
+    null_buffer_length = 65536;
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                            width:1
@@ -1493,7 +1527,7 @@ void BufferMade(VkBuffer buffer) {
 
 void MetalBufferMade(VkBuffer buffer, id<MTLBuffer> mtl) {
     std::unique_lock lock{registered_mutex};
-    registered[buffer] = {mtl, 0};
+    registered[buffer] = {mtl, 0, mtl ? mtl.length : 0};
     registered_generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -1502,70 +1536,176 @@ u64 BufferAddress(VkBuffer buffer) {
     return ref.buffer ? ref.buffer.gpuAddress + ref.offset : 0;
 }
 
-void BufferGone(VkBuffer buffer) {
-    id<MTLBuffer> gone = nil;
-    {
-        std::unique_lock lock{registered_mutex};
-        if (const auto it = registered.find(buffer); it != registered.end()) {
-            gone = it->second.buffer;
-            registered.erase(it);
-            registered_generation.fetch_add(1, std::memory_order_release);
-        }
+void BufferRetiring(VkBuffer buffer) {
+    // Lock order: registered_mutex -> maps_mutex (maps_mutex never acquires registered_mutex).
+    std::unique_lock reg_lock{registered_mutex};
+    const auto it = registered.find(buffer);
+    if (it == registered.end() || it->second.retiring) {
+        return;
     }
-    // A buffer reached by GPU address stays in these lists and in the residency set, which hold
-    // it: without this a destroyed buffer was kept alive, resident and counted by Metal for the
-    // rest of the process (the pool's regions, replaced as they merge, added 1.5-2 GB to
-    // currentAllocatedSize). It is destroyed once the GPU is past every use (callers' rule).
-    if (gone) {
-        std::scoped_lock lock{maps_mutex};
-        if (std::erase(address_buffers, gone)) {
-            std::erase(declared_buffers, gone);
-            if (residency) {
-                [residency removeAllocation:gone];
-                [residency commit];
+    it->second.retiring = true;
+    const bool drop_declared = it->second.address_declared;
+    it->second.address_declared = false;
+    id<MTLBuffer> retiring = it->second.buffer;
+    if (!drop_declared || !retiring) {
+        return;
+    }
+    const void* key = (__bridge const void*)retiring;
+    std::scoped_lock lock{maps_mutex};
+    if (const auto rc = declared_refcounts.find(key); rc != declared_refcounts.end()) {
+        if (--rc->second == 0) {
+            declared_refcounts.erase(rc);
+            if (std::erase(declared_buffers, retiring)) {
+                PublishDeclaredSnapshotLocked();
+                address_generation.fetch_add(1, std::memory_order_release);
             }
-            PublishDeclaredSnapshotLocked();
-            address_generation.fetch_add(1, std::memory_order_release);
         }
     }
 }
 
-void DeviceAddressTaken(VkBuffer buffer) {
-    const BufferRef ref = ResolveBuffer(buffer);
-    if (!ref.buffer) {
+void BufferGone(VkBuffer buffer) {
+    // Lock order: registered_mutex -> maps_mutex.
+    std::unique_lock reg_lock{registered_mutex};
+    const auto it = registered.find(buffer);
+    if (it == registered.end()) {
         return;
     }
+    id<MTLBuffer> gone = it->second.buffer;
+    const bool drop_address = it->second.has_address;
+    const bool drop_declared = it->second.address_declared;
+    registered.erase(it);
+    registered_generation.fetch_add(1, std::memory_order_release);
+    // A buffer reached by GPU address stays in these lists and in the residency set, which hold
+    // it: without this a destroyed buffer was kept alive, resident and counted by Metal for the
+    // rest of the process (the pool's regions, replaced as they merge, added 1.5-2 GB to
+    // currentAllocatedSize). Refcounts protect MoltenVK suballocated backing buffers shared with
+    // other live VkBuffers.
+    if (!gone || (!drop_address && !drop_declared)) {
+        return;
+    }
+    const void* key = (__bridge const void*)gone;
     std::scoped_lock lock{maps_mutex};
-    if (std::find(address_buffers.begin(), address_buffers.end(), ref.buffer) ==
-        address_buffers.end()) {
-        address_buffers.push_back(ref.buffer);
-        // Keep >= 16 MiB device-address buffers in declared_buffers for the !Fenced() path.
-        // In Fenced() mode both render and compute encoders skip useResources: and rely on
-        // residency + global/per-update MTLFence ordering (which covers all buffer sizes).
-        if (ref.buffer.length >= kDeclaredMinBytes || !residency) {
-            declared_buffers.push_back(ref.buffer);
-        }
-        static const bool log_stats = std::getenv("BB_FRAME_STATS") != nullptr;
-        if (log_stats && (address_buffers.size() == 1 || address_buffers.size() % 8 == 0 ||
-                          declared_buffers.size() == 32)) {
-            size_t lt16 = 0, b16_64 = 0, ge64 = 0;
-            for (id<MTLBuffer> b : address_buffers) {
-                const NSUInteger len = b.length;
-                if (len < (16ull << 20)) {
-                    ++lt16;
-                } else if (len < (64ull << 20)) {
-                    ++b16_64;
-                } else {
-                    ++ge64;
+    bool snapshot_dirty = false;
+    if (drop_declared) {
+        if (const auto rc = declared_refcounts.find(key); rc != declared_refcounts.end()) {
+            if (--rc->second == 0) {
+                declared_refcounts.erase(rc);
+                if (std::erase(declared_buffers, gone)) {
+                    snapshot_dirty = true;
                 }
             }
-            std::printf("Metal frame: device-address buffers total=%zu declared=%zu "
-                        "(<16M=%zu, 16-64M=%zu, >=64M=%zu, fenced=%d)\n",
-                        address_buffers.size(), declared_buffers.size(), lt16, b16_64, ge64,
-                        Fenced() ? 1 : 0);
+        }
+    }
+    if (drop_address) {
+        if (const auto rc = address_refcounts.find(key); rc != address_refcounts.end()) {
+            if (--rc->second == 0) {
+                address_refcounts.erase(rc);
+                if (std::erase(address_buffers, gone)) {
+                    if (residency) {
+                        [residency removeAllocation:gone];
+                        [residency commit];
+                    }
+                    snapshot_dirty = true;
+                }
+            }
+        }
+    }
+    if (snapshot_dirty) {
+        PublishDeclaredSnapshotLocked();
+        address_generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void DeviceAddressTaken(VkBuffer buffer) {
+    // Lock order: registered_mutex -> maps_mutex (prevents races with BufferRetiring/BufferGone).
+    std::unique_lock reg_lock{registered_mutex};
+    id<MTLBuffer> mtl = nil;
+    bool is_registered = false;
+    if (const auto it = registered.find(buffer); it != registered.end()) {
+        if (it->second.retiring || it->second.has_address) {
+            return;
+        }
+        mtl = it->second.buffer;
+        if (!mtl) {
+            return;
+        }
+        it->second.has_address = true;
+        is_registered = true;
+        if (mtl.length >= kDeclaredMinBytes || !residency) {
+            it->second.address_declared = true;
+        }
+    }
+    if (is_registered) {
+        const bool want_declared = mtl.length >= kDeclaredMinBytes || !residency;
+        const void* key = (__bridge const void*)mtl;
+        std::scoped_lock lock{maps_mutex};
+        bool snapshot_dirty = false;
+        if (++address_refcounts[key] == 1 &&
+            std::find(address_buffers.begin(), address_buffers.end(), mtl) ==
+                address_buffers.end()) {
+            address_buffers.push_back(mtl);
+            if (residency) {
+                [residency addAllocation:mtl];
+                [residency commit];
+            }
+            snapshot_dirty = true;
+        }
+        if (want_declared && ++declared_refcounts[key] == 1 &&
+            std::find(declared_buffers.begin(), declared_buffers.end(), mtl) ==
+                declared_buffers.end()) {
+            declared_buffers.push_back(mtl);
+            snapshot_dirty = true;
+        }
+        if (snapshot_dirty) {
+            static const bool log_stats = std::getenv("BB_FRAME_STATS") != nullptr;
+            if (log_stats && (address_buffers.size() == 1 || address_buffers.size() % 8 == 0 ||
+                              declared_buffers.size() == 32)) {
+                size_t lt16 = 0, b16_64 = 0, ge64 = 0;
+                for (id<MTLBuffer> b : address_buffers) {
+                    const NSUInteger len = b.length;
+                    if (len < (16ull << 20)) {
+                        ++lt16;
+                    } else if (len < (64ull << 20)) {
+                        ++b16_64;
+                    } else {
+                        ++ge64;
+                    }
+                }
+                std::printf("Metal frame: device-address buffers total=%zu declared=%zu "
+                            "(<16M=%zu, 16-64M=%zu, >=64M=%zu, fenced=%d)\n",
+                            address_buffers.size(), declared_buffers.size(), lt16, b16_64, ge64,
+                            Fenced() ? 1 : 0);
+            }
+            PublishDeclaredSnapshotLocked();
+            address_generation.fetch_add(1, std::memory_order_release);
+        }
+        return;
+    }
+    reg_lock.unlock();
+
+    BufferRef fallback_ref = ResolveBuffer(buffer);
+    mtl = fallback_ref.buffer;
+    if (!mtl) {
+        return;
+    }
+    const bool want_declared = mtl.length >= kDeclaredMinBytes || !residency;
+    const void* key = (__bridge const void*)mtl;
+    std::scoped_lock lock{maps_mutex};
+    if (std::find(address_buffers.begin(), address_buffers.end(), mtl) ==
+        address_buffers.end()) {
+        address_buffers.push_back(mtl);
+        // Unregistered buffer: never decremented by BufferGone; pin refcount > 0 so a sibling
+        // registered VkBuffer sharing this backing MTLBuffer cannot evict it prematurely.
+        ++address_refcounts[key];
+        if (want_declared) {
+            if (std::find(declared_buffers.begin(), declared_buffers.end(), mtl) ==
+                declared_buffers.end()) {
+                declared_buffers.push_back(mtl);
+            }
+            ++declared_refcounts[key];
         }
         if (residency) {
-            [residency addAllocation:ref.buffer];
+            [residency addAllocation:mtl];
             [residency commit];
         }
         PublishDeclaredSnapshotLocked();
@@ -1887,10 +2027,20 @@ void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
 void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
                         std::span<const DirectBinding> writes) {
     using VideoCore::Backend::BindingKind;
-    auto& bindings = point == VK_PIPELINE_BIND_POINT_COMPUTE ? o.compute_bindings
-                                                             : o.graphics_bindings;
-    o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
+    const bool is_compute = point == VK_PIPELINE_BIND_POINT_COMPUTE;
+    auto& bindings = is_compute ? o.compute_bindings : o.graphics_bindings;
+    u8 dirty_mask = is_compute ? 0x4u : 0x0u;
     for (const DirectBinding& db : writes) {
+        if (!is_compute && dirty_mask != 0x3u) {
+            if (db.key < BindingMap::kFastCount) {
+                dirty_mask |= 0x2u;
+            } else if (db.key >= BindingMap::kVertexBase &&
+                       db.key < BindingMap::kVertexBase + BindingMap::kFastCount) {
+                dirty_mask |= 0x1u;
+            } else {
+                dirty_mask = 0x3u;
+            }
+        }
         auto& elements = bindings[db.key].elements;
         if (elements.empty()) {
             elements.resize(1);
@@ -1906,7 +2056,7 @@ void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
             }
             b.offset = ref.offset + db.offset;
             b.size = db.range == VideoCore::Backend::WholeRange && ref.buffer
-                         ? ref.buffer.length - b.offset
+                         ? (b.offset < ref.length ? ref.length - b.offset : 0)
                          : db.range;
             if (b.texture) {
                 b.texture = nil;
@@ -1971,6 +2121,7 @@ void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
             break;
         }
     }
+    o.stage_bindings_dirty |= dirty_mask;
 }
 
 namespace {
@@ -1990,7 +2141,7 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
             }
             b.offset = ref.offset + info.offset;
             b.size = info.range == VK_WHOLE_SIZE && ref.buffer
-                         ? ref.buffer.length - b.offset
+                         ? (b.offset < ref.length ? ref.length - b.offset : 0)
                          : info.range;
             if (b.texture) {
                 b.texture = nil;

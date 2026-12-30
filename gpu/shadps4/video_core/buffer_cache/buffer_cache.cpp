@@ -63,6 +63,9 @@
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
 extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
 extern "C" int runtime_memory_pool_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
+extern "C" const uint64_t* runtime_memory_generation(void);
+extern "C" int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end,
+                                     int* mapped);
 extern "C" int runtime_memory_pool_view(void** base, uint64_t* size);
 
 /// The layer's memory module asks the runtime where direct memory is mapped.
@@ -167,15 +170,32 @@ struct GpuWriteTicks {
     };
     Table fine{FineShift};   ///< 64 KiB pages
     Table coarse{CoarseShift}; ///< 1 MiB pages (writes over FineLimit)
+    std::atomic<bool> has_coarse{false};
+    std::atomic<u64> max_tick{0}; ///< monotonically non-decreasing upper bound on all noted ticks
     std::mutex mutex;          ///< leaf creation
+    u64 MaxTick() const noexcept {
+        return max_tick.load(std::memory_order_acquire);
+    }
     void Note(u64 address, u64 size, u64 tick) {
-        if (size == 0 || (address + size - 1) >> AddressBits) {
+        if (size == 0 || address >= (1ull << AddressBits) ||
+            size > (1ull << AddressBits) - address) {
             return;
+        }
+        // Raise max_tick BEFORE publishing the leaf entry so any reader observing
+        // CompletedTick() >= MaxTick() is guaranteed no newer write is visible in the tables.
+        u64 cur_max = max_tick.load(std::memory_order_relaxed);
+        while (cur_max < tick &&
+               !max_tick.compare_exchange_weak(cur_max, tick, std::memory_order_release,
+                                               std::memory_order_relaxed)) {
         }
         if (UnifiedAccessProbeEnabled()) {
             UnifiedWriteHistory().Note(address, size, tick);
         }
-        auto& table = size <= FineLimit ? fine : coarse;
+        const bool use_coarse = size > FineLimit;
+        if (use_coarse && !has_coarse.load(std::memory_order_relaxed)) {
+            has_coarse.store(true, std::memory_order_release);
+        }
+        auto& table = use_coarse ? coarse : fine;
         for (u64 page = address >> table.shift; page <= (address + size - 1) >> table.shift;
              ++page) {
             std::atomic<u64>* leaf = table.Leaf(page);
@@ -195,12 +215,32 @@ struct GpuWriteTicks {
         if (size == 0 || (address + size - 1) >> AddressBits) {
             return 0;
         }
+        const u64 end_addr = address + size - 1;
         u64 newest = 0;
-        for (const Table* table : {&fine, &coarse}) {
-            const u64 last = (address + size - 1) >> table->shift;
-            for (u64 page = address >> table->shift; page <= last; ++page) {
-                if (const std::atomic<u64>* leaf = table->Leaf(page)) {
-                    newest = std::max(newest, leaf[page & LeafMask].load(std::memory_order_acquire));
+        {
+            const u64 first = address >> FineShift;
+            const u64 last = end_addr >> FineShift;
+            if (__builtin_expect(first == last, 1)) {
+                if (const std::atomic<u64>* leaf = fine.Leaf(first)) {
+                    newest = leaf[first & LeafMask].load(std::memory_order_acquire);
+                }
+            } else {
+                for (u64 page = first; page <= last; ++page) {
+                    if (const std::atomic<u64>* leaf = fine.Leaf(page)) {
+                        newest =
+                            std::max(newest, leaf[page & LeafMask].load(std::memory_order_acquire));
+                    } else {
+                        page |= LeafMask; // nothing written in this leaf
+                    }
+                }
+            }
+        }
+        if (__builtin_expect(has_coarse.load(std::memory_order_acquire), 0)) {
+            const u64 last = end_addr >> CoarseShift;
+            for (u64 page = address >> CoarseShift; page <= last; ++page) {
+                if (const std::atomic<u64>* leaf = coarse.Leaf(page)) {
+                    newest =
+                        std::max(newest, leaf[page & LeafMask].load(std::memory_order_acquire));
                 } else {
                     page |= LeafMask; // nothing written in this leaf
                 }
@@ -1268,21 +1308,29 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         NoteLayerMiss(device_addr, size, is_written);
     }
-    thread_local std::array<InPlaceMemo, 256> in_place_reads{};
-    const u64 memo_first = device_addr >> block_shift;
-    const u64 memo_last = (device_addr + size - 1) >> block_shift;
-    auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
+    struct InPlaceMemoTableHolder {
+        static std::array<InPlaceMemo, 256>& Get() {
+            thread_local std::array<InPlaceMemo, 256> table{};
+            return table;
+        }
+    };
     const bool memo_candidate = GuestInPlace() && !LayerMode() && !is_written &&
                                 !is_texel_buffer && !stats &&
                                 (size > STREAM_THRESHOLD || ConstantsInPlace());
-    if (memo_candidate && maintained_epoch != packet_epoch) {
-        Maintain(); // what EnsureResident does first: residency changes queued since
-    }
-    if (memo_candidate && read_memo.first == memo_first && read_memo.last == memo_last &&
-        read_memo.generation == ResidencyGeneration()) {
-        NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
-        BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
-        return {read_memo.arena, read_memo.arena->Offset(device_addr)};
+    if (memo_candidate) {
+        auto& in_place_reads = InPlaceMemoTableHolder::Get();
+        const u64 memo_first = device_addr >> block_shift;
+        const u64 memo_last = (device_addr + size - 1) >> block_shift;
+        auto& read_memo = in_place_reads[memo_first & (in_place_reads.size() - 1)];
+        if (maintained_epoch != packet_epoch) {
+            Maintain(); // what EnsureResident does first: residency changes queued since
+        }
+        if (read_memo.first == memo_first && read_memo.last == memo_last &&
+            read_memo.generation == ResidencyGeneration()) {
+            NoteUse(memo_first << block_shift, (memo_last - memo_first + 1) << block_shift);
+            BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
+            return {read_memo.arena, read_memo.arena->Offset(device_addr)};
+        }
     }
     if (GuestInPlace() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
                            IsRegionGpuModified(device_addr, size))) {
@@ -1327,7 +1375,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 }
             }
             if (memo_candidate) {
-                read_memo = {memo_first, memo_last, ResidencyGeneration(), arena};
+                auto& in_place_reads = InPlaceMemoTableHolder::Get();
+                const u64 memo_first = device_addr >> block_shift;
+                const u64 memo_last = (device_addr + size - 1) >> block_shift;
+                in_place_reads[memo_first & (in_place_reads.size() - 1)] = {
+                    memo_first, memo_last, ResidencyGeneration(), arena};
             }
             return {arena, arena->Offset(device_addr)};
         }
@@ -1364,7 +1416,39 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             }
         }
         const auto [data, offset] = stream_buffer.Map(size, device.GetCapabilities().uniform_min_alignment);
-        memory->CopySparseMemory(device_addr, data, size);
+        static const bool precise_readbacks =
+            EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise;
+        static const uint64_t* const gen_ptr = runtime_memory_generation();
+        bool copied = false;
+        if (!precise_readbacks) {
+            thread_local StreamRegionCache tls_stream_region_cache{};
+            const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!(gen & 1), 1)) {
+                auto& rc = tls_stream_region_cache;
+                if (__builtin_expect(rc.generation == gen && device_addr >= rc.start &&
+                                         device_addr < rc.end && size <= rc.end - device_addr,
+                                     1)) {
+                    std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                    copied = true;
+                } else {
+                    uintptr_t start = 0, end = 0;
+                    int mapped = 0;
+                    if (runtime_memory_region(device_addr, &start, &end, &mapped) && mapped) {
+                        const u64 post_gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+                        if (post_gen == gen) {
+                            rc = {post_gen, start, end};
+                            if (size <= end - device_addr) {
+                                std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                                copied = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!copied) {
+            memory->CopySparseMemory(device_addr, data, size);
+        }
         stream_buffer.Commit();
         TraceBinding(device_addr, size, false, 3);
         return {&stream_buffer, offset};
@@ -1548,7 +1632,8 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
-    if (memory_tracker->IsRegionGpuModified(addr, size)) {
+    if (__builtin_expect(tracker_has_gpu_writes.load(std::memory_order_acquire), 0) &&
+        memory_tracker->IsRegionGpuModified(addr, size)) {
         return true;
     }
     // bbport BB_GUEST_IN_PLACE: GPU writes are not tracked per page; one not done yet counts.
@@ -1564,17 +1649,22 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     }
     // UnifiedGuestMemory (Apple Silicon): the same, the GPU reads the game's memory itself.
     if (GuestInPlace() || UnifiedGuestMemory()) {
+        const u64 max_t = WriteTicks().MaxTick();
+        if (max_t == 0 || device.CompletedTick() >= max_t) {
+            return false;
+        }
         const u64 tick = WriteTicks().Newest(addr, size);
         if (tick == 0 || (device.CompletedTick() >= (tick))) {
             return false;
         }
         // Asking the driver is a system call, and the GPU command thread asks for thousands of
-        // constant bindings a frame: at most every ~250 us per thread (until then the write
-        // counts as not done, which only takes the slower, always correct path; the GPU signal
-        // thread refreshes the known tick on every fence anyway).
-        thread_local u64 last_refresh = 0;
-        if (const u64 now = __rdtsc(); now - last_refresh > 800000) {
-            last_refresh = now;
+        // constant bindings a frame: at most every ~250 us (until then the write counts as not
+        // done, which only takes the slower, always correct path; the GPU signal thread refreshes
+        // the known tick on every fence anyway).
+        const u64 now = __rdtsc();
+        const u64 prev = last_tick_refresh.load(std::memory_order_relaxed);
+        if (now - prev > 800000) {
+            last_tick_refresh.store(now, std::memory_order_relaxed);
             device.RefreshTicks();
         }
         return !(device.CompletedTick() >= (tick));
@@ -3280,6 +3370,9 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     boost::container::small_vector<Backend::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     const Buffer* src_buffer{};
+    if (is_written) {
+        tracker_has_gpu_writes.store(true, std::memory_order_release);
+    }
     memory_tracker->ForEachUploadRange(
         device_addr, size, is_written,
         [&](u64 addr, u64 size) {
@@ -4129,6 +4222,7 @@ void BufferCache::NoteWriteTick(VAddr address, u64 size) {
     if (UnifiedGuestMemory() && UnifiedCpuSyncEnabled() && size) {
         // The GPU already writes the imported pool. Reuse page-state transitions without
         // uploading CPU bytes: protect reads/writes until the binding's work completes.
+        tracker_has_gpu_writes.store(true, std::memory_order_release);
         memory_tracker->ForEachUploadRange(address, size, true, [](u64, u64) {}, [] {});
     }
 }

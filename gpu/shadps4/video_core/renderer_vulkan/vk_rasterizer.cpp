@@ -677,19 +677,21 @@ void Rasterizer::GpuWatchdog(u64 tick) {
 }
 
 inline const AmdGpu::Regs& Rasterizer::Regs() const {
-    return stage_regs ? *stage_regs : liverpool->regs;
+    return (__builtin_expect(!draw_pipe, 1) || !stage_regs) ? liverpool->regs : *stage_regs;
 }
 
 inline AmdGpu::CbDbExtent Rasterizer::CbExtent(u32 index) const {
-    return stage_regs ? pipe_cb_extent[index] : liverpool->last_cb_extent[index];
+    return (__builtin_expect(!draw_pipe, 1) || !stage_regs) ? liverpool->last_cb_extent[index]
+                                                            : pipe_cb_extent[index];
 }
 
 inline const AmdGpu::ComputeProgram& Rasterizer::CsRegs() const {
-    return stage_cs ? *stage_cs : liverpool->GetCsRegs();
+    return (__builtin_expect(!draw_pipe, 1) || !stage_cs) ? liverpool->GetCsRegs() : *stage_cs;
 }
 
 inline AmdGpu::CbDbExtent Rasterizer::DbExtent() const {
-    return stage_regs ? pipe_db_extent : liverpool->last_db_extent;
+    return (__builtin_expect(!draw_pipe, 1) || !stage_regs) ? liverpool->last_db_extent
+                                                            : pipe_db_extent;
 }
 
 namespace {
@@ -4499,6 +4501,20 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     return sig;
 }
 
+namespace {
+/// Fast inline mix for already-hashed 64-bit ImageDescHash values (avoids XXH3 call overhead
+/// in BindTexturesFromSet for 1..16 images).
+inline u64 HashTextureSetKey(const u64* hashes, u32 count, const Shader::Info* stage) noexcept {
+    u64 key = reinterpret_cast<u64>(stage) ^ (u64(count) * 0x9E3779B97F4A7C15ull);
+    for (u32 i = 0; i < count; ++i) {
+        key ^= hashes[i] + 0x9E3779B97F4A7C15ull + (key << 6) + (key >> 2);
+        key *= 0xFF51AFD7ED558CCDull;
+        key ^= key >> 32;
+    }
+    return key | 1ull; // 0 marks an empty slot
+}
+} // namespace
+
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Image* sharps,
                                      const u64* hashes, u32 first_image_idx, bool& barrier,
                                      TextureSet*& slot) {
@@ -4508,19 +4524,22 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     ASSERT(sharps && hashes && count > 0 && count <= TextureSet::MaxImages);
     const u64 generation = texture_cache.RegistryGeneration();
     const u64 scene_generation = scene_targets->Generation();
+    const size_t hash_bytes = count * sizeof(u64);
     TextureSet* set_ptr = last_texture_set;
     bool match = set_ptr && set_ptr->key != 0 && set_ptr->stage == &stage &&
                  set_ptr->count == count && set_ptr->generation == generation &&
                  set_ptr->scene_generation == scene_generation &&
-                 std::equal(set_ptr->hashes.begin(), set_ptr->hashes.begin() + count, hashes);
+                 std::memcmp(set_ptr->hashes.data(), hashes, hash_bytes) == 0;
     if (!match) {
-        u64 key = XXH3_64bits_withSeed(hashes, count * sizeof(u64), reinterpret_cast<u64>(&stage));
-        key |= 1; // 0 marks an empty slot
-        set_ptr = &texture_sets[key % texture_sets.size()];
+        const u64 key = HashTextureSetKey(hashes, count, &stage);
+        constexpr std::size_t kTextureSetSlots = std::tuple_size_v<decltype(texture_sets)>;
+        static_assert((kTextureSetSlots & (kTextureSetSlots - 1)) == 0,
+                      "texture_sets size must be a power of two");
+        set_ptr = &texture_sets[key & (kTextureSetSlots - 1)];
         match = set_ptr->key == key && set_ptr->stage == &stage && set_ptr->count == count &&
                 set_ptr->generation == generation &&
                 set_ptr->scene_generation == scene_generation &&
-                std::equal(set_ptr->hashes.begin(), set_ptr->hashes.begin() + count, hashes);
+                std::memcmp(set_ptr->hashes.data(), hashes, hash_bytes) == 0;
         if (!match) {
             ++texture_set_why[set_ptr->key != key ? 0 : set_ptr->generation != generation ? 1 : 3];
             ++texture_set_misses;
@@ -4531,17 +4550,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             set_ptr->validated_epoch = 0;
             set_ptr->validated_upscaler_state = 0;
             set_ptr->all_sampled_ready = false;
-            std::copy_n(hashes, count, set_ptr->hashes.begin());
+            std::memcpy(set_ptr->hashes.data(), hashes, hash_bytes);
             slot = set_ptr;
             return false;
         }
     }
     TextureSet& set = *set_ptr;
     slot = &set;
+    const bool prompts_active = prompts->Active();
+    const bool upscaler_on = upscaler->Enabled();
     const u64 state_epoch = texture_cache.ImageStateEpoch();
-    const u64 upscaler_state = upscaler->Enabled() ? upscaler->RedirectState() : 0;
+    const u64 upscaler_state = upscaler_on ? upscaler->RedirectState() : 0;
     if (set.validated_epoch == state_epoch && set.all_sampled_ready &&
-        set.validated_upscaler_state == upscaler_state && !prompts->Active()) {
+        set.validated_upscaler_state == upscaler_state && !prompts_active) {
         ++texture_set_hits;
         last_texture_set = &set;
         slot = nullptr;
@@ -4565,14 +4586,15 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     }
     // Every image still has the backing its view belongs to and needs no refresh.
     const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
-    bool can_cache_ready = !prompts->Active();
+    bool can_cache_ready = !prompts_active;
+    std::array<VideoCore::Image*, TextureSet::MaxImages> resolved_images{};
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
             continue;
         }
-        const auto& image = texture_cache.GetImage(entry.id);
-        if (prompts->Active() && (image.prompt_icon || image.prompt_atlas)) return false;
+        auto& image = texture_cache.GetImage(entry.id);
+        if (prompts_active && (image.prompt_icon || image.prompt_atlas)) return false;
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
         if (image.backing != entry.backing || image.binding.needs_rebind ||
@@ -4581,7 +4603,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,
                                                             entry.range.extent.levels)
                          : image.scene_proxy && proxies_on) ||
-            (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
+            (upscaler_on && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
             set.generation = ~0ull;
@@ -4592,6 +4614,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         if (entry.proxy || image.scene_proxy) {
             can_cache_ready = false;
         }
+        resolved_images[i] = &image;
     }
     ++texture_set_hits;
     last_texture_set = &set;
@@ -4607,7 +4630,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             continue;
         }
         texture_cache.MarkFound(entry.id);
-        auto& image = texture_cache.GetImage(entry.id);
+        auto& image = *resolved_images[i];
         image.binding.is_bound = 1u;
         bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;

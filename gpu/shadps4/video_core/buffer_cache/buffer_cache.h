@@ -517,6 +517,17 @@ private:
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     TextureCache& texture_cache;
+    /// bbport: thread-local region memo shape used by ObtainBuffer to skip sparse-map walks.
+    struct StreamRegionCache {
+        u64 generation = 1; // odd: invalid
+        uintptr_t start = 0;
+        uintptr_t end = 0;
+    };
+    /// Set true once any GPU-written range is recorded in memory_tracker (sound O(1) short-circuit).
+    std::atomic<bool> tracker_has_gpu_writes{false};
+    /// Shared rate-limiter for RefreshTicks() in IsRegionGpuModified (avoids _tlv_get_addr).
+    std::atomic<u64> last_tick_refresh{0};
+
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;

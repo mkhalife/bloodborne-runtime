@@ -66,6 +66,7 @@ void Own(void* command_buffer);
 /// keeps its MTLBuffer and offset, so binding it asks MoltenVK nothing (docs/RENDER_ADAPTER.md,
 /// M4). BufferGone: right before the VkBuffer is destroyed.
 void BufferMade(void* buffer);
+void BufferRetiring(void* buffer);
 void BufferGone(void* buffer);
 /// With the Metal frame (M4): a buffer only Metal has. Returns a placeholder VkBuffer for
 /// `buffer` (id<MTLBuffer>, at offset 0; the caller keeps its reference), registered with the

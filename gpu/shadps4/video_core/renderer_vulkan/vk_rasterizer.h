@@ -407,14 +407,15 @@ private:
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u64 validated_epoch = 0;  ///< TextureCache::ImageStateEpoch when all_sampled_ready held
         u64 validated_upscaler_state = 0; ///< TemporalUpscaler::RedirectState at validation
-        bool all_sampled_ready = false;
         u32 count = 0;
+        bool all_sampled_ready = false;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
         std::array<u32, MaxImages> cached_layout{};
     };
-    std::array<TextureSet, 32768> texture_sets{};
+    /// 8192 slots (~8 MiB vs 32 MiB) keeps lookup metadata cache-resident on Apple Silicon.
+    std::array<TextureSet, 8192> texture_sets{};
     TextureSet* last_texture_set = nullptr;
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;

@@ -41,11 +41,11 @@ namespace MetalFrame {
 
 /// One descriptor of a push descriptor set (by binding, then array element).
 struct Bound {
-    id<MTLBuffer> buffer;
+    id<MTLBuffer> buffer{};
     u64 offset{};
     u64 size{};
-    id<MTLTexture> texture;
-    id<MTLSamplerState> sampler;
+    id<MTLTexture> texture{};
+    id<MTLSamplerState> sampler{};
 };
 
 using BindingElements = boost::container::small_vector<Bound, 1>;
@@ -390,6 +390,10 @@ void ImageViewDestroyed(VkImageView view);
 void DeviceAddressTaken(VkBuffer buffer);
 /// The device's buffers (MetalLayer::BufferMade): their MTLBuffer and offset, looked up once.
 void BufferMade(VkBuffer buffer);
+/// Removes `buffer` from declared_buffers/declared_snapshot synchronously before deferred
+/// destruction so future command buffers never encode useResources: on a retiring buffer,
+/// while keeping it strongly retained in registered/address_buffers/residency until BufferGone.
+void BufferRetiring(VkBuffer buffer);
 void BufferGone(VkBuffer buffer);
 /// A buffer only Metal has (placeholder `buffer`, `mtl` at offset 0).
 void MetalBufferMade(VkBuffer buffer, id<MTLBuffer> mtl);

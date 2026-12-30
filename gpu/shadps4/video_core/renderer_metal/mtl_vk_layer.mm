@@ -1363,6 +1363,12 @@ void BufferMade(void* buffer) {
     }
 }
 
+void BufferRetiring(void* buffer) {
+    if (frame_enabled && buffer) {
+        MetalFrame::BufferRetiring(static_cast<VkBuffer>(buffer));
+    }
+}
+
 void BufferGone(void* buffer) {
     if (frame_enabled && buffer) {
         MetalFrame::BufferGone(static_cast<VkBuffer>(buffer));

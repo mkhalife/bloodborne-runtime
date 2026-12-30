@@ -5,6 +5,8 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -84,9 +86,101 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> frame [[t
 }
 )";
 
+constexpr const char* StrobeSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void strobe_grid(texture2d<float> frame [[texture(0)]],
+                        device float4* out [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    const uint w = frame.get_width();
+    const uint h = frame.get_height();
+    if (gid.x >= 8u || gid.y >= 8u || w == 0u || h == 0u) {
+        return;
+    }
+    const uint x0 = (gid.x * w) / 8u;
+    const uint x1 = ((gid.x + 1u) * w) / 8u;
+    const uint y0 = (gid.y * h) / 8u;
+    const uint y1 = ((gid.y + 1u) * h) / 8u;
+    const uint tw = max(1u, x1 - x0);
+    const uint th = max(1u, y1 - y0);
+    float sum_luma = 0.0f;
+    float max_luma = 0.0f;
+    uint good = 0u;
+    float bad = 0.0f;
+    for (uint sy = 0u; sy < 4u; ++sy) {
+        const uint py = min(h - 1u, y0 + ((sy * 2u + 1u) * th) / 8u);
+        for (uint sx = 0u; sx < 4u; ++sx) {
+            const uint px = min(w - 1u, x0 + ((sx * 2u + 1u) * tw) / 8u);
+            const float4 c = frame.read(uint2(px, py));
+            const float luma = dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+            const uint bits = as_type<uint>(luma);
+            const bool non_finite = (bits & 0x7f800000u) == 0x7f800000u;
+            if (non_finite || luma < -0.1f || luma > 10.0f) {
+                bad += 1.0f;
+            } else {
+                sum_luma += luma;
+                max_luma = max(max_luma, luma);
+                ++good;
+            }
+        }
+    }
+    const float mean_luma = good > 0u ? (sum_luma / float(good)) : 0.0f;
+    out[gid.y * 8u + gid.x] = float4(mean_luma, max_luma, bad, 0.0f);
+}
+)";
+
+bool StrobeDetectEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_STROBE_DETECT");
+        const bool on = env && env[0] == '1' && env[1] == '\0';
+        if (on) {
+            std::printf("Strobe detect: enabled (8x8 tile luma + NaN/Inf compute pass)\n");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+const char* StrobeDumpDir() {
+    static const std::string dir = []() -> std::string {
+        if (!StrobeDetectEnabled()) {
+            return {};
+        }
+        const char* env = std::getenv("BB_STROBE_DUMP_DIR");
+        if (env && env[0] != '\0') {
+            std::printf("Strobe detect: dump dir=%s\n", env);
+            return env;
+        }
+        return {};
+    }();
+    return dir.empty() ? nullptr : dir.c_str();
+}
+
+struct StrobeTracker {
+    std::mutex mutex;
+    bool has1 = false;
+    bool has2 = false;
+    float prev1_mean = 0.0f;
+    float prev2_mean = 0.0f;
+    std::array<float, 64> prev1_tile{};
+    std::array<float, 64> prev2_tile{};
+    u64 frames = 0;
+    u64 whole_hits = 0;
+    u64 tile_hits = 0;
+    u64 bad_hits = 0;
+    u64 logs = 0;
+    float max_frame_d = 0.0f;
+    float max_tile_d = 0.0f;
+    std::atomic<int> strobe_dump_remaining{0};
+    std::atomic<int> strobe_dump_events{0};
+    std::atomic<u64> strobe_dump_seq{0};
+};
+
 struct Passes {
     id<MTLLibrary> library;
     id<MTLSamplerState> sampler;
+    id<MTLComputePipelineState> strobe_pipeline;
+    StrobeTracker strobe;
     std::mutex mutex;
     std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> pipelines; ///< by pixel format
 };
@@ -99,6 +193,37 @@ Passes& GetPasses(id<MTLDevice> device) {
         if (!p->library) {
             std::printf("Metal present: the present shader did not compile: %s\n",
                         error.localizedDescription.UTF8String);
+        }
+        if (StrobeDetectEnabled()) {
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+#if defined(__IPHONE_18_0) || defined(__MAC_15_0)
+            if (@available(iOS 18.0, macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            }
+#else
+            opts.fastMathEnabled = NO;
+#endif
+            NSError* s_err = nil;
+            id<MTLLibrary> s_lib = [device newLibraryWithSource:@(StrobeSource)
+                                                        options:opts
+                                                          error:&s_err];
+            id<MTLFunction> fn = s_lib ? [s_lib newFunctionWithName:@"strobe_grid"] : nil;
+            if (fn) {
+                NSError* c_err = nil;
+                p->strobe_pipeline = [device newComputePipelineStateWithFunction:fn error:&c_err];
+                if (!p->strobe_pipeline) {
+                    std::printf("Strobe detect: compute pipeline failed: %s\n",
+                                c_err.localizedDescription.UTF8String);
+                }
+            } else {
+                std::printf("Strobe detect: shader compile failed: %s\n",
+                            s_err ? s_err.localizedDescription.UTF8String : "missing function");
+            }
         }
         MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
         sampler.minFilter = MTLSamplerMinMagFilterLinear;
@@ -233,12 +358,49 @@ bool Present(void* layer_ptr, PresentInfo info) {
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [encoder endEncoding];
+        id<MTLBuffer> strobe_buf = nil;
+        if (StrobeDetectEnabled() && passes.strobe_pipeline) {
+            strobe_buf = [device newBufferWithLength:64 * sizeof(float) * 4
+                                             options:MTLResourceStorageModeShared];
+            if (strobe_buf) {
+                id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+                comp.label = @"bbport strobe detect";
+                [comp setComputePipelineState:passes.strobe_pipeline];
+                [comp setTexture:frame atIndex:0];
+                [comp setBuffer:strobe_buf offset:0 atIndex:0];
+                [comp dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [comp endEncoding];
+            }
+        }
         if (info.overlay) {
             info.overlay((__bridge void*)cmd, (__bridge void*)target, u32(target.width),
                          u32(target.height));
         }
 
         id<MTLBuffer> dump;
+        if (info.dump_path.empty() && StrobeDumpDir() != nullptr &&
+            (target.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+             target.pixelFormat == MTLPixelFormatRGBA8Unorm)) {
+            int rem = passes.strobe.strobe_dump_remaining.load(std::memory_order_relaxed);
+            while (rem > 0) {
+                if (passes.strobe.strobe_dump_remaining.compare_exchange_weak(
+                        rem, rem - 1, std::memory_order_relaxed)) {
+                    const u64 seq =
+                        passes.strobe.strobe_dump_seq.fetch_add(1, std::memory_order_relaxed);
+                    char buf[1024];
+                    const int n =
+                        std::snprintf(buf, sizeof(buf), "%s/strobe_f%04llu_%lux%lu_bgra.raw",
+                                      StrobeDumpDir(), static_cast<unsigned long long>(seq),
+                                      static_cast<unsigned long>(target.width),
+                                      static_cast<unsigned long>(target.height));
+                    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+                        info.dump_path = buf;
+                    }
+                    break;
+                }
+            }
+        }
         if (!info.dump_path.empty()) {
             const NSUInteger w = target.width, h = target.height;
             dump = [device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
@@ -265,7 +427,97 @@ bool Present(void* layer_ptr, PresentInfo info) {
 #endif
         __block std::function<void()> on_done = std::move(info.done);
         __block std::string path = std::move(info.dump_path);
+        Passes* passes_ptr = &passes;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+          if (strobe_buf) {
+              const float* data = static_cast<const float*>(strobe_buf.contents);
+              std::array<float, 64> cur_tile{};
+              float cur_sum = 0.0f;
+              float bad_total = 0.0f;
+              for (u32 i = 0; i < 64u; ++i) {
+                  cur_tile[i] = data[i * 4u + 0u];
+                  cur_sum += cur_tile[i];
+                  bad_total += data[i * 4u + 2u];
+              }
+              const float cur_mean = cur_sum / 64.0f;
+              std::scoped_lock lock{passes_ptr->strobe.mutex};
+              auto& st = passes_ptr->strobe;
+              const u64 fnum = ++st.frames;
+              bool hit_whole = false;
+              bool hit_tile = false;
+              const bool hit_bad = bad_total > 0.0f;
+              u32 tiles_hit = 0;
+              u32 tiles_hit_hi = 0;
+              u32 max_tile_idx = 0;
+              float max_td = 0.0f;
+              float frame_d = 0.0f;
+              if (st.has1 && st.has2) {
+                  const float d1 = st.prev1_mean - st.prev2_mean;
+                  const float d2 = cur_mean - st.prev1_mean;
+                  frame_d = std::min(std::fabs(d1), std::fabs(d2));
+                  if (d1 * d2 < 0.0f && std::fabs(d1) >= 0.08f && std::fabs(d2) >= 0.06f) {
+                      hit_whole = true;
+                  }
+                  for (u32 i = 0; i < 64u; ++i) {
+                      const float td1 = st.prev1_tile[i] - st.prev2_tile[i];
+                      const float td2 = cur_tile[i] - st.prev1_tile[i];
+                      if (td1 * td2 < 0.0f) {
+                          const float mag = std::min(std::fabs(td1), std::fabs(td2));
+                          if (mag > max_td) {
+                              max_td = mag;
+                              max_tile_idx = i;
+                          }
+                          if (std::fabs(td1) >= 0.25f && std::fabs(td2) >= 0.20f) {
+                              ++tiles_hit_hi;
+                          }
+                          if (std::fabs(td1) >= 0.18f && std::fabs(td2) >= 0.14f) {
+                              ++tiles_hit;
+                          }
+                      }
+                  }
+                  if (tiles_hit_hi >= 1u || tiles_hit >= 3u) {
+                      hit_tile = true;
+                  }
+                  if (frame_d > st.max_frame_d) st.max_frame_d = frame_d;
+                  if (max_td > st.max_tile_d) st.max_tile_d = max_td;
+              }
+              if (hit_whole) ++st.whole_hits;
+              if (hit_tile) ++st.tile_hits;
+              if (hit_bad) ++st.bad_hits;
+              if ((hit_whole || hit_tile || hit_bad) && StrobeDumpDir() != nullptr &&
+                  st.strobe_dump_events.load(std::memory_order_relaxed) < 2 &&
+                  st.strobe_dump_events.fetch_add(1, std::memory_order_relaxed) < 2) {
+                  st.strobe_dump_remaining.fetch_add(4, std::memory_order_relaxed);
+              }
+              if ((hit_whole || hit_tile || hit_bad) && st.logs < 40u) {
+                  ++st.logs;
+                  const char* kind = hit_bad ? (hit_whole || hit_tile ? "bad+strobe" : "bad")
+                                             : (hit_whole && hit_tile ? "whole+tile"
+                                                                      : (hit_whole ? "whole" : "tile"));
+                  std::printf(
+                      "Strobe detect: frame=%llu kind=%s mean=%.3f->%.3f->%.3f "
+                      "max_tile=%u(%.3f->%.3f->%.3f) tiles_hit=%u bad=%.0f\n",
+                      static_cast<unsigned long long>(fnum), kind, st.prev2_mean, st.prev1_mean,
+                      cur_mean, max_tile_idx, st.prev2_tile[max_tile_idx],
+                      st.prev1_tile[max_tile_idx], cur_tile[max_tile_idx], tiles_hit, bad_total);
+              }
+              if (fnum % 120u == 0u) {
+                  std::printf(
+                      "Strobe summary: frames=%llu whole=%llu tile=%llu bad=%llu "
+                      "max_frame_d=%.3f max_tile_d=%.3f\n",
+                      static_cast<unsigned long long>(fnum),
+                      static_cast<unsigned long long>(st.whole_hits),
+                      static_cast<unsigned long long>(st.tile_hits),
+                      static_cast<unsigned long long>(st.bad_hits),
+                      st.max_frame_d, st.max_tile_d);
+              }
+              st.prev2_mean = st.prev1_mean;
+              st.prev1_mean = cur_mean;
+              st.prev2_tile = st.prev1_tile;
+              st.prev1_tile = cur_tile;
+              st.has2 = st.has1;
+              st.has1 = true;
+          }
           if (dump) {
               if (FILE* f = std::fopen(path.c_str(), "wb")) {
                   std::fwrite(dump.contents, 1, dump.length, f);

@@ -313,6 +313,9 @@ void BackendDevice::DestroyBuffer(Backend::BufferHandle buffer) {
         object = std::move(*entry);
         buffers.Erase(buffer);
     }
+#if BB_METAL_BACKEND
+    MetalLayer::BufferRetiring(static_cast<VkBuffer>(object.buffer));
+#endif
     DeferRelease([object = std::move(object)] {
 #if BB_METAL_BACKEND
         MetalLayer::BufferGone(static_cast<VkBuffer>(object.buffer));
