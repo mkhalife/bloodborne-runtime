@@ -6,6 +6,8 @@
  *   - 0x2575d60 (649 B):  "TtBuild Triangle Transforms" (mode 0: safe rsqrt)
  *   - 0x2575ff0 (640 B):  "TtBuild Triangle Transforms" (mode 2: rcp)
  *   - 0x2576270 (610 B):  "TtBuild Triangle Transforms" (mode 1/default: raw)
+ *   - 0x0b6bcb0 (307 B):  hkpConvexVerticesShape::findClosestVertex
+ *   - 0x0b489f0 (317 B):  hkpConvexVerticesShape::getAabb
  *
  * Links against runtime_havok_native.c compiled as strict C11 with mocked bbcpu registration
  * hooks, testing both ABI and _rc entrypoints plus real eboot.elf raw & patched FNV-1a hashes
@@ -30,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -82,6 +85,7 @@ void bbcpu_set_native(uint64_t address, const void *fn) { g_hooks[address].nativ
 void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) { g_hooks[address].rc_fn = fn; }
 void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl_size = size; }
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
+void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
 uint64_t bbcpu_tsc(void) { return g_mock_tsc++; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
 }
@@ -109,6 +113,12 @@ enum : uint64_t {
 
     OFF_TRI_RAW = 0x2576270u,
     SIZE_TRI_RAW = 0x262u,
+
+    OFF_CONVEX_CLOSEST = 0x0b6bcb0u,
+    SIZE_CONVEX_CLOSEST = 0x133u,
+
+    OFF_CONVEX_GET_AABB = 0x0b489f0u,
+    SIZE_CONVEX_GET_AABB = 0x13du,
 
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_MESH_DEFORM_BEGIN = 0x47b2f61u,
@@ -586,14 +596,20 @@ void test_eboot_hashes(const char *path) {
         std::memcpy(img.data() + s.vaddr, elf.data() + s.offset, n);
     }
 
-    // 1) Raw eboot.elf bytes must verify & register all 7 tested kernels.
-    setenv("BB_NATIVE_HAVOK", "1", 1);
+    // 0) Opt-out check (BB_NATIVE_HAVOK=0).
+    setenv("BB_NATIVE_HAVOK", "0", 1);
     g_hooks.clear();
     uint64_t base = reinterpret_cast<uint64_t>(img.data());
     runtime_havok_native_load(base);
+    assert(g_hooks.empty());
+
+    // 1) Raw eboot.elf bytes must verify & register all 9 tested kernels.
+    setenv("BB_NATIVE_HAVOK", "1", 1);
+    g_hooks.clear();
+    runtime_havok_native_load(base);
     const uint64_t kTested[] = {
         OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_SPLINE_VEC, OFF_SPLINE_ROT,
-        OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW,
+        OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW, OFF_CONVEX_CLOSEST, OFF_CONVEX_GET_AABB,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -606,6 +622,8 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_TRI_NORM].excl_size == SIZE_TRI_NORM);
     assert(g_hooks[base + OFF_TRI_RCP].excl_size == SIZE_TRI_RCP);
     assert(g_hooks[base + OFF_TRI_RAW].excl_size == SIZE_TRI_RAW);
+    assert(g_hooks[base + OFF_CONVEX_CLOSEST].excl_size == SIZE_CONVEX_CLOSEST);
+    assert(g_hooks[base + OFF_CONVEX_GET_AABB].excl_size == SIZE_CONVEX_GET_AABB);
 
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
@@ -634,7 +652,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf raw + patch_fs_loads + negative hash tests (7/7 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (9/9 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1098,6 +1116,197 @@ void test_spline_sample_vec() {
     std::printf("  PASS spline_sample_vec (0x254d030: static/default/deg1..3, ABI & _rc bit-exact)\n");
 }
 
+uint32_t ref_closest_vertex(const uint8_t *shape, const float p[4]) {
+    int32_t count = 0;
+    std::memcpy(&count, shape + 0x1c, 4);
+    float best_d[4];
+    uint32_t best_i[4] = {0, 1, 2, 3};
+    uint32_t cur_i[4] = {0, 1, 2, 3};
+    auto dot3 = [](float x, float y, float z) {
+        return (x * x + y * y) + (z * z + 0.0f);
+    };
+    for (int k = 0; k < 4; ++k) {
+        float v[4];
+        std::memcpy(v, shape + 0x70 + k * 16, 16);
+        best_d[k] = dot3(v[0] - p[0], v[1] - p[1], v[2] - p[2]);
+    }
+    for (int32_t i = 4; i < count; i += 4) {
+        for (int k = 0; k < 4; ++k) {
+            float v[4];
+            std::memcpy(v, shape + 0x70 + (i + k) * 16, 16);
+            float cand = dot3(v[0] - p[0], v[1] - p[1], v[2] - p[2]);
+            cur_i[k] += 4;
+            if (!(best_d[k] < cand)) {
+                best_i[k] = cur_i[k];
+                best_d[k] = cand;
+            }
+        }
+    }
+    float d0 = best_d[0], d1 = best_d[1];
+    uint32_t i0 = best_i[0], i1 = best_i[1];
+    if (!(best_d[0] < best_d[2])) { d0 = best_d[2]; i0 = best_i[2]; }
+    if (!(best_d[1] < best_d[3])) { d1 = best_d[3]; i1 = best_i[3]; }
+    return (d0 < d1) ? i0 : i1;
+}
+
+void test_convex_closest_vertex() {
+    auto hook = g_hooks.at(OFF_CONVEX_CLOSEST);
+    using Fn = void (*)(const void *, const void *, void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    std::mt19937 rng(0x0b6bcb01u);
+    std::uniform_real_distribution<float> dist(-20.0f, 20.0f);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    for (int32_t count : {0, 1, 4, 5, 8, 9, 12, 32}) {
+        const size_t padded = static_cast<size_t>(((count > 4 ? count : 4) + 3) & ~3);
+        alignas(16) std::vector<uint8_t> shape(0x70 + padded * 16, 0);
+        std::memcpy(shape.data() + 0x1c, &count, 4);
+        for (size_t i = 0; i < padded; ++i) {
+            float v[4] = {dist(rng), dist(rng), dist(rng), dist(rng)};
+            std::memcpy(shape.data() + 0x70 + i * 16, v, 16);
+        }
+        for (int trial = 0; trial < 8; ++trial) {
+            alignas(16) float p[4] = {dist(rng), dist(rng), dist(rng), 1.0f};
+            if (trial == 0) { p[0] = -0.0f; p[1] = 0.0f; p[2] = -0.0f; }
+            const uint32_t ref = ref_closest_vertex(shape.data(), p);
+            uint32_t got_abi = 0xdeadbeefu, got_rc = 0xcafebabeu;
+            fn(shape.data(), p, &got_abi);
+            call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(shape.data()),
+                     reinterpret_cast<uint64_t>(p), reinterpret_cast<uint64_t>(&got_rc));
+            assert(got_abi == ref && got_rc == ref);
+        }
+    }
+
+    // Explicit tie & NaN test: ties/NaN must pick later index per ordered `<`.
+    {
+        alignas(16) std::vector<uint8_t> shape(0x70 + 8 * 16, 0);
+        int32_t count = 8;
+        std::memcpy(shape.data() + 0x1c, &count, 4);
+        const float tie_v[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 8; ++i) std::memcpy(shape.data() + 0x70 + i * 16, tie_v, 16);
+        alignas(16) float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t got = 0;
+        fn(shape.data(), p, &got);
+        assert(got == ref_closest_vertex(shape.data(), p));
+
+        // Put NaN in vertex 0 and 4.
+        const float nan_v[4] = {nan, 0.0f, 0.0f, 0.0f};
+        std::memcpy(shape.data() + 0x70 + 0 * 16, nan_v, 16);
+        std::memcpy(shape.data() + 0x70 + 4 * 16, nan_v, 16);
+        fn(shape.data(), p, &got);
+        assert(got == ref_closest_vertex(shape.data(), p));
+        uint32_t got_rc = 0;
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(shape.data()),
+                 reinterpret_cast<uint64_t>(p), reinterpret_cast<uint64_t>(&got_rc));
+        assert(got_rc == got);
+    }
+
+    std::printf("  PASS convex_closest_vertex (0x0b6bcb0: count 0/1/4/5/8/9/12/32, ties, NaN, -0.0f)\n");
+}
+
+void ref_convex_get_aabb(const uint8_t *shape, const float xform[16], float out[8]) {
+    uint16_t count = 0, off = 0;
+    std::memcpy(&count, shape + 0x28, 2);
+    std::memcpy(&off, shape + 0x2a, 2);
+    float bmin[4], bmax[4];
+    for (int j = 0; j < 4; ++j) {
+        bmin[j] = bits_f32(0x7f7fffeeu);
+        bmax[j] = bits_f32(0xff7fffeeu);
+    }
+    const uint8_t *ptr = shape + 0x28 + off;
+    for (int32_t i = 0; i < static_cast<int32_t>(count); i += 4, ptr += 0x40) {
+        for (int k = 0; k < 4; ++k) {
+            float v[4];
+            std::memcpy(v, ptr + k * 0x10, 16);
+            for (int j = 0; j < 4; ++j) {
+                float t = ((xform[0 + j] * v[0]) + (xform[4 + j] * v[1])) + (xform[8 + j] * v[2]);
+                bmin[j] = (bmin[j] < t) ? bmin[j] : t;
+                bmax[j] = (bmax[j] > t) ? bmax[j] : t;
+            }
+        }
+    }
+    float rad = 0.0f;
+    std::memcpy(&rad, shape + 0x14, 4);
+    for (int j = 0; j < 4; ++j) {
+        out[0 + j] = (bmin[j] + xform[12 + j]) - rad;
+        out[4 + j] = (bmax[j] + xform[12 + j]) + rad;
+    }
+}
+
+void test_convex_get_aabb() {
+    auto hook = g_hooks.at(OFF_CONVEX_GET_AABB);
+    using Fn = void (*)(const void *, const void *, void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    std::mt19937 rng(0x0b489f01u);
+    std::uniform_real_distribution<float> dist(-15.0f, 15.0f);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    for (uint16_t count : {uint16_t(0), uint16_t(1), uint16_t(4), uint16_t(5), uint16_t(8),
+                           uint16_t(9), uint16_t(12), uint16_t(32)}) {
+        const size_t padded = static_cast<size_t>((count + 3u) & ~3u);
+        const uint16_t rel_off = 0x18u; // aligned at 0x28 + 0x18 = 0x40
+        alignas(16) std::vector<uint8_t> shape(0x40 + padded * 16, 0);
+        const float rad = (count == 0) ? 0.25f : 0.0625f;
+        std::memcpy(shape.data() + 0x14, &rad, 4);
+        std::memcpy(shape.data() + 0x28, &count, 2);
+        std::memcpy(shape.data() + 0x2a, &rel_off, 2);
+        for (size_t i = 0; i < padded; ++i) {
+            float v[4] = {dist(rng), dist(rng), dist(rng), dist(rng)};
+            if (i == 0 && count == 5) { v[0] = -0.0f; v[1] = 0.0f; }
+            if (i == 2 && count == 9) { v[0] = nan; }
+            std::memcpy(shape.data() + 0x40 + i * 16, v, 16);
+        }
+
+        // Rotated / sheared / negative-scale transform.
+        alignas(16) float xform[16] = {
+            0.8f,  0.6f, -0.2f, 0.0f,
+           -0.5f,  0.9f,  0.3f, 0.0f,
+            0.1f, -0.4f, -1.2f, 0.0f,
+            3.5f, -7.25f, 1.75f, 1.0f,
+        };
+        alignas(16) float ref[8]{}, got_abi[8]{}, got_rc[8]{};
+        ref_convex_get_aabb(shape.data(), xform, ref);
+        fn(shape.data(), xform, got_abi);
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(shape.data()),
+                 reinterpret_cast<uint64_t>(xform), reinterpret_cast<uint64_t>(got_rc));
+        for (int k = 0; k < 8; ++k) {
+            assert_f32_exact(got_abi[k], ref[k], "convex_aabb_abi", k);
+            assert_f32_exact(got_rc[k], ref[k], "convex_aabb_rc", k);
+        }
+    }
+
+    // Explicit -0.0f vs +0.0f SSE vminps/vmaxps ordering check.
+    {
+        const uint16_t count = 4, rel_off = 0x18u;
+        alignas(16) std::vector<uint8_t> shape(0x40 + 4 * 16, 0);
+        const float rad = 0.0f;
+        std::memcpy(shape.data() + 0x14, &rad, 4);
+        std::memcpy(shape.data() + 0x28, &count, 2);
+        std::memcpy(shape.data() + 0x2a, &rel_off, 2);
+        const float verts[4][4] = {
+            {-0.0f,  0.0f, -0.0f, 0.0f},
+            { 0.0f, -0.0f, -0.0f, 0.0f},
+            {-0.0f, -0.0f,  0.0f, 0.0f},
+            { 0.0f,  0.0f,  0.0f, 0.0f},
+        };
+        std::memcpy(shape.data() + 0x40, verts, sizeof(verts));
+        alignas(16) float id[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+        alignas(16) float ref[8]{}, got[8]{};
+        ref_convex_get_aabb(shape.data(), id, ref);
+        fn(shape.data(), id, got);
+        for (int k = 0; k < 8; ++k) assert_f32_exact(got[k], ref[k], "convex_aabb_zero", k);
+    }
+
+    std::printf("  PASS convex_get_aabb (0x0b489f0: count 0/1/4/5/8/9/12/32, shear, NaN, -0.0f)\n");
+}
+
 void test_monitor_stream() {
     // Verify that _rc cleanly skips monitor writes when fs_base is 0.
     alignas(16) uint8_t deform[0x80] = {};
@@ -1156,13 +1365,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[7] = {};
-        BbNativeRc rc_fns[7] = {};
-        uint64_t offsets[7] = {};
-        size_t sizes[7] = {};
+        const void *native_fns[9] = {};
+        BbNativeRc rc_fns[9] = {};
+        uint64_t offsets[9] = {};
+        size_t sizes[9] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 7, &count);
-        assert(count == 7);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 9, &count);
+        assert(count == 9);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -1178,6 +1387,8 @@ int main() {
     test_mesh_deform();
     test_spline_sample_rot();
     test_spline_sample_vec();
+    test_convex_closest_vertex();
+    test_convex_get_aabb();
     test_monitor_stream();
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

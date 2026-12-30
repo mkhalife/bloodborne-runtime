@@ -12,8 +12,10 @@
  *   0x2575d60 (0x289 B,  649 B): "TtBuild Triangle Transforms" (mode 0, safe rsqrt normalize)
  *   0x2575ff0 (0x280 B,  640 B): "TtBuild Triangle Transforms" (mode 2, rcp normalize)
  *   0x2576270 (0x262 B,  610 B): "TtBuild Triangle Transforms" (default mode, unnormalized)
+ *   0x0b6bcb0 (0x133 B,  307 B): hkpConvexVerticesShape::findClosestVertex (NEON leaf)
+ *   0x0b489f0 (0x13d B,  317 B): hkpConvexVerticesShape::getAabb (NEON leaf)
  *
- * All twelve are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * All fourteen are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
  * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
  * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
  * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
@@ -92,6 +94,12 @@ enum {
     BUILD_TRI_XFORM_RAW_OFFSET = 0x2576270u,
     BUILD_TRI_XFORM_RAW_SIZE = 0x262u,
 
+    CONVEX_CLOSEST_VERT_OFFSET = 0x0b6bcb0u,
+    CONVEX_CLOSEST_VERT_SIZE = 0x133u,
+
+    CONVEX_GET_AABB_OFFSET = 0x0b489f0u,
+    CONVEX_GET_AABB_SIZE = 0x13du,
+
     /* Game data/string addresses used by Havok's optional hkMonitorStream timer ring. */
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_SOLVE_LINKS_BEGIN = 0x47b1ce0u,
@@ -134,6 +142,8 @@ static const uint64_t BUILD_TRI_XFORM_RCP_FNV1A_RAW = 0x862df24e19284b5aull;
 static const uint64_t BUILD_TRI_XFORM_RCP_FNV1A_PATCHED = 0x36e3b36ca3a2b550ull;
 static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_RAW = 0x53b70dc351696193ull;
 static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_PATCHED = 0xef4d4d630b06b079ull;
+static const uint64_t CONVEX_CLOSEST_VERT_FNV1A = 0x5994084f810cc367ull;
+static const uint64_t CONVEX_GET_AABB_FNV1A = 0x70e2bdcb88cc499eull;
 
 static uint64_t g_image_base = 0;
 
@@ -1483,13 +1493,165 @@ static void mesh_deform_core(const uint8_t *deform_data, const uint8_t *sim_mesh
     free(heap_raw);
 }
 
+/* Exact equivalent of 0x0b6bcb0 (hkpConvexVerticesShape::findClosestVertex).
+ * Preserves vdpps addition tree (sq[0]+sq[1])+(sq[2]+0.0f), ordered `<` (ties & NaN select
+ * later index), and shuf 0x4e then shuf 0x39 horizontal reduction. */
+static void convex_closest_vertex_core(const uint8_t *shape, const uint8_t *point_ptr,
+                                       uint8_t *out_idx_ptr) {
+    const int32_t count = load_i32(shape + 0x1cu);
+#if BB_HAVOK_NEON
+    const float32x4_t p = load_f32x4(point_ptr);
+    const float32x4_t d0 = vsubq_f32(load_f32x4(shape + 0x70u), p);
+    const float32x4_t d1 = vsubq_f32(load_f32x4(shape + 0x80u), p);
+    const float32x4_t d2 = vsubq_f32(load_f32x4(shape + 0x90u), p);
+    const float32x4_t d3 = vsubq_f32(load_f32x4(shape + 0xa0u), p);
+    float32x4_t best_dist = {
+        vgetq_lane_f32(neon_dot3_bcast(d0), 0),
+        vgetq_lane_f32(neon_dot3_bcast(d1), 0),
+        vgetq_lane_f32(neon_dot3_bcast(d2), 0),
+        vgetq_lane_f32(neon_dot3_bcast(d3), 0),
+    };
+    uint32x4_t best_idx = {0u, 1u, 2u, 3u};
+    uint32x4_t cur_idx = best_idx;
+    const uint32x4_t inc4 = {4u, 4u, 4u, 4u};
+
+    const uint8_t *ptr = shape + 0xb0u;
+    for (int32_t i = 4; i < count; i += 4, ptr += 0x40u) {
+        const float32x4_t e0 = vsubq_f32(load_f32x4(ptr + 0x00u), p);
+        const float32x4_t e1 = vsubq_f32(load_f32x4(ptr + 0x10u), p);
+        const float32x4_t e2 = vsubq_f32(load_f32x4(ptr + 0x20u), p);
+        const float32x4_t e3 = vsubq_f32(load_f32x4(ptr + 0x30u), p);
+        const float32x4_t cand = {
+            vgetq_lane_f32(neon_dot3_bcast(e0), 0),
+            vgetq_lane_f32(neon_dot3_bcast(e1), 0),
+            vgetq_lane_f32(neon_dot3_bcast(e2), 0),
+            vgetq_lane_f32(neon_dot3_bcast(e3), 0),
+        };
+        const uint32x4_t mask = vcltq_f32(best_dist, cand);
+        cur_idx = vaddq_u32(cur_idx, inc4);
+        best_idx = vbslq_u32(mask, best_idx, cur_idx);
+        best_dist = vbslq_f32(mask, best_dist, cand);
+    }
+
+    const float32x4_t sh_d0 = __builtin_shufflevector(best_dist, best_dist, 2, 3, 0, 1);
+    const uint32x4_t sh_i0 = __builtin_shufflevector(best_idx, best_idx, 2, 3, 0, 1);
+    const uint32x4_t m0 = vcltq_f32(best_dist, sh_d0);
+    const uint32x4_t ri0 = vbslq_u32(m0, best_idx, sh_i0);
+    const float32x4_t rd0 = vbslq_f32(m0, best_dist, sh_d0);
+
+    const float32x4_t sh_d1 = __builtin_shufflevector(rd0, rd0, 1, 2, 3, 0);
+    const uint32x4_t sh_i1 = __builtin_shufflevector(ri0, ri0, 1, 2, 3, 0);
+    const uint32x4_t m1 = vcltq_f32(rd0, sh_d1);
+    const uint32x4_t ri1 = vbslq_u32(m1, ri0, sh_i1);
+
+    store_u32(out_idx_ptr, vgetq_lane_u32(ri1, 0));
+#else
+    float p[4], best_dist[4];
+    uint32_t best_idx[4] = {0u, 1u, 2u, 3u};
+    uint32_t cur_idx[4] = {0u, 1u, 2u, 3u};
+    memcpy(p, point_ptr, 16u);
+    for (int k = 0; k < 4; ++k) {
+        float v[4];
+        memcpy(v, shape + 0x70u + (size_t)k * 16u, 16u);
+        best_dist[k] = sse_dot3(v[0] - p[0], v[1] - p[1], v[2] - p[2]);
+    }
+    const uint8_t *ptr = shape + 0xb0u;
+    for (int32_t i = 4; i < count; i += 4, ptr += 0x40u) {
+        for (int k = 0; k < 4; ++k) {
+            float v[4];
+            memcpy(v, ptr + (size_t)k * 16u, 16u);
+            const float cand = sse_dot3(v[0] - p[0], v[1] - p[1], v[2] - p[2]);
+            cur_idx[k] += 4u;
+            if (!(best_dist[k] < cand)) {
+                best_idx[k] = cur_idx[k];
+                best_dist[k] = cand;
+            }
+        }
+    }
+    float d0 = best_dist[0], d1 = best_dist[1];
+    uint32_t i0 = best_idx[0], i1 = best_idx[1];
+    if (!(best_dist[0] < best_dist[2])) { d0 = best_dist[2]; i0 = best_idx[2]; }
+    if (!(best_dist[1] < best_dist[3])) { d1 = best_dist[3]; i1 = best_idx[3]; }
+    const uint32_t out = (d0 < d1) ? i0 : i1;
+    store_u32(out_idx_ptr, out);
+#endif
+}
+
+/* Exact equivalent of 0x0b489f0 (hkpConvexVerticesShape::getAabb).
+ * Matches exact 0x7f7fffee / 0xff7fffee init, 4-vertex blocks, and SSE vminps/vmaxps semantics
+ * on NaN and -0.0f. */
+static void convex_get_aabb_core(const uint8_t *shape, const uint8_t *xform, uint8_t *out_aabb) {
+    const uint32_t count = (uint32_t)load_u16(shape + 0x28u);
+#if BB_HAVOK_NEON
+    float32x4_t bmin = vreinterpretq_f32_u32(vdupq_n_u32(0x7f7fffeeu));
+    float32x4_t bmax = vreinterpretq_f32_u32(vdupq_n_u32(0xff7fffeeu));
+    if (count != 0u) {
+        const uint8_t *ptr = shape + 0x28u + (size_t)load_u16(shape + 0x2au);
+        const float32x4_t c0 = load_f32x4(xform + 0x00u);
+        const float32x4_t c1 = load_f32x4(xform + 0x10u);
+        const float32x4_t c2 = load_f32x4(xform + 0x20u);
+        for (int32_t i = 0; i < (int32_t)count; i += 4, ptr += 0x40u) {
+            for (int k = 0; k < 4; ++k) {
+                const float32x4_t v = load_f32x4(ptr + (size_t)k * 0x10u);
+                const float32x4_t t0 = vmulq_laneq_f32(c0, v, 0);
+                const float32x4_t t1 = vmulq_laneq_f32(c1, v, 1);
+                const float32x4_t t2 = vmulq_laneq_f32(c2, v, 2);
+                const float32x4_t t = vaddq_f32(vaddq_f32(t0, t1), t2);
+                bmin = vbslq_f32(vcltq_f32(bmin, t), bmin, t);
+                bmax = vbslq_f32(vcgtq_f32(bmax, t), bmax, t);
+            }
+        }
+    }
+    const float32x4_t pos = load_f32x4(xform + 0x30u);
+    const float32x4_t rad = vdupq_n_f32(load_f32(shape + 0x14u));
+    const float32x4_t lo = vaddq_f32(bmin, pos);
+    const float32x4_t hi = vaddq_f32(bmax, pos);
+    store_f32x4(out_aabb + 0x00u, vsubq_f32(lo, rad));
+    store_f32x4(out_aabb + 0x10u, vaddq_f32(hi, rad));
+#else
+    float bmin[4], bmax[4], c0[4], c1[4], c2[4], pos[4];
+    const uint32_t min_bits = 0x7f7fffeeu;
+    const uint32_t max_bits = 0xff7fffeeu;
+    for (int j = 0; j < 4; ++j) {
+        memcpy(&bmin[j], &min_bits, 4u);
+        memcpy(&bmax[j], &max_bits, 4u);
+    }
+    if (count != 0u) {
+        const uint8_t *ptr = shape + 0x28u + (size_t)load_u16(shape + 0x2au);
+        memcpy(c0, xform + 0x00u, 16u);
+        memcpy(c1, xform + 0x10u, 16u);
+        memcpy(c2, xform + 0x20u, 16u);
+        for (int32_t i = 0; i < (int32_t)count; i += 4, ptr += 0x40u) {
+            for (int k = 0; k < 4; ++k) {
+                float v[4];
+                memcpy(v, ptr + (size_t)k * 0x10u, 16u);
+                for (int j = 0; j < 4; ++j) {
+                    const float t = ((c0[j] * v[0]) + (c1[j] * v[1])) + (c2[j] * v[2]);
+                    bmin[j] = (bmin[j] < t) ? bmin[j] : t;
+                    bmax[j] = (bmax[j] > t) ? bmax[j] : t;
+                }
+            }
+        }
+    }
+    memcpy(pos, xform + 0x30u, 16u);
+    const float rad = load_f32(shape + 0x14u);
+    float lo[4], hi[4];
+    for (int j = 0; j < 4; ++j) {
+        lo[j] = (bmin[j] + pos[j]) - rad;
+        hi[j] = (bmax[j] + pos[j]) + rad;
+    }
+    memcpy(out_aabb + 0x00u, lo, 16u);
+    memcpy(out_aabb + 0x10u, hi, 16u);
+#endif
+}
+
 static ABI void native_qs_transform_to_matrix(const void *qs, void *out) {
     qs_transform_to_matrix_core((const uint8_t *)qs, (uint8_t *)out);
 }
 
 static void native_qs_transform_to_matrix_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     qs_transform_to_matrix_core((const uint8_t *)(uintptr_t)regs->r[7],
                                 (uint8_t *)(uintptr_t)regs->r[6]);
     regs->rip = pop_ret_rc(regs);
@@ -1501,7 +1663,7 @@ static ABI void native_quat_unpack40(const void *packed, void *out) {
 
 static void native_quat_unpack40_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     quat_unpack40_core((const uint8_t *)(uintptr_t)regs->r[7],
                        (uint8_t *)(uintptr_t)regs->r[6]);
     regs->rip = pop_ret_rc(regs);
@@ -1515,7 +1677,7 @@ static ABI void native_mesh_deform(const void *deform_data, const void *sim_mesh
 
 static void native_mesh_deform_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     mesh_deform_core((const uint8_t *)(uintptr_t)regs->r[7],
                      (const uint8_t *)(uintptr_t)regs->r[6],
@@ -1531,7 +1693,7 @@ static ABI void native_build_tri_xform_norm(const void *deform_data, const void 
 
 static void native_build_tri_xform_norm_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
                          (const uint8_t *)(uintptr_t)regs->r[6],
@@ -1547,7 +1709,7 @@ static ABI void native_build_tri_xform_rcp(const void *deform_data, const void *
 
 static void native_build_tri_xform_rcp_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
                          (const uint8_t *)(uintptr_t)regs->r[6],
@@ -1563,7 +1725,7 @@ static ABI void native_build_tri_xform_raw(const void *deform_data, const void *
 
 static void native_build_tri_xform_raw_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     build_tri_xform_core((const uint8_t *)(uintptr_t)regs->r[7],
                          (const uint8_t *)(uintptr_t)regs->r[6],
@@ -1580,7 +1742,7 @@ static ABI void native_solve_bend_stiffness(int32_t count, void *positions,
 
 static void native_solve_bend_stiffness_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     solve_bend_stiffness_core((int32_t)regs->r[7], (uint8_t *)(uintptr_t)regs->r[6],
                               (const uint8_t *)(uintptr_t)regs->r[2],
                               (const uint8_t *)(uintptr_t)regs->r[1],
@@ -1594,7 +1756,7 @@ static ABI void native_solve_links(const void *constraint_set, void *context, fl
 
 static void native_solve_links_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const float dt = cpu_read_xmm0_f32(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     solve_links_core((const uint8_t *)(uintptr_t)regs->r[7],
@@ -1608,7 +1770,7 @@ static ABI void native_solve_bend_links(const void *constraint_set, void *contex
 
 static void native_solve_bend_links_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const float dt = cpu_read_xmm0_f32(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     solve_bend_links_core((const uint8_t *)(uintptr_t)regs->r[7],
@@ -1623,7 +1785,7 @@ static ABI void native_update_sim_normals(void *unused_rdi, void *context) {
 
 static void native_update_sim_normals_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const uint64_t fs_base = cpu_read_fs_base(cpu);
     update_sim_normals_core((const uint8_t *)(uintptr_t)regs->r[6], fs_base);
     regs->rip = pop_ret_rc(regs);
@@ -1640,7 +1802,7 @@ static ABI void native_spline_sample_vec(void *unused_rdi, uint8_t **cursor_ptr,
 
 static void native_spline_sample_vec_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const float inv_quant = cpu_read_xmm0_f32(cpu);
     const float t = cpu_read_xmm1_f32(cpu);
     spline_sample_vec_core((uint8_t **)(uintptr_t)regs->r[6], (uint8_t)regs->r[2],
@@ -1659,12 +1821,40 @@ static ABI void native_spline_sample_rot(void *unused_rdi, uint8_t **cursor_ptr,
 
 static void native_spline_sample_rot_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     const float inv_quant = cpu_read_xmm0_f32(cpu);
     const float t = cpu_read_xmm1_f32(cpu);
     spline_sample_rot_core((uint8_t **)(uintptr_t)regs->r[6], (uint8_t)regs->r[2],
                            (uint8_t)regs->r[1], (uint8_t *)(uintptr_t)regs->r[8],
                            inv_quant, t);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_convex_closest_vertex(const void *shape, const void *point_ptr,
+                                             void *out_idx_ptr) {
+    convex_closest_vertex_core((const uint8_t *)shape, (const uint8_t *)point_ptr,
+                               (uint8_t *)out_idx_ptr);
+}
+
+static void native_convex_closest_vertex_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    convex_closest_vertex_core((const uint8_t *)(uintptr_t)regs->r[7],
+                               (const uint8_t *)(uintptr_t)regs->r[6],
+                               (uint8_t *)(uintptr_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_convex_get_aabb(const void *shape, const void *xform, void *out_aabb) {
+    convex_get_aabb_core((const uint8_t *)shape, (const uint8_t *)xform, (uint8_t *)out_aabb);
+}
+
+static void native_convex_get_aabb_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    convex_get_aabb_core((const uint8_t *)(uintptr_t)regs->r[7],
+                         (const uint8_t *)(uintptr_t)regs->r[6],
+                         (uint8_t *)(uintptr_t)regs->r[2]);
     regs->rip = pop_ret_rc(regs);
 }
 
@@ -1746,6 +1936,16 @@ void runtime_havok_native_load(uint64_t image_base) {
                                 BUILD_TRI_XFORM_RAW_FNV1A_RAW,
                                 (const void *)native_build_tri_xform_raw,
                                 native_build_tri_xform_raw_rc);
+    const int cv = install_one(image_base, CONVEX_CLOSEST_VERT_OFFSET,
+                               CONVEX_CLOSEST_VERT_SIZE,
+                               CONVEX_CLOSEST_VERT_FNV1A, CONVEX_CLOSEST_VERT_FNV1A,
+                               (const void *)native_convex_closest_vertex,
+                               native_convex_closest_vertex_rc);
+    const int ga = install_one(image_base, CONVEX_GET_AABB_OFFSET,
+                               CONVEX_GET_AABB_SIZE,
+                               CONVEX_GET_AABB_FNV1A, CONVEX_GET_AABB_FNV1A,
+                               (const void *)native_convex_get_aabb,
+                               native_convex_get_aabb_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -1758,18 +1958,20 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!tf0) printf("Havok native: unexpected buildTriXformNorm (0x2575d60), left to the game\n");
     if (!tf2) printf("Havok native: unexpected buildTriXformRcp (0x2575ff0), left to the game\n");
     if (!tf1) printf("Havok native: unexpected buildTriXformRaw (0x2576270), left to the game\n");
-    const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1;
+    if (!cv) printf("Havok native: unexpected convexClosestVert (0xb6bcb0), left to the game\n");
+    if (!ga) printf("Havok native: unexpected convexGetAabb (0xb489f0), left to the game\n");
+    const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga;
     if (total > 0) {
-        printf("Havok native: %d of 12 kernels enabled "
+        printf("Havok native: %d of 14 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
-               "triXform=%d/%d/%d)\n",
-               total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1);
+               "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d)\n",
+               total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga);
     }
 }
 
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-/* Test-only accessors for the 7 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the 9 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -1779,7 +1981,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[7] = {
+    const struct Entry entries[9] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -1794,8 +1996,12 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_build_tri_xform_rcp, native_build_tri_xform_rcp_rc},
         {BUILD_TRI_XFORM_RAW_OFFSET, BUILD_TRI_XFORM_RAW_SIZE,
          (const void *)native_build_tri_xform_raw, native_build_tri_xform_raw_rc},
+        {CONVEX_CLOSEST_VERT_OFFSET, CONVEX_CLOSEST_VERT_SIZE,
+         (const void *)native_convex_closest_vertex, native_convex_closest_vertex_rc},
+        {CONVEX_GET_AABB_OFFSET, CONVEX_GET_AABB_SIZE,
+         (const void *)native_convex_get_aabb, native_convex_get_aabb_rc},
     };
-    const int n = max_count < 7 ? max_count : 7;
+    const int n = max_count < 9 ? max_count : 9;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

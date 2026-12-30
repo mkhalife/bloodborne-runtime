@@ -1,8 +1,9 @@
 /* Native ARM64 replacements for verified hot engine functions:
  *
  *   0x26adb90 (0x22d B,  557 B): CG::ResourceBinder::uploadConstants
- *     Bridges guest callees 0x26addc0 (alloc_bucket), 0x2bbe578 (memcpy PLT stub),
- *     0x26adf50 (grow/rehash), and 0x26ae700 (alloc_slot) via bb_guest_call_abi*.
+ *     Calls alloc_bucket_core directly when 0x26addc0 is verified (else bbcpu_call_abi_cpu) and
+ *     runtime_guest_memcpy directly when enabled (else 0x2bbe578 PLT stub), and bridges
+ *     0x26adf50 (grow/rehash) and 0x26ae700 (alloc_slot) via bbcpu_call_abi_cpu.
  *
  *   0x0bb2dc0 (0x1ff B,  511 B): Yebis GPUPostEffect depth conversion wrapper
  *     Calls 0xbdbe90 directly in C when hash-verified (else via bbcpu_call_full), and
@@ -19,9 +20,9 @@
  *     Inlines verified leaf helper 0xedfb60 (0x055 B, 85 B); zero guest calls.
  *
  *   0x2168a20 (0x137 B,  311 B): CG::GraphicsContext::updateConstantBuffer
- *     Calls upload_constants_core directly when bind[0x3b] & 4 (falls back to bb_guest_call5
- *     if 0x26adb90 is unverified); bridges 0x26d1eb0, 0x26d2110, 0x26b35e0, 0x26b3560, and
- *     0x26af700 via bbcpu_call / bb_guest_call*.
+ *     Calls upload_constants_core directly when bind[0x3b] & 4 (falls back to
+ *     bbcpu_call_abi_cpu if 0x26adb90 is unverified); bridges 0x26d1eb0, 0x26d2110, 0x26b35e0,
+ *     0x26b3560, and 0x26af700 via bbcpu_call_abi_cpu.
  *
  *   0x2288250 (0x060 B,   96 B): OcclusionNode::markChildrenInvisible
  *     Pure recursive leaf kernel (zero guest calls).
@@ -30,6 +31,22 @@
  *     Inlines verified helpers 0x2288250, 0x2287fc0 (0x166 B), and 0x22882b0 (0x090 B), plus
  *     the fast path of verified 0x2286bf0 (0x0da B); bridges slow-path vector growth 0x2286bf0
  *     and query release 0xec6920 via bb_guest_call2.
+ *
+ *   0x21880a0 (0x581 B, 1409 B): FD4::GparamBlendWorker
+ *     Inlines verified helper 0x0e43610 (0x34 B) and eliminates 3x ldiv PLT calls across
+ *     Dinkumware unordered_map lookups; devirtualizes 7 verified vtable[0x88] lerp leaves
+ *     (0x2921df0, 0x291d5b0, 0x29235e0, 0x2920780, 0x29262f0, 0x2924c80, 0x2926e50), falling
+ *     back to bbcpu_call_full for any unknown or unverified target.
+ *
+ *   0x26addc0 (0x189 B,  393 B): CG::ResourceBinder::allocBucket
+ *     Pure C free-list allocator; bridges slow-path refill 0x26a9d50 and flush 0x26aa860 via
+ *     bbcpu_call_abi_cpu.
+ *
+ *   0x22928a0 (0x0f7 B,  247 B): Frustum::testAABB
+ *     Pure NEON SIMD leaf kernel (zero guest calls).
+ *
+ *   0x22e7140 (0x2fc B,  764 B): FD4::GparamTable::lookupEntry
+ *     Pure leaf kernel eliminating 4x ldiv PLT calls (zero guest calls).
  *
  * Intentionally NOT replaced (per soundness rule):
  *   0x1d6f9d0 (0x70c B, 1804 B): FD4::ModelInstance::submit
@@ -40,8 +57,8 @@
  *       the disassembly (`call [rax]` at 0x1d6fdfe and `call [rax+0x18]` in an RB-tree walk at
  *       0x1d6fe5a).
  *
- * All eight installed functions (and their verified inlined helpers) have zero fs-relative TLS
- * loads and zero lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit
+ * All twelve installed functions (and their verified inlined helpers/leaves) have zero fs-relative
+ * TLS loads and zero lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit
  * hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse (0 ULP vs guest).
  *
@@ -127,6 +144,39 @@ enum {
     ENG_OCC_GLOBAL_FRAME_OFFSET = 0x513ad40u,
     ENG_OCC_GLOBAL_TS_THRESH_OFFSET = 0x513ad50u,
 
+    ENG_GPARAM_BLEND_OFFSET = 0x21880a0u,
+    ENG_GPARAM_BLEND_SIZE = 0x581u, /* 1409 bytes (ends at 0x2188620 call throw) */
+    ENG_GPARAM_ARRAY_HELPER_OFFSET = 0x0e43610u,
+    ENG_GPARAM_ARRAY_HELPER_SIZE = 0x034u, /* 52 bytes (ends at 0xe43643 ret) */
+    ENG_GPARAM_OOB_THROW_OFFSET = 0x2bbf1a8u,
+    ENG_STR_BAD_VEC_SUBSCRIPT_OFFSET = 0x494088au,
+
+    ENG_LERP_F32_OFFSET = 0x2921df0u,
+    ENG_LERP_F32_SIZE = 0x066u,
+    ENG_LERP_F4_OFFSET = 0x291d5b0u,
+    ENG_LERP_F4_SIZE = 0x070u,
+    ENG_LERP_U32_OFFSET = 0x29235e0u,
+    ENG_LERP_U32_SIZE = 0x06fu,
+    ENG_LERP_U8_COPY_OFFSET = 0x2920780u,
+    ENG_LERP_U8_COPY_SIZE = 0x029u,
+    ENG_LERP_I32_OFFSET = 0x29262f0u,
+    ENG_LERP_I32_SIZE = 0x065u,
+    ENG_LERP_U8_OFFSET = 0x2924c80u,
+    ENG_LERP_U8_SIZE = 0x06eu,
+    ENG_LERP_I16_OFFSET = 0x2926e50u,
+    ENG_LERP_I16_SIZE = 0x070u,
+
+    ENG_ALLOC_BUCKET_OFFSET = 0x26addc0u,
+    ENG_ALLOC_BUCKET_SIZE = 0x189u, /* 393 bytes (ends at 0x26adf48 ret) */
+    ENG_ALLOC_REFILL_OFFSET = 0x26a9d50u,
+    ENG_ALLOC_FLUSH_OFFSET = 0x26aa860u,
+
+    ENG_FRUSTUM_AABB_OFFSET = 0x22928a0u,
+    ENG_FRUSTUM_AABB_SIZE = 0x0f7u, /* 247 bytes (ends at 0x2292996 ret) */
+
+    ENG_GPARAM_LOOKUP_OFFSET = 0x22e7140u,
+    ENG_GPARAM_LOOKUP_SIZE = 0x2fcu, /* 764 bytes (ends at 0x22e743b ret) */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -144,10 +194,25 @@ static const uint64_t ENG_OCC_MARK_INVIS_FNV1A = 0xdeeb92c6b247f6e5ull;
 static const uint64_t ENG_OCC_MARK_VIS_FNV1A = 0x6862ca69a695ff5aull;
 static const uint64_t ENG_OCC_MARK_STATE6_FNV1A = 0x68335897dfedefd2ull;
 static const uint64_t ENG_OCC_PUSH_BACK_FNV1A = 0xcff044f4c7ccb9aaull;
+static const uint64_t ENG_GPARAM_BLEND_FNV1A = 0x5ff0f5482fab9fa3ull;
+static const uint64_t ENG_GPARAM_ARRAY_HELPER_FNV1A = 0x5789a03738165002ull;
+static const uint64_t ENG_LERP_F32_FNV1A = 0x0351dd0c0a715f4bull;
+static const uint64_t ENG_LERP_F4_FNV1A = 0x3bbbc1875f9ee9e1ull;
+static const uint64_t ENG_LERP_U32_FNV1A = 0x82c07b0fb04d682bull;
+static const uint64_t ENG_LERP_U8_COPY_FNV1A = 0x8e5924357f8dbddeull;
+static const uint64_t ENG_LERP_I32_FNV1A = 0x8cfe78be017cf1c1ull;
+static const uint64_t ENG_LERP_U8_FNV1A = 0x000d6b03543e76a6ull;
+static const uint64_t ENG_LERP_I16_FNV1A = 0xc5653c0a91ac7253ull;
+static const uint64_t ENG_ALLOC_BUCKET_FNV1A = 0x51622928891dc63full;
+static const uint64_t ENG_FRUSTUM_AABB_FNV1A = 0xe629d658f9d2d3a4ull;
+static const uint64_t ENG_GPARAM_LOOKUP_FNV1A = 0x938690e783bc1243ull;
 
 static uint64_t g_engine_image_base = 0;
 static int g_has_upload_const = 0;
+static int g_direct_upload_memcpy = 0;
+static int g_has_alloc_bucket = 0;
 static int g_has_yebis_factor = 0;
+static uint32_t g_gparam_lerp_mask = 0;
 static int g_engine_enabled = 0;
 
 static _Atomic uint64_t g_upload_const_calls = 0;
@@ -158,6 +223,10 @@ static _Atomic uint64_t g_mat_apply_tex_calls = 0;
 static _Atomic uint64_t g_update_cb_calls = 0;
 static _Atomic uint64_t g_occ_mark_invis_calls = 0;
 static _Atomic uint64_t g_occ_update_calls = 0;
+static _Atomic uint64_t g_gparam_blend_calls = 0;
+static _Atomic uint64_t g_alloc_bucket_calls = 0;
+static _Atomic uint64_t g_frustum_aabb_calls = 0;
+static _Atomic uint64_t g_gparam_lookup_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -210,6 +279,108 @@ static inline void engine_store_i32(uint8_t *p, int32_t v) { memcpy(p, &v, sizeo
 static inline void engine_store_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void engine_store_f32(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
 
+static inline int16_t engine_load_i16(const uint8_t *p) {
+    int16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t eng_lzcnt32(uint32_t x) {
+    return x ? (uint32_t)__builtin_clz(x) : 32u;
+}
+
+static inline uint32_t eng_tzcnt32(uint32_t x) {
+    return x ? (uint32_t)__builtin_ctz(x) : 32u;
+}
+
+static inline uint64_t eng_call_abi1(BbCpu *cpu, uintptr_t fn, uint64_t a) {
+    return bbcpu_call_abi_cpu(cpu, fn, 1, &a);
+}
+
+static inline uint64_t eng_call_abi2(BbCpu *cpu, uintptr_t fn, uint64_t a, uint64_t b) {
+    const uint64_t args[2] = {a, b};
+    return bbcpu_call_abi_cpu(cpu, fn, 2, args);
+}
+
+static inline uint64_t eng_call_abi3(BbCpu *cpu, uintptr_t fn, uint64_t a, uint64_t b, uint64_t c) {
+    const uint64_t args[3] = {a, b, c};
+    return bbcpu_call_abi_cpu(cpu, fn, 3, args);
+}
+
+static inline uint64_t eng_call_abi5(BbCpu *cpu, uintptr_t fn, uint64_t a, uint64_t b, uint64_t c,
+                                     uint64_t d, uint64_t e) {
+    const uint64_t args[5] = {a, b, c, d, e};
+    return bbcpu_call_abi_cpu(cpu, fn, 5, args);
+}
+
+static inline uint64_t eng_call_abi6(BbCpu *cpu, uintptr_t fn, uint64_t a, uint64_t b, uint64_t c,
+                                     uint64_t d, uint64_t e, uint64_t f) {
+    const uint64_t args[6] = {a, b, c, d, e, f};
+    return bbcpu_call_abi_cpu(cpu, fn, 6, args);
+}
+
+static inline uint64_t dinkum_hash_u64(uint64_t key) {
+    const int64_t x = (int64_t)((key & 0x7fffffffffffffffull) ^ 0xdeadbeefull);
+    const int64_t q = x / 127773;
+    const int64_t r = x % 127773;
+    int64_t h = (r * 0x41a7) + (q * -0xb14);
+    if (h < 0) h += 0x7fffffffffffffffLL;
+    return (uint64_t)h;
+}
+
+static inline uint64_t dinkum_bucket_first(const uint8_t *map, uint64_t hash,
+                                           uint64_t *out_stop) {
+    const uint64_t end_node = engine_load_u64(map + 0x08u);
+    const uint64_t vec = engine_load_u64(map + 0x28u);
+    const uint64_t mask = engine_load_u64(map + 0x48u);
+    const uint64_t max_idx = engine_load_u64(map + 0x50u);
+    uint64_t b = hash & mask;
+    if (max_idx <= b) b += ~(mask >> 1);
+    const uint64_t off = b * 0x30u;
+    const uint64_t first = engine_load_u64((const uint8_t *)(uintptr_t)(vec + off + 0x10u));
+    if (first == end_node) {
+        *out_stop = end_node;
+        return end_node;
+    }
+    const uint64_t last = engine_load_u64((const uint8_t *)(uintptr_t)(vec + off + 0x28u));
+    *out_stop = engine_load_u64((const uint8_t *)(uintptr_t)last);
+    return first;
+}
+
+static inline uint64_t dinkum_find_u32(const uint8_t *map, uint32_t key) {
+    const uint64_t end_node = engine_load_u64(map + 0x08u);
+    uint64_t stop = end_node;
+    uint64_t node = dinkum_bucket_first(map, dinkum_hash_u64((uint64_t)key), &stop);
+    while (node != stop) {
+        const uint32_t nk = engine_load_u32((const uint8_t *)(uintptr_t)(node + 0x10u));
+        if (nk >= key) return (key >= nk) ? node : end_node;
+        node = engine_load_u64((const uint8_t *)(uintptr_t)node);
+    }
+    return end_node;
+}
+
+static inline uint64_t dinkum_find_u64_masked_hash(const uint8_t *map, uint64_t key) {
+    const uint64_t end_node = engine_load_u64(map + 0x08u);
+    uint64_t stop = end_node;
+    uint64_t node = dinkum_bucket_first(map, dinkum_hash_u64(key), &stop);
+    while (node != stop) {
+        const uint64_t nk = engine_load_u64((const uint8_t *)(uintptr_t)(node + 0x10u));
+        if (nk >= key) return (key >= nk) ? node : end_node;
+        node = engine_load_u64((const uint8_t *)(uintptr_t)node);
+    }
+    return end_node;
+}
+
+static inline int32_t x86_cvttss2si32(float v) {
+    if (!(v >= -2147483648.0f && v < 2147483648.0f)) return (int32_t)0x80000000u;
+    return (int32_t)v;
+}
+
+static inline uint32_t x86_cvttss2si64_lo32(float v) {
+    if (!(v >= -9223372036854775808.0f && v < 9223372036854775808.0f)) return 0u;
+    return (uint32_t)(int64_t)v;
+}
+
 static inline uint32_t engine_f32_bits(float v) {
     uint32_t b = 0;
     memcpy(&b, &v, sizeof(b));
@@ -261,34 +432,92 @@ static inline void engine_yebis_assert(uint32_t msg_off, uint32_t func_off) {
                    base + msg_off, base + func_off);
 }
 
+/* Exact equivalent of 0x26addc0 (CG::ResourceBinder::allocBucket). */
+static uint64_t alloc_bucket_core(BbCpu *cpu, uint8_t *pool, uint64_t *handle, uint64_t size) {
+    if (size > 0x10000ull) return 0u;
+    const uint64_t base = g_engine_image_base;
+    const uint32_t shift = (32u - eng_lzcnt32((uint32_t)size - 1u)) & 31u;
+    const uint32_t mask = 0xffffffffu << shift;
+    const uint32_t avail_in = engine_load_u32(pool + 0x90u);
+    const uint32_t idx = eng_tzcnt32(avail_in & mask);
+
+    if (idx >= 16u) {
+        const uint64_t alloc = engine_load_u64(pool + 0x00u);
+        uint64_t chunk = eng_call_abi2(cpu, base + ENG_ALLOC_REFILL_OFFSET, alloc, 0x10000ull);
+        if (chunk == 0u) {
+            eng_call_abi2(cpu, base + ENG_ALLOC_FLUSH_OFFSET, alloc, (uint64_t)(uintptr_t)handle);
+            chunk = eng_call_abi2(cpu, base + ENG_ALLOC_REFILL_OFFSET, alloc, 0x10000ull);
+            if (chunk == 0u) return 0u;
+        }
+        uint8_t *cp = (uint8_t *)(uintptr_t)chunk;
+        const uint64_t ret = engine_load_u64(cp + 0x08u);
+        if ((uint32_t)size == 0x10000u) {
+            engine_store_u64(cp + 0x28u, engine_load_u64(pool + 0x88u));
+            engine_store_u64(pool + 0x88u, chunk);
+        } else {
+            const uint32_t rem = 0x10000u - (uint32_t)size;
+            const uint32_t new_bin = 31u - eng_lzcnt32(rem);
+            engine_store_u64(cp + 0x00u, (uint64_t)(uint32_t)size);
+            engine_store_u64(cp + 0x28u, engine_load_u64(pool + 0x08u + (size_t)new_bin * 8u));
+            engine_store_u64(pool + 0x08u + (size_t)new_bin * 8u, chunk);
+            engine_store_u32(pool + 0x90u, engine_load_u32(pool + 0x90u) | (1u << new_bin));
+        }
+        return ret;
+    }
+
+    uint8_t *cp = (uint8_t *)(uintptr_t)engine_load_u64(pool + 0x08u + (size_t)idx * 8u);
+    const uint64_t used64 = engine_load_u64(cp + 0x00u);
+    const uint32_t used = (uint32_t)used64;
+    const uint64_t ret = engine_load_u64(cp + 0x08u) + (uint64_t)used;
+    const uint32_t new_used = used + (uint32_t)size;
+    engine_store_u64(cp + 0x00u, (uint64_t)new_used);
+
+    if (new_used == 0x10000u) {
+        const uint64_t next = engine_load_u64(cp + 0x28u);
+        engine_store_u64(pool + 0x08u + (size_t)idx * 8u, next);
+        if (next == 0u) engine_store_u32(pool + 0x90u, avail_in & ~(1u << idx));
+        engine_store_u64(cp + 0x28u, engine_load_u64(pool + 0x88u));
+        engine_store_u64(pool + 0x88u, (uint64_t)(uintptr_t)cp);
+    } else {
+        const uint32_t rem = 0x10000u - new_used;
+        const uint32_t new_bin = 31u - eng_lzcnt32(rem);
+        if (new_bin != idx) {
+            const uint64_t next = engine_load_u64(cp + 0x28u);
+            engine_store_u64(pool + 0x08u + (size_t)idx * 8u, next);
+            engine_store_u64(cp + 0x28u, engine_load_u64(pool + 0x08u + (size_t)new_bin * 8u));
+            engine_store_u64(pool + 0x08u + (size_t)new_bin * 8u, (uint64_t)(uintptr_t)cp);
+            uint32_t avail = avail_in;
+            if (next == 0u) avail &= ~(1u << idx);
+            avail |= (1u << new_bin);
+            engine_store_u32(pool + 0x90u, avail);
+        }
+    }
+    return ret;
+}
+
 /* Exact equivalent of 0x26adb90 (CG::ResourceBinder::uploadConstants):
- *   rdi = entry, rsi = ctx, rdx = stage_tbl, rcx = bind, r8 = src
- *
- * Callees bridged through bb_guest_call*:
- *   0x26addc0 (alloc_bucket): (ctx + 0xb3e0, &handle, size) -> dst
- *   0x2bbe578 (memcpy PLT):   (dst, src, size)
- *   0x26adf50 (grow):         (entry, ctx)
- *   0x26ae700 (alloc_slot):   (entry) -> slot
- */
-static void upload_constants_core(uint8_t *entry, uint8_t *ctx, const uint8_t *stage_tbl,
-                                  uint8_t *bind, const void *src) {
+ *   rdi = entry, rsi = ctx, rdx = stage_tbl, rcx = bind, r8 = src */
+static void upload_constants_core(BbCpu *cpu, uint8_t *entry, uint8_t *ctx,
+                                  const uint8_t *stage_tbl, uint8_t *bind, const void *src) {
     const uint64_t base = g_engine_image_base;
     uint64_t handle = (uint64_t)(uintptr_t)(ctx + 0x10);
     const uint64_t size = (uint64_t)engine_load_u32(bind + 0x2c);
 
-    const uint64_t dst = bb_guest_call_abi3(
-        (const void *)(uintptr_t)(base + ENG_UPLOAD_ALLOC_BUCKET_OFFSET),
-        (uint64_t)(uintptr_t)(ctx + 0xb3e0),
-        (uint64_t)(uintptr_t)&handle,
-        size);
+    const uint64_t dst = g_has_alloc_bucket
+        ? alloc_bucket_core(cpu, ctx + 0xb3e0, &handle, size)
+        : eng_call_abi3(cpu, base + ENG_UPLOAD_ALLOC_BUCKET_OFFSET,
+                        (uint64_t)(uintptr_t)(ctx + 0xb3e0),
+                        (uint64_t)(uintptr_t)&handle,
+                        size);
     if (!dst) return;
 
     const uint64_t key = (uint64_t)(uintptr_t)(bind + 0x18);
-    bb_guest_call_abi3(
-        (const void *)(uintptr_t)(base + ENG_UPLOAD_MEMCPY_PLT_OFFSET),
-        dst,
-        (uint64_t)(uintptr_t)src,
-        size);
+    if (g_direct_upload_memcpy) {
+        runtime_guest_memcpy((void *)(uintptr_t)dst, src, (size_t)size);
+    } else {
+        eng_call_abi3(cpu, base + ENG_UPLOAD_MEMCPY_PLT_OFFSET,
+                      dst, (uint64_t)(uintptr_t)src, size);
+    }
 
     uint8_t *slot = NULL;
     const uint16_t eidx = engine_load_u16(entry + 0x18);
@@ -332,14 +561,13 @@ static void upload_constants_core(uint8_t *entry, uint8_t *ctx, const uint8_t *s
     }
 
     if (engine_load_u32(entry + 0x10) == 0xffffu) {
-        bb_guest_call_abi2((const void *)(uintptr_t)(base + ENG_UPLOAD_GROW_OFFSET),
-                       (uint64_t)(uintptr_t)entry,
-                       (uint64_t)(uintptr_t)ctx);
+        eng_call_abi2(cpu, base + ENG_UPLOAD_GROW_OFFSET,
+                      (uint64_t)(uintptr_t)entry,
+                      (uint64_t)(uintptr_t)ctx);
     }
 
-    const uint64_t new_slot = bb_guest_call_abi1(
-        (const void *)(uintptr_t)(base + ENG_UPLOAD_ALLOC_SLOT_OFFSET),
-        (uint64_t)(uintptr_t)entry);
+    const uint64_t new_slot = eng_call_abi1(cpu, base + ENG_UPLOAD_ALLOC_SLOT_OFFSET,
+                                            (uint64_t)(uintptr_t)entry);
     if (!new_slot) return;
 
     slot = (uint8_t *)(uintptr_t)new_slot;
@@ -570,15 +798,16 @@ static float yebis_wrap_core(int32_t src_fmt, int32_t dst_fmt, float val) {
 static ABI void native_upload_constants(void *entry, void *ctx, const void *stage_tbl,
                                         void *bind, const void *src) {
     atomic_fetch_add_explicit(&g_upload_const_calls, 1u, memory_order_relaxed);
-    upload_constants_core((uint8_t *)entry, (uint8_t *)ctx, (const uint8_t *)stage_tbl,
+    upload_constants_core(NULL, (uint8_t *)entry, (uint8_t *)ctx, (const uint8_t *)stage_tbl,
                           (uint8_t *)bind, src);
 }
 
 static void native_upload_constants_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_upload_const_calls, 1u, memory_order_relaxed);
-    upload_constants_core((uint8_t *)(uintptr_t)regs->r[7],
+    upload_constants_core(cpu,
+                          (uint8_t *)(uintptr_t)regs->r[7],
                           (uint8_t *)(uintptr_t)regs->r[6],
                           (const uint8_t *)(uintptr_t)regs->r[2],
                           (uint8_t *)(uintptr_t)regs->r[1],
@@ -594,7 +823,7 @@ static ABI float native_yebis_wrap(void *unused, int32_t src_fmt, int32_t dst_fm
 
 static void native_yebis_wrap_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_yebis_wrap_calls, 1u, memory_order_relaxed);
     const float val = engine_rc_get_xmm_f32(cpu, BBCPU_OFF_V0_F0);
     const float res = yebis_wrap_core((int32_t)regs->r[6], (int32_t)regs->r[2], val);
@@ -612,7 +841,7 @@ static ABI int32_t native_yebis_factor(void *self, float *out_factor,
 
 static void native_yebis_factor_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_yebis_factor_calls, 1u, memory_order_relaxed);
     const float store_scale = engine_rc_get_xmm_f32(cpu, BBCPU_OFF_V0_F0);
     const float store_offset = engine_rc_get_xmm_f32(cpu, BBCPU_OFF_V1_F0);
@@ -718,8 +947,8 @@ static void mat_apply_textures_core(uint8_t *mat, uint8_t *target) {
 
 /* Exact equivalent of 0x2168a20 (CG::GraphicsContext::updateConstantBuffer).
  * Calls upload_constants_core directly when bind[0x3b] & 4 (and 0x26adb90 verified). */
-static void update_const_buf_core(uint8_t *ctx, const uint8_t *stage_tbl, uint8_t *bind,
-                                  uint32_t a3, uint64_t a4, const void *src,
+static void update_const_buf_core(BbCpu *cpu, uint8_t *ctx, const uint8_t *stage_tbl,
+                                  uint8_t *bind, uint32_t a3, uint64_t a4, const void *src,
                                   uint32_t a6, uint32_t a7, uint64_t rc_rsp) {
     if (!ctx || !bind) return;
     const uint64_t base = g_engine_image_base;
@@ -728,30 +957,30 @@ static void update_const_buf_core(uint8_t *ctx, const uint8_t *stage_tbl, uint8_
 
     if (flags & 0x04u) {
         if (g_has_upload_const) {
-            upload_constants_core(ctx + 0xb3c0u, ctx, stage_tbl, bind, src);
+            upload_constants_core(cpu, ctx + 0xb3c0u, ctx, stage_tbl, bind, src);
         } else {
-            bb_guest_call_abi5((const void *)(uintptr_t)(base + ENG_UPLOAD_CONST_OFFSET),
-                           (uint64_t)(uintptr_t)(ctx + 0xb3c0u),
-                           (uint64_t)(uintptr_t)ctx,
-                           (uint64_t)(uintptr_t)stage_tbl,
-                           (uint64_t)(uintptr_t)bind,
-                           (uint64_t)(uintptr_t)src);
+            eng_call_abi5(cpu, base + ENG_UPLOAD_CONST_OFFSET,
+                          (uint64_t)(uintptr_t)(ctx + 0xb3c0u),
+                          (uint64_t)(uintptr_t)ctx,
+                          (uint64_t)(uintptr_t)stage_tbl,
+                          (uint64_t)(uintptr_t)bind,
+                          (uint64_t)(uintptr_t)src);
         }
-        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+        eng_call_abi1(cpu, base + ENG_UPDATE_CB_FLUSH_OFFSET, gnm_ctx);
         return;
     }
 
     if (flags & 0x20u) {
-        bb_guest_call_abi3((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLAG20_OFFSET),
-                       (uint64_t)(uintptr_t)(ctx + 0xb558u),
-                       (uint64_t)(uintptr_t)ctx,
-                       (uint64_t)(uintptr_t)bind);
+        eng_call_abi3(cpu, base + ENG_UPDATE_CB_FLAG20_OFFSET,
+                      (uint64_t)(uintptr_t)(ctx + 0xb558u),
+                      (uint64_t)(uintptr_t)ctx,
+                      (uint64_t)(uintptr_t)bind);
     }
     if (flags & 0x40u) {
-        bb_guest_call_abi3((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLAG40_OFFSET),
-                       (uint64_t)(uintptr_t)(ctx + 0xb558u),
-                       (uint64_t)(uintptr_t)ctx,
-                       (uint64_t)(uintptr_t)bind);
+        eng_call_abi3(cpu, base + ENG_UPDATE_CB_FLAG40_OFFSET,
+                      (uint64_t)(uintptr_t)(ctx + 0xb558u),
+                      (uint64_t)(uintptr_t)ctx,
+                      (uint64_t)(uintptr_t)bind);
     }
 
     const uint8_t kind = bind[0x38u];
@@ -766,14 +995,14 @@ static void update_const_buf_core(uint8_t *ctx, const uint8_t *stage_tbl, uint8_
             uint32_t a6;
             uint32_t a7;
         } desc = {(uint64_t)(uintptr_t)src, a6, a7};
-        bb_guest_call_abi6((const void *)(uintptr_t)(base + ENG_UPDATE_CB_KIND234_OFFSET),
-                           gnm_ctx,
-                           (uint64_t)(uintptr_t)sub,
-                           (uint64_t)(uintptr_t)&desc,
-                           (uint64_t)a3,
-                           a4,
-                           1u);
-        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+        eng_call_abi6(cpu, base + ENG_UPDATE_CB_KIND234_OFFSET,
+                      gnm_ctx,
+                      (uint64_t)(uintptr_t)sub,
+                      (uint64_t)(uintptr_t)&desc,
+                      (uint64_t)a3,
+                      a4,
+                      1u);
+        eng_call_abi1(cpu, base + ENG_UPDATE_CB_FLUSH_OFFSET, gnm_ctx);
         return;
     }
     if (kind == 1u) {
@@ -787,13 +1016,13 @@ static void update_const_buf_core(uint8_t *ctx, const uint8_t *stage_tbl, uint8_
             size = engine_load_u32(sub + 0x14u);
         }
         const uint64_t aligned_size = ((uint64_t)size + 3ull) & 0x1fffffffcull;
-        bb_guest_call_abi5((const void *)(uintptr_t)(base + ENG_UPDATE_CB_KIND1_OFFSET),
-                       gnm_ctx,
-                       (uint64_t)(uintptr_t)sub,
-                       (uint64_t)(uintptr_t)src,
-                       (uint64_t)off,
-                       aligned_size);
-        bb_guest_call_abi1((const void *)(uintptr_t)(base + ENG_UPDATE_CB_FLUSH_OFFSET), gnm_ctx);
+        eng_call_abi5(cpu, base + ENG_UPDATE_CB_KIND1_OFFSET,
+                      gnm_ctx,
+                      (uint64_t)(uintptr_t)sub,
+                      (uint64_t)(uintptr_t)src,
+                      (uint64_t)off,
+                      aligned_size);
+        eng_call_abi1(cpu, base + ENG_UPDATE_CB_FLUSH_OFFSET, gnm_ctx);
     }
 }
 
@@ -1120,6 +1349,404 @@ static void occ_update_query_state_core(uint8_t *node, uint8_t *ctx) {
     occ_update_query_state_depth(node, ctx, 0u);
 }
 
+/* Inlined exact equivalent of 0x0e43610. */
+static inline uint64_t gparam_get_param_array(const uint8_t *obj, int32_t idx,
+                                              uint8_t *out_count) {
+    const uint64_t beg = engine_load_u64(obj + 0xa0u);
+    const uint64_t end = engine_load_u64(obj + 0xa8u);
+    const int64_t len = (int64_t)(end - beg) >> 3;
+    if ((uint64_t)(int64_t)idx >= (uint64_t)len) return 0u;
+    const uint64_t entry = engine_load_u64(
+        (const uint8_t *)(uintptr_t)(beg + (size_t)(int64_t)idx * 8u));
+    if (!entry) return 0u;
+    *out_count = *(const uint8_t *)(uintptr_t)(entry + 0x20u);
+    return engine_load_u64((const uint8_t *)(uintptr_t)(entry + 0x10u));
+}
+
+static inline float gparam_compute_weight(float num, float denom) {
+    if (0.0f >= denom) return 1.0f;
+    const float ratio = num / denom;
+    if (0.0f > ratio) return 0.0f;
+    return (1.0f < ratio) ? 1.0f : ratio;
+}
+
+static inline const uint8_t *gparam_find_key_node(const uint8_t *obj, uint32_t key) {
+    uint64_t node = engine_load_u64(obj + 0x30u);
+    while (node != 0u) {
+        const uint8_t *np = (const uint8_t *)(uintptr_t)node;
+        if (engine_load_u32(np + 0x18u) == key) return np;
+        node = engine_load_u64(np + 0x10u);
+    }
+    return NULL;
+}
+
+static void gparam_dispatch_lerp(uint64_t target_fn, uint64_t obj, uint32_t key,
+                                 uint64_t src_addr, uint64_t dst_addr, float w) {
+    const uint64_t base = g_engine_image_base;
+    const uint64_t off = target_fn - base;
+    const uint8_t *objp = (const uint8_t *)(uintptr_t)obj;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)src_addr;
+    uint8_t *dst = (uint8_t *)(uintptr_t)dst_addr;
+
+    if (off == ENG_LERP_F32_OFFSET && (g_gparam_lerp_mask & (1u << 0))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        float res;
+        if (0.0f >= w) {
+            res = engine_load_f32(src);
+        } else {
+            const float target = engine_load_f32(np + 0x1cu);
+            if (w >= 1.0f) {
+                res = target;
+            } else {
+                res = (target * w) + (engine_load_f32(src) * (1.0f - w));
+            }
+        }
+        engine_store_f32(dst, res);
+        return;
+    }
+    if (off == ENG_LERP_F4_OFFSET && (g_gparam_lerp_mask & (1u << 1))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        if (0.0f >= w) {
+            memcpy(dst, src, 16u);
+        } else if (w >= 1.0f) {
+            memcpy(dst, np + 0x20u, 16u);
+        } else {
+#if defined(__ARM_NEON)
+            const float32x4_t t = engine_load_f32x4(np + 0x20u);
+            const float32x4_t s = engine_load_f32x4(src);
+            const float32x4_t r = vaddq_f32(vmulq_f32(t, vdupq_n_f32(w)),
+                                            vmulq_f32(s, vdupq_n_f32(1.0f - w)));
+            engine_store_f32x4(dst, r);
+#else
+            float t[4], s[4], r[4];
+            memcpy(t, np + 0x20u, 16u);
+            memcpy(s, src, 16u);
+            const float inv = 1.0f - w;
+            for (int k = 0; k < 4; ++k) r[k] = (t[k] * w) + (s[k] * inv);
+            memcpy(dst, r, 16u);
+#endif
+        }
+        return;
+    }
+    if (off == ENG_LERP_U32_OFFSET && (g_gparam_lerp_mask & (1u << 2))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        uint32_t res;
+        if (0.0f >= w) {
+            res = engine_load_u32(src);
+        } else {
+            const uint32_t target = engine_load_u32(np + 0x1cu);
+            if (w >= 1.0f) {
+                res = target;
+            } else {
+                const float tf = (float)target;
+                const float sf = (float)engine_load_u32(src);
+                res = x86_cvttss2si64_lo32((tf * w) + (sf * (1.0f - w)));
+            }
+        }
+        engine_store_u32(dst, res);
+        return;
+    }
+    if (off == ENG_LERP_U8_COPY_OFFSET && (g_gparam_lerp_mask & (1u << 3))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        dst[0] = np[0x1cu];
+        return;
+    }
+    if (off == ENG_LERP_I32_OFFSET && (g_gparam_lerp_mask & (1u << 4))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        int32_t res;
+        if (0.0f >= w) {
+            res = engine_load_i32(src);
+        } else {
+            const int32_t target = engine_load_i32(np + 0x1cu);
+            if (w >= 1.0f) {
+                res = target;
+            } else {
+                const float tf = (float)target;
+                const float sf = (float)engine_load_i32(src);
+                res = x86_cvttss2si32((tf * w) + (sf * (1.0f - w)));
+            }
+        }
+        engine_store_i32(dst, res);
+        return;
+    }
+    if (off == ENG_LERP_U8_OFFSET && (g_gparam_lerp_mask & (1u << 5))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        uint8_t res;
+        if (0.0f >= w) {
+            res = src[0];
+        } else {
+            const uint8_t target = np[0x1cu];
+            if (w >= 1.0f) {
+                res = target;
+            } else {
+                const float tf = (float)target;
+                const float sf = (float)src[0];
+                res = (uint8_t)(uint32_t)x86_cvttss2si32((tf * w) + (sf * (1.0f - w)));
+            }
+        }
+        dst[0] = res;
+        return;
+    }
+    if (off == ENG_LERP_I16_OFFSET && (g_gparam_lerp_mask & (1u << 6))) {
+        const uint8_t *np = gparam_find_key_node(objp, key);
+        if (!np) return;
+        uint16_t res;
+        if (0.0f >= w) {
+            res = engine_load_u16(src);
+        } else {
+            const int16_t target = engine_load_i16(np + 0x1cu);
+            if (w >= 1.0f) {
+                res = (uint16_t)target;
+            } else {
+                const float tf = (float)target;
+                const float sf = (float)engine_load_i16(src);
+                res = (uint16_t)(uint32_t)x86_cvttss2si32((tf * w) + (sf * (1.0f - w)));
+            }
+        }
+        engine_store_u16(dst, res);
+        return;
+    }
+
+    const uint64_t gpr[6] = {obj, (uint64_t)key, src_addr, dst_addr, 0u, 0u};
+    uint8_t xmm[8][16];
+    memset(xmm, 0, sizeof(xmm));
+    memcpy(xmm[0], &w, sizeof(w));
+    uint64_t out_gpr[2] = {0u, 0u};
+    uint8_t out_xmm[2][16];
+    memset(out_xmm, 0, sizeof(out_xmm));
+    bbcpu_call_full((uintptr_t)target_fn, gpr, xmm, out_gpr, out_xmm);
+}
+
+/* Exact equivalent of 0x21880a0 (FD4::GparamBlendWorker). */
+static void gparam_blend_worker_core(BbCpu *cpu, uint8_t *self, const uint8_t *range) {
+    const uint64_t base = g_engine_image_base;
+    int32_t idx = engine_load_i32(range + 0x00u);
+    const int32_t end_idx = engine_load_i32(range + 0x04u);
+
+    for (; idx < end_idx; ++idx) {
+        const uint64_t vec_beg = engine_load_u64(self + 0x10u);
+        const uint64_t vec_end = engine_load_u64(self + 0x18u);
+        const int64_t vec_len = (int64_t)(vec_end - vec_beg) >> 3;
+        if ((uint64_t)(int64_t)idx >= (uint64_t)vec_len) {
+            eng_call_abi1(cpu, base + ENG_GPARAM_OOB_THROW_OFFSET,
+                          base + ENG_STR_BAD_VEC_SUBSCRIPT_OFFSET);
+            return;
+        }
+
+        uint8_t *item = (uint8_t *)(uintptr_t)engine_load_u64(
+            (const uint8_t *)(uintptr_t)(vec_beg + (size_t)(int64_t)idx * 8u));
+        if (item[0x28u] == 0u) continue;
+
+        float w1;
+        if (item[0x09u] != 0u) {
+            const float elapsed = engine_load_f32(item + 0x0cu) + engine_load_f32(self + 0x40u);
+            engine_store_f32(item + 0x0cu, elapsed);
+            const float dur = engine_load_f32(item + 0x10u);
+            if (elapsed > dur) {
+                engine_store_u32(item + 0x0cu, 0u);
+                engine_store_u32(item + 0x10u, 0u);
+                item[0x09u] = 0u;
+                w1 = 1.0f;
+            } else {
+                w1 = gparam_compute_weight(elapsed, dur);
+            }
+        } else {
+            w1 = gparam_compute_weight(engine_load_f32(item + 0x0cu),
+                                       engine_load_f32(item + 0x10u));
+        }
+        if (item[0x14u] != 0u) {
+            w1 = engine_load_f32(item + 0x18u);
+        }
+
+        const uint32_t k1 = engine_load_u32(item + 0x1cu);
+        const uint32_t k2 = engine_load_u32(item + 0x20u);
+        const uint32_t param_a = engine_load_u32(item + 0x24u);
+
+        const uint8_t *map1 = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x30u);
+        const uint64_t node1 = dinkum_find_u32(map1, k1);
+        if (node1 == engine_load_u64(map1 + 0x08u)) continue;
+
+        const uint8_t *map2 = (const uint8_t *)(uintptr_t)(node1 + 0x18u);
+        const uint64_t node2 = dinkum_find_u32(map2, k2);
+        if (node2 == engine_load_u64(map2 + 0x08u)) continue;
+
+        uint8_t did_update = 0u;
+        for (uint64_t slot = 0u; slot < 0x11u; ++slot) {
+            const uint8_t *ent = (const uint8_t *)(uintptr_t)(node2 + slot * 24u);
+            const uint8_t flag59 = ent[0x20u];
+            const float w2 = gparam_compute_weight(engine_load_f32(ent + 0x24u),
+                                                   engine_load_f32(ent + 0x28u));
+            const uint64_t k3 = engine_load_u64(ent + 0x18u);
+
+            const uint8_t *map3 = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x38u);
+            const uint64_t node3 = dinkum_find_u64_masked_hash(map3, k3);
+            if (node3 == engine_load_u64(map3 + 0x08u)) continue;
+
+            uint8_t arr_count = 0u;
+            const uint8_t *table_obj = (const uint8_t *)(uintptr_t)engine_load_u64(
+                (const uint8_t *)(uintptr_t)(node3 + 0x418u));
+            const uint64_t arr = gparam_get_param_array(table_obj, (int32_t)k1, &arr_count);
+            if (arr == 0u) continue;
+
+            if (item[0x38u] != 0u) {
+                const uint32_t n = engine_load_u32(item + 0x2cu);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint64_t recs = engine_load_u64(item + 0x30u);
+                    const uint8_t *rec = (const uint8_t *)(uintptr_t)(recs + 8u + (size_t)i * 0x28u);
+                    const uint64_t arg3 = engine_load_u64(rec + 0x10u);
+                    const uint64_t arg2 = engine_load_u64(rec + 0x08u);
+                    if (arg3 == 0u || arg2 == 0u || rec[0x1cu] == 0u) continue;
+                    const uint32_t obj_idx = engine_load_u32(rec + 0x00u);
+                    if ((uint32_t)arr_count <= obj_idx) continue;
+                    const uint64_t obj = engine_load_u64(
+                        (const uint8_t *)(uintptr_t)(arr + (size_t)obj_idx * 8u));
+                    if (obj == 0u) continue;
+                    const uint64_t vtbl = engine_load_u64((const uint8_t *)(uintptr_t)obj);
+                    const uint64_t fn68 = engine_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x68u));
+                    eng_call_abi3(cpu, (uintptr_t)fn68, obj, (uint64_t)param_a, arg2);
+                    did_update = 1u;
+                }
+            }
+
+            const uint32_t n = engine_load_u32(item + 0x2cu);
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint64_t recs = engine_load_u64(item + 0x30u);
+                const uint8_t *rec = (const uint8_t *)(uintptr_t)(recs + (size_t)i * 0x28u);
+                const uint64_t src_addr = engine_load_u64(rec + 0x18u);
+                const uint64_t dst_addr = engine_load_u64(rec + 0x10u);
+                if (src_addr == 0u || dst_addr == 0u || rec[0x24u] == 0u) continue;
+                const uint32_t obj_idx = engine_load_u32(rec + 0x08u);
+                if ((uint32_t)arr_count <= obj_idx) continue;
+                const uint64_t obj = engine_load_u64(
+                    (const uint8_t *)(uintptr_t)(arr + (size_t)obj_idx * 8u));
+                if (obj == 0u) continue;
+                const uint64_t vtbl = engine_load_u64((const uint8_t *)(uintptr_t)obj);
+                const uint64_t fn88 = engine_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x88u));
+                if (flag59 != 0u) {
+                    gparam_dispatch_lerp(fn88, obj, param_a, src_addr, dst_addr, w2);
+                    did_update = 1u;
+                } else {
+                    gparam_dispatch_lerp(fn88, obj, param_a, src_addr, dst_addr, w1);
+                }
+            }
+
+            item[0x40u] = did_update & 1u;
+            item[0x38u] = 0u;
+        }
+    }
+}
+
+/* Exact equivalent of 0x22928a0 (Frustum::testAABB). */
+static uint32_t frustum_test_aabb_core(const uint8_t *frustum, const uint8_t *aabb) {
+#if defined(__ARM_NEON)
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const uint32x4_t w_one_u = {0u, 0u, 0u, 0x3f800000u};
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+
+    const float32x4_t fmax = engine_load_f32x4(frustum + 0x230u);
+    const float32x4_t fmin = engine_load_f32x4(frustum + 0x220u);
+    const float32x4_t raw_min = engine_load_f32x4(aabb + 0x00u);
+    const float32x4_t raw_max = engine_load_f32x4(aabb + 0x10u);
+
+    const uint32x4_t out_mask = vandq_u32(
+        vorrq_u32(vcltq_f32(fmax, raw_min), vcltq_f32(raw_max, fmin)), xyz_mask);
+    if (vmaxvq_u32(out_mask) != 0u) return 0u;
+
+    const float32x4_t bmin = vreinterpretq_f32_u32(
+        vorrq_u32(vandq_u32(vreinterpretq_u32_f32(raw_min), xyz_mask), w_one_u));
+    const float32x4_t bmax = vreinterpretq_f32_u32(
+        vorrq_u32(vandq_u32(vreinterpretq_u32_f32(raw_max), xyz_mask), w_one_u));
+
+    uint32_t partial = 0u;
+    for (int i = 0; i < 6; ++i) {
+        const float32x4_t plane = engine_load_f32x4(frustum + 0x160u + (size_t)i * 0x10u);
+        const float32x4_t p_xyz = vreinterpretq_f32_u32(
+            vandq_u32(vreinterpretq_u32_f32(plane), xyz_mask));
+        const uint32x4_t ge0 = vcleq_f32(zero, p_xyz);
+
+        const float32x4_t p_pos = vbslq_f32(ge0, bmin, bmax);
+        const float32x4_t prod = vmulq_f32(plane, p_pos);
+        float f[4];
+        vst1q_f32(f, prod);
+        if (0.0f < ((f[0] + f[1]) + (f[2] + f[3]))) return 0u;
+
+        const float32x4_t p_neg = vbslq_f32(ge0, bmax, bmin);
+        const float32x4_t prod2 = vmulq_f32(plane, p_neg);
+        vst1q_f32(f, prod2);
+        if (0.0f < ((f[0] + f[1]) + (f[2] + f[3]))) partial = 1u;
+    }
+    return 2u - partial;
+#else
+    float fmax[4], fmin[4], raw_min[4], raw_max[4];
+    memcpy(fmax, frustum + 0x230u, 16u);
+    memcpy(fmin, frustum + 0x220u, 16u);
+    memcpy(raw_min, aabb + 0x00u, 16u);
+    memcpy(raw_max, aabb + 0x10u, 16u);
+    for (int k = 0; k < 3; ++k) {
+        if (fmax[k] < raw_min[k] || raw_max[k] < fmin[k]) return 0u;
+    }
+    const float bmin[4] = {raw_min[0], raw_min[1], raw_min[2], 1.0f};
+    const float bmax[4] = {raw_max[0], raw_max[1], raw_max[2], 1.0f};
+    uint32_t partial = 0u;
+    for (int i = 0; i < 6; ++i) {
+        float plane[4], f[4];
+        memcpy(plane, frustum + 0x160u + (size_t)i * 0x10u, 16u);
+        int ge0[4];
+        for (int k = 0; k < 3; ++k) ge0[k] = (0.0f <= plane[k]);
+        ge0[3] = 1;
+        for (int k = 0; k < 4; ++k) f[k] = plane[k] * (ge0[k] ? bmin[k] : bmax[k]);
+        if (0.0f < ((f[0] + f[1]) + (f[2] + f[3]))) return 0u;
+        for (int k = 0; k < 4; ++k) f[k] = plane[k] * (ge0[k] ? bmax[k] : bmin[k]);
+        if (0.0f < ((f[0] + f[1]) + (f[2] + f[3]))) partial = 1u;
+    }
+    return 2u - partial;
+#endif
+}
+
+/* Exact equivalent of 0x22e7140 (FD4::GparamTable::lookupEntry). */
+static uint64_t gparam_table_lookup_core(uint8_t *tbl, const uint8_t *key_ptr) {
+    uint32_t k1 = engine_load_u32(key_ptr + 0x00u);
+    uint32_t k2 = engine_load_u32(key_ptr + 0x04u);
+    if (k1 == 0xffffffffu && k2 == 0xffffffffu) {
+        k1 = 1u;
+        k2 = 0u;
+    }
+
+    const uint8_t *outer_map = tbl + 0x310u;
+    const uint64_t outer_end = engine_load_u64(outer_map + 0x08u);
+    const uint64_t outer_node = dinkum_find_u32(outer_map, k1);
+    if (outer_node != outer_end) {
+        const uint8_t *inner_map =
+            (const uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(outer_node + 0x18u));
+        const uint64_t inner_node = dinkum_find_u32(inner_map, k2);
+        if (inner_node != engine_load_u64(inner_map + 0x08u)) {
+            return engine_load_u64((const uint8_t *)(uintptr_t)(inner_node + 0x18u));
+        }
+    }
+
+    /* Fallback lookup for (1, 0). */
+    const uint64_t fb_outer = dinkum_find_u32(outer_map, 1u);
+    if (fb_outer != outer_end) {
+        const uint8_t *inner_map =
+            (const uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(fb_outer + 0x18u));
+        const uint64_t inner_end = engine_load_u64(inner_map + 0x08u);
+        uint64_t stop = inner_end;
+        const uint64_t first = dinkum_bucket_first(inner_map, dinkum_hash_u64(0u), &stop);
+        if (first != inner_end && first != stop &&
+            engine_load_u32((const uint8_t *)(uintptr_t)(first + 0x10u)) == 0u) {
+            return engine_load_u64((const uint8_t *)(uintptr_t)(first + 0x18u));
+        }
+    }
+
+    return (uint64_t)(uintptr_t)(tbl + 0x670u);
+}
+
 static ABI uint32_t native_frustum_test_plane(const void *frustum, const void *mask_ptr) {
     atomic_fetch_add_explicit(&g_frustum_test_calls, 1u, memory_order_relaxed);
     return frustum_test_plane_core((const uint8_t *)frustum, (const uint8_t *)mask_ptr);
@@ -1127,7 +1754,7 @@ static ABI uint32_t native_frustum_test_plane(const void *frustum, const void *m
 
 static void native_frustum_test_plane_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_frustum_test_calls, 1u, memory_order_relaxed);
     regs->r[0] = (uint64_t)frustum_test_plane_core((const uint8_t *)(uintptr_t)regs->r[7],
                                                    (const uint8_t *)(uintptr_t)regs->r[6]);
@@ -1141,7 +1768,7 @@ static ABI void native_mat_apply_textures(void *mat, void *target) {
 
 static void native_mat_apply_textures_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_mat_apply_tex_calls, 1u, memory_order_relaxed);
     mat_apply_textures_core((uint8_t *)(uintptr_t)regs->r[7],
                             (uint8_t *)(uintptr_t)regs->r[6]);
@@ -1152,15 +1779,16 @@ static ABI void native_update_const_buf(void *ctx, const void *stage_tbl, void *
                                         uint32_t a3, uint64_t a4, const void *src,
                                         uint32_t a6, uint32_t a7) {
     atomic_fetch_add_explicit(&g_update_cb_calls, 1u, memory_order_relaxed);
-    update_const_buf_core((uint8_t *)ctx, (const uint8_t *)stage_tbl, (uint8_t *)bind,
+    update_const_buf_core(NULL, (uint8_t *)ctx, (const uint8_t *)stage_tbl, (uint8_t *)bind,
                           a3, a4, src, a6, a7, 0u);
 }
 
 static void native_update_const_buf_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_update_cb_calls, 1u, memory_order_relaxed);
-    update_const_buf_core((uint8_t *)(uintptr_t)regs->r[7],
+    update_const_buf_core(cpu,
+                          (uint8_t *)(uintptr_t)regs->r[7],
                           (const uint8_t *)(uintptr_t)regs->r[6],
                           (uint8_t *)(uintptr_t)regs->r[2],
                           (uint32_t)regs->r[1],
@@ -1177,7 +1805,7 @@ static ABI void native_occ_mark_invis(void *node) {
 
 static void native_occ_mark_invis_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_occ_mark_invis_calls, 1u, memory_order_relaxed);
     occ_mark_children_invisible_core((uint8_t *)(uintptr_t)regs->r[7]);
     regs->rip = engine_pop_ret_rc(regs);
@@ -1190,10 +1818,69 @@ static ABI void native_occ_update_query_state(void *node, void *ctx) {
 
 static void native_occ_update_query_state_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
-    bbcpu_note_native_call();
+    bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_occ_update_calls, 1u, memory_order_relaxed);
     occ_update_query_state_core((uint8_t *)(uintptr_t)regs->r[7],
                                 (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_gparam_blend_worker(void *self, const void *range) {
+    atomic_fetch_add_explicit(&g_gparam_blend_calls, 1u, memory_order_relaxed);
+    gparam_blend_worker_core(NULL, (uint8_t *)self, (const uint8_t *)range);
+}
+
+static void native_gparam_blend_worker_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_gparam_blend_calls, 1u, memory_order_relaxed);
+    gparam_blend_worker_core(cpu,
+                             (uint8_t *)(uintptr_t)regs->r[7],
+                             (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI uint64_t native_alloc_bucket(void *pool, uint64_t *handle, uint64_t size) {
+    atomic_fetch_add_explicit(&g_alloc_bucket_calls, 1u, memory_order_relaxed);
+    return alloc_bucket_core(NULL, (uint8_t *)pool, handle, size);
+}
+
+static void native_alloc_bucket_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_alloc_bucket_calls, 1u, memory_order_relaxed);
+    regs->r[0] = alloc_bucket_core(cpu,
+                                   (uint8_t *)(uintptr_t)regs->r[7],
+                                   (uint64_t *)(uintptr_t)regs->r[6],
+                                   regs->r[2]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI uint32_t native_frustum_test_aabb(const void *frustum, const void *aabb) {
+    atomic_fetch_add_explicit(&g_frustum_aabb_calls, 1u, memory_order_relaxed);
+    return frustum_test_aabb_core((const uint8_t *)frustum, (const uint8_t *)aabb);
+}
+
+static void native_frustum_test_aabb_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_frustum_aabb_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)frustum_test_aabb_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                  (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI uint64_t native_gparam_table_lookup(void *tbl, const void *key_ptr) {
+    atomic_fetch_add_explicit(&g_gparam_lookup_calls, 1u, memory_order_relaxed);
+    return gparam_table_lookup_core((uint8_t *)tbl, (const uint8_t *)key_ptr);
+}
+
+static void native_gparam_table_lookup_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_gparam_lookup_calls, 1u, memory_order_relaxed);
+    regs->r[0] = gparam_table_lookup_core((uint8_t *)(uintptr_t)regs->r[7],
+                                          (const uint8_t *)(uintptr_t)regs->r[6]);
     regs->rip = engine_pop_ret_rc(regs);
 }
 
@@ -1227,6 +1914,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       (const void *)native_upload_constants,
                                       native_upload_constants_rc);
     g_has_upload_const = uc;
+    g_direct_upload_memcpy = uc;
     const int yf = engine_install_one(image_base, ENG_YEBIS_FACTOR_OFFSET, ENG_YEBIS_FACTOR_SIZE,
                                       ENG_YEBIS_FACTOR_FNV1A,
                                       (const void *)native_yebis_factor,
@@ -1272,6 +1960,46 @@ void runtime_engine_native_load(uint64_t image_base) {
                              native_occ_update_query_state_rc)
         : 0;
 
+    uint32_t lerp_mask = 0u;
+    if (engine_verify_hash(image_base, ENG_LERP_F32_OFFSET, ENG_LERP_F32_SIZE, ENG_LERP_F32_FNV1A))
+        lerp_mask |= (1u << 0);
+    if (engine_verify_hash(image_base, ENG_LERP_F4_OFFSET, ENG_LERP_F4_SIZE, ENG_LERP_F4_FNV1A))
+        lerp_mask |= (1u << 1);
+    if (engine_verify_hash(image_base, ENG_LERP_U32_OFFSET, ENG_LERP_U32_SIZE, ENG_LERP_U32_FNV1A))
+        lerp_mask |= (1u << 2);
+    if (engine_verify_hash(image_base, ENG_LERP_U8_COPY_OFFSET, ENG_LERP_U8_COPY_SIZE, ENG_LERP_U8_COPY_FNV1A))
+        lerp_mask |= (1u << 3);
+    if (engine_verify_hash(image_base, ENG_LERP_I32_OFFSET, ENG_LERP_I32_SIZE, ENG_LERP_I32_FNV1A))
+        lerp_mask |= (1u << 4);
+    if (engine_verify_hash(image_base, ENG_LERP_U8_OFFSET, ENG_LERP_U8_SIZE, ENG_LERP_U8_FNV1A))
+        lerp_mask |= (1u << 5);
+    if (engine_verify_hash(image_base, ENG_LERP_I16_OFFSET, ENG_LERP_I16_SIZE, ENG_LERP_I16_FNV1A))
+        lerp_mask |= (1u << 6);
+    g_gparam_lerp_mask = lerp_mask;
+
+    const int gparam_helper_ok = engine_verify_hash(image_base, ENG_GPARAM_ARRAY_HELPER_OFFSET,
+                                                    ENG_GPARAM_ARRAY_HELPER_SIZE,
+                                                    ENG_GPARAM_ARRAY_HELPER_FNV1A);
+    const int gbw = gparam_helper_ok
+        ? engine_install_one(image_base, ENG_GPARAM_BLEND_OFFSET, ENG_GPARAM_BLEND_SIZE,
+                             ENG_GPARAM_BLEND_FNV1A,
+                             (const void *)native_gparam_blend_worker,
+                             native_gparam_blend_worker_rc)
+        : 0;
+    const int ab = engine_install_one(image_base, ENG_ALLOC_BUCKET_OFFSET, ENG_ALLOC_BUCKET_SIZE,
+                                      ENG_ALLOC_BUCKET_FNV1A,
+                                      (const void *)native_alloc_bucket,
+                                      native_alloc_bucket_rc);
+    g_has_alloc_bucket = ab;
+    const int fa = engine_install_one(image_base, ENG_FRUSTUM_AABB_OFFSET, ENG_FRUSTUM_AABB_SIZE,
+                                      ENG_FRUSTUM_AABB_FNV1A,
+                                      (const void *)native_frustum_test_aabb,
+                                      native_frustum_test_aabb_rc);
+    const int gl = engine_install_one(image_base, ENG_GPARAM_LOOKUP_OFFSET, ENG_GPARAM_LOOKUP_SIZE,
+                                      ENG_GPARAM_LOOKUP_FNV1A,
+                                      (const void *)native_gparam_table_lookup,
+                                      native_gparam_table_lookup_rc);
+
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
     if (!yf) printf("Engine native: unexpected yebisFactor (0xbdbe90), left to the game\n");
@@ -1286,14 +2014,26 @@ void runtime_engine_native_load(uint64_t image_base) {
         printf("Engine native: unexpected occUpdateQueryState (0x2287920%s), left to the game\n",
                occ_helpers_ok ? "" : "/helper");
     }
-    const int total = uc + yw + yf + ft + mt + cb + omi + oup;
+    if (!gbw) {
+        printf("Engine native: unexpected gparamBlendWorker (0x21880a0%s), left to the game\n",
+               gparam_helper_ok ? "" : "/helper 0xe43610");
+    } else if (lerp_mask != 0x7fu) {
+        printf("Engine native: gparamBlendWorker lerp mask 0x%02x (unverified targets fall back)\n",
+               lerp_mask);
+    }
+    if (!ab) printf("Engine native: unexpected allocBucket (0x26addc0), left to the game\n");
+    if (!fa) printf("Engine native: unexpected frustumTestAABB (0x22928a0), left to the game\n");
+    if (!gl) printf("Engine native: unexpected gparamTableLookup (0x22e7140), left to the game\n");
+
+    const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl;
     if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 8 kernels enabled "
+        printf("Engine native: %d of 12 kernels enabled "
                "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
                "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
-               "occUpdateQueryState=%d; 0x1d6f9d0 left to recomp)\n",
-               total, uc, yw, yf, ft, mt, cb, omi, oup);
+               "occUpdateQueryState=%d, gparamBlendWorker=%d[lerp=0x%02x], allocBucket=%d, "
+               "frustumTestAABB=%d, gparamTableLookup=%d; 0x1d6f9d0 left to recomp)\n",
+               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl);
     }
 }
 
@@ -1307,12 +2047,18 @@ void runtime_engine_native_report(void) {
     const uint64_t cb = atomic_load_explicit(&g_update_cb_calls, memory_order_relaxed);
     const uint64_t omi = atomic_load_explicit(&g_occ_mark_invis_calls, memory_order_relaxed);
     const uint64_t oup = atomic_load_explicit(&g_occ_update_calls, memory_order_relaxed);
+    const uint64_t gbw = atomic_load_explicit(&g_gparam_blend_calls, memory_order_relaxed);
+    const uint64_t ab = atomic_load_explicit(&g_alloc_bucket_calls, memory_order_relaxed);
+    const uint64_t fa = atomic_load_explicit(&g_frustum_aabb_calls, memory_order_relaxed);
+    const uint64_t gl = atomic_load_explicit(&g_gparam_lookup_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
-           "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu\n",
+           "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
+           "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
-           (unsigned long long)omi, (unsigned long long)oup);
+           (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
+           (unsigned long long)ab, (unsigned long long)fa, (unsigned long long)gl);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -1325,6 +2071,15 @@ void runtime_engine_native_set_test_upload_const(int has_upload_const) {
     g_has_upload_const = has_upload_const;
 }
 
+void runtime_engine_native_set_test_upload_fast(int direct_memcpy, int has_alloc_bucket) {
+    g_direct_upload_memcpy = direct_memcpy;
+    g_has_alloc_bucket = has_alloc_bucket;
+}
+
+void runtime_engine_native_set_test_gparam_lerp_mask(uint32_t mask) {
+    g_gparam_lerp_mask = mask;
+}
+
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                           uint64_t *out_offsets, size_t *out_sizes,
                                           int max_count, int *out_count) {
@@ -1334,7 +2089,7 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[8] = {
+    const struct Entry entries[12] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
@@ -1351,8 +2106,16 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
          (const void *)native_occ_mark_invis, native_occ_mark_invis_rc},
         {ENG_OCC_UPDATE_OFFSET, ENG_OCC_UPDATE_SIZE,
          (const void *)native_occ_update_query_state, native_occ_update_query_state_rc},
+        {ENG_GPARAM_BLEND_OFFSET, ENG_GPARAM_BLEND_SIZE,
+         (const void *)native_gparam_blend_worker, native_gparam_blend_worker_rc},
+        {ENG_ALLOC_BUCKET_OFFSET, ENG_ALLOC_BUCKET_SIZE,
+         (const void *)native_alloc_bucket, native_alloc_bucket_rc},
+        {ENG_FRUSTUM_AABB_OFFSET, ENG_FRUSTUM_AABB_SIZE,
+         (const void *)native_frustum_test_aabb, native_frustum_test_aabb_rc},
+        {ENG_GPARAM_LOOKUP_OFFSET, ENG_GPARAM_LOOKUP_SIZE,
+         (const void *)native_gparam_table_lookup, native_gparam_table_lookup_rc},
     };
-    const int n = max_count < 8 ? max_count : 8;
+    const int n = max_count < 12 ? max_count : 12;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;
