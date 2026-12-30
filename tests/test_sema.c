@@ -254,6 +254,46 @@ static void fast_slow_stress(void) {
     atomic_store_explicit(&ctx.stop,1,memory_order_release);
     for (int i=0;i<8;++i) assert(pthread_join(storm_h[i],NULL)==0);
 }
+/* Strict 2-waiter / 1-signaler exact-token handoff regression test.
+ * Catches lost wakeups when a waiter slips in between unlock and signal on a shared condvar. */
+typedef struct {
+    uint32_t id;
+    int per_waiter;
+    _Atomic int done_waiters;
+    _Atomic int timeouts;
+} HandoffCtx;
+static void *handoff_waiter(void *arg) {
+    HandoffCtx *c=arg;
+    for (int i=0;i<c->per_waiter;++i) {
+        uint32_t t=1000000;
+        int32_t r=wait_sem(c->id,1,&t);
+        if (r!=0) {
+            atomic_fetch_add_explicit(&c->timeouts,1,memory_order_relaxed);
+            assert(r==0);
+        }
+    }
+    atomic_fetch_add_explicit(&c->done_waiters,1,memory_order_release);
+    return NULL;
+}
+static void lost_wakeup_regression(void) {
+    enum { WAITERS = 2, PER_WAITER = 1000, TOTAL = WAITERS * PER_WAITER };
+    uint32_t id=0;
+    assert(create(&id,"handoff",1,0,TOTAL,NULL)==0);
+    HandoffCtx c={.id=id,.per_waiter=PER_WAITER};
+    atomic_init(&c.done_waiters,0);
+    atomic_init(&c.timeouts,0);
+    pthread_t w[WAITERS];
+    for (int i=0;i<WAITERS;++i) assert(pthread_create(&w[i],NULL,handoff_waiter,&c)==0);
+    for (int i=0;i<TOTAL;++i) {
+        assert(signal_sem(id,1)==0);
+        if ((i & 7)==0) sched_yield();
+    }
+    for (int i=0;i<WAITERS;++i) assert(pthread_join(w[i],NULL)==0);
+    assert(atomic_load(&c.done_waiters)==WAITERS);
+    assert(atomic_load(&c.timeouts)==0);
+    assert((uint32_t)poll_sem(id,1)==0x80020010);
+    assert(delete_sem(id)==0);
+}
 int main(int argc,char **argv) {
     setup();
     if (argc>1 && !strcmp(argv[1],"--priority")) {
@@ -267,7 +307,7 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--concurrency")) concurrency();
     else if (argc>1 && !strcmp(argv[1],"--cancel-delete")) cancellation();
-    else { lifecycle(); fast_slow_stress(); }
+    else { lifecycle(); fast_slow_stress(); lost_wakeup_regression(); }
     puts("PASS: semaphore contracts");
     return 0;
 }

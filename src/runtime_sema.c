@@ -30,6 +30,7 @@
 typedef struct Waiter {
     int32_t need, result;
     int done;
+    pthread_cond_t *event;
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
@@ -37,7 +38,6 @@ typedef struct Sema {
     _Alignas(SEMA_CACHE_ALIGN) _Atomic uint64_t fast_state;
     _Atomic int32_t maximum;
     pthread_mutex_t lock;
-    pthread_cond_t wake_cond;
     uint32_t id, gen, attr;
     int32_t count, initial;
     unsigned active;
@@ -49,16 +49,23 @@ static pthread_mutex_t reg_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t init_once=PTHREAD_ONCE_INIT;
 static _Atomic int sema_inited;
 static int sema_stats_enabled;
+static pthread_key_t waiter_cond_key;
+static _Thread_local pthread_cond_t *tls_waiter_cond;
 static uint32_t next_hint=1;
 static _Atomic size_t created, deleted, acquired, signaled, timed_out, contended;
 static void host_check(int e) {
     if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); exit(21); }
 }
+static void waiter_cond_dtor(void *p) {
+    pthread_cond_t *c=p;
+    tls_waiter_cond=NULL;
+    if (!c) return;
+    pthread_cond_destroy(c);
+    free(c);
+}
 static void init_sema_subsystem(void) {
-    for (uint32_t i=0;i<SEMA_SLOTS;++i) {
-        host_check(pthread_mutex_init(&slots[i].lock,NULL));
-        host_check(bb_cond_init_monotonic(&slots[i].wake_cond));
-    }
+    for (uint32_t i=0;i<SEMA_SLOTS;++i) host_check(pthread_mutex_init(&slots[i].lock,NULL));
+    host_check(pthread_key_create(&waiter_cond_key,waiter_cond_dtor));
     const char *st=getenv("BB_SEMA_STATS");
     sema_stats_enabled=(st && st[0]=='1');
     atomic_store_explicit(&sema_inited,1,memory_order_release);
@@ -66,6 +73,18 @@ static void init_sema_subsystem(void) {
 static inline void ensure_sema_init(void) {
     if (__builtin_expect(!atomic_load_explicit(&sema_inited,memory_order_acquire),0))
         pthread_once(&init_once,init_sema_subsystem);
+}
+static pthread_cond_t *thread_cond(void) {
+    ensure_sema_init();
+    pthread_cond_t *c=tls_waiter_cond;
+    if (__builtin_expect(!c,0)) {
+        c=calloc(1,sizeof(*c));
+        if (!c) { fputs("STOP: out of memory allocating semaphore condvar\n",stderr); exit(21); }
+        host_check(bb_cond_init_monotonic(c));
+        host_check(pthread_setspecific(waiter_cond_key,c));
+        tls_waiter_cond=c;
+    }
+    return c;
 }
 /* Under s->lock: freeze fast_state by setting FAST_HAS_WAITERS so lockless callers fall back
  * and sync the latest lockless count into s->count. */
@@ -195,7 +214,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         if (__builtin_expect(trace_sema(), 0)) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
         if (__builtin_expect(sema_stats_enabled,0))
             atomic_fetch_add_explicit(&contended,1,memory_order_relaxed);
-        Waiter w={.need=need};
+        Waiter w={.need=need,.event=thread_cond()};
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
         *tail=&w; ++s->active;
@@ -204,7 +223,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         while (!w.done) {
-            int e=timeout ? bb_cond_timedwait_monotonic(&s->wake_cond,&s->lock,&end) : pthread_cond_wait(&s->wake_cond,&s->lock);
+            int e=timeout ? bb_cond_timedwait_monotonic(w.event,&s->lock,&end) : pthread_cond_wait(w.event,&s->lock);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
@@ -253,7 +272,6 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
     if (!s) return ERR(3);
     freeze_count_locked(s);
     int32_t result=0;
-    int woke=0, need_broadcast=0;
     int32_t max_val=atomic_load_explicit(&s->maximum,memory_order_relaxed);
     if (count<=0 || count>max_val-s->count) result=ERR(22);
     else {
@@ -264,41 +282,37 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
         while (*p) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
-            s->count-=w->need; *p=w->next; w->done=1; ++woke;
+            s->count-=w->need; *p=w->next; w->done=1;
+            host_check(pthread_cond_signal(w->event));
         }
-        need_broadcast=(woke>1 || s->first!=NULL);
     }
     publish_count_locked(s);
     pthread_mutex_unlock(&s->lock);
-    /* Signal after releasing s->lock; s->wake_cond is static and exclusively paired with s->lock. */
-    if (woke>0)
-        host_check(need_broadcast ? pthread_cond_broadcast(&s->wake_cond)
-                                  : pthread_cond_signal(&s->wake_cond));
     return result;
 }
-static int32_t wake_all_locked(Sema *s,int32_t result) {
+static int32_t wake_all(Sema *s,int32_t result) {
     int32_t count=0;
     while (s->first) {
         Waiter *w=s->first; s->first=w->next;
         w->result=result; w->done=1; ++count;
+        host_check(pthread_cond_signal(w->event));
     }
     return count;
 }
 static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
     Sema *s=lookup_and_lock(id);
     if (!s) return ERR(3);
-    int32_t result=0, woke=0;
+    int32_t result=0;
     if (count>atomic_load_explicit(&s->maximum,memory_order_relaxed)) result=ERR(22);
     else {
         /* Clear live_gen before waking waiters so concurrent fast-path callers fall back to s->lock. */
         atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
-        woke=wake_all_locked(s,ERR(85));
-        if (waiters) *waiters=woke;
+        int32_t n=wake_all(s,ERR(85));
+        if (waiters) *waiters=n;
         s->count=count<0 ? s->initial : count;
         publish_count_locked(s);
     }
     pthread_mutex_unlock(&s->lock);
-    if (woke>0) host_check(pthread_cond_broadcast(&s->wake_cond));
     return result;
 }
 static ABI int32_t sem_delete(uint32_t id) {
@@ -307,9 +321,8 @@ static ABI int32_t sem_delete(uint32_t id) {
     s->deleted=1;
     atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
     atomic_fetch_add_explicit(&deleted,1,memory_order_relaxed);
-    int32_t woke=wake_all_locked(s,ERR(13));
+    wake_all(s,ERR(13));
     pthread_mutex_unlock(&s->lock);
-    if (woke>0) host_check(pthread_cond_broadcast(&s->wake_cond));
     return 0;
 }
 int32_t runtime_sema_wait_host(uint32_t id,int32_t need,uint32_t *timeout) {
