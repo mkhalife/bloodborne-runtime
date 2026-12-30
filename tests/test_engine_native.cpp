@@ -11,8 +11,10 @@
  *   - 0x26addc0 (393 B):  CG::ResourceBinder::allocBucket
  *   - 0x22928a0 (247 B):  Frustum::testAABB
  *   - 0x22e7140 (764 B):  FD4::GparamTable::lookupEntry
+ *   - 0x0ec9ec0 (121 B):  CG::CullVolume::testSphere
  *
- * Also verifies 0x1d6f9d0 (FD4::ModelInstance::submit) is intentionally NOT registered.
+ * Also verifies 0x1d6f9d0 (FD4::ModelInstance::submit) and 0x21c8c50 (CG::SkinningBuffer::update)
+ * are intentionally NOT registered.
  *
  * Links against runtime_engine_native.c with mocked bbcpu registration and call-bridge hooks,
  * testing exact callee arguments, call ordering, return-value propagation, register preservation,
@@ -102,6 +104,7 @@ static constexpr uint64_t OFF_YEBIS_GLOBAL = 0x5465ed0u;
 static constexpr uint64_t OFF_YEBIS_DIRTY = 0x0bdb120u;
 static constexpr uint64_t OFF_YEBIS_ASSERT = 0x2bbf178u;
 static constexpr uint64_t OFF_MODEL_SUBMIT = 0x1d6f9d0u;
+static constexpr uint64_t OFF_SKIN_UPDATE = 0x21c8c50u;
 
 static constexpr uint64_t OFF_FRUSTUM_TEST = 0x0e4a6b0u;
 static constexpr size_t SZ_FRUSTUM_TEST = 193u;
@@ -162,6 +165,9 @@ static constexpr size_t SZ_FRUSTUM_AABB = 0x0f7u;
 
 static constexpr uint64_t OFF_GPARAM_LOOKUP = 0x22e7140u;
 static constexpr size_t SZ_GPARAM_LOOKUP = 0x2fcu;
+
+static constexpr uint64_t OFF_CULL_SPHERE = 0x0ec9ec0u;
+static constexpr size_t SZ_CULL_SPHERE = 0x079u;
 
 static constexpr uint64_t OFF_FAKE_VTBL_68 = 0x3333068u;
 static constexpr uint64_t OFF_FAKE_VTBL_88 = 0x3333088u;
@@ -345,6 +351,7 @@ using GparamBlendFn = void (*)(void *, const void *);
 using AllocBucketFn = uint64_t (*)(void *, uint64_t *, uint64_t);
 using FrustumAabbFn = uint32_t (*)(const void *, const void *);
 using GparamLookupFn = uint64_t (*)(void *, const void *);
+using CullSphereFn = uint32_t (*)(const void *, const void *);
 
 uint32_t fbits(float v) {
     uint32_t b = 0;
@@ -502,6 +509,7 @@ void test_live_eboot_hashes() {
     load_slice(OFF_ALLOC_BUCKET, SZ_ALLOC_BUCKET);
     load_slice(OFF_FRUSTUM_AABB, SZ_FRUSTUM_AABB);
     load_slice(OFF_GPARAM_LOOKUP, SZ_GPARAM_LOOKUP);
+    load_slice(OFF_CULL_SPHERE, SZ_CULL_SPHERE);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -514,8 +522,9 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 12);
+    assert(g_hooks.size() == 13);
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
+    assert(g_hooks.count(base + OFF_SKIN_UPDATE) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
     assert(g_hooks[base + OFF_YEBIS_WRAP].excl_size == SZ_YEBIS_WRAP);
     assert(g_hooks[base + OFF_YEBIS_FACTOR].excl_size == SZ_YEBIS_FACTOR);
@@ -528,6 +537,7 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_ALLOC_BUCKET].excl_size == SZ_ALLOC_BUCKET);
     assert(g_hooks[base + OFF_FRUSTUM_AABB].excl_size == SZ_FRUSTUM_AABB);
     assert(g_hooks[base + OFF_GPARAM_LOOKUP].excl_size == SZ_GPARAM_LOOKUP);
+    assert(g_hooks[base + OFF_CULL_SPHERE].excl_size == SZ_CULL_SPHERE);
 
     // 1-byte flip rejection check on each kernel and helper.
     auto check_flip = [&](uint64_t off, uint64_t target_disabled, size_t expected_remaining) {
@@ -538,21 +548,22 @@ void test_live_eboot_hashes() {
         assert(g_hooks.count(base + target_disabled) == 0);
         image[off] ^= 0x55u;
     };
-    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 11);
-    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 11);
-    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 11);
-    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 11);
-    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 11);
-    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 10); // disables occUpdate too
-    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 11);
-    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 11);
-    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 11);
-    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 11);
-    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 11);
-    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 11);
-    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 11);
-    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 11);
-    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 11);
+    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 12);
+    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 12);
+    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 12);
+    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 12);
+    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 12);
+    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 11); // disables occUpdate too
+    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 12);
+    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 12);
+    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 12);
+    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 12);
+    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 12);
+    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 12);
+    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 12);
+    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 12);
+    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 12);
+    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 12);
 
     // Flipping a lerp leaf keeps gparamBlendWorker installed (falls back via bbcpu_call_full).
     for (uint64_t leaf : {OFF_LERP_F32, OFF_LERP_F4, OFF_LERP_U32, OFF_LERP_U8_COPY,
@@ -560,14 +571,14 @@ void test_live_eboot_hashes() {
         image[leaf + 4] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == 12);
+        assert(g_hooks.size() == 13);
         assert(g_hooks.count(base + OFF_GPARAM_BLEND) == 1);
         image[leaf + 4] ^= 0x55u;
     }
 
-    // Restore full state (all 12 enabled, lerp mask = 0x7f).
+    // Restore full state (all 13 enabled, lerp mask = 0x7f).
     runtime_engine_native_set_test_gparam_lerp_mask(0x7fu);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 12 kernels + 5 helpers + 7 lerp leaves)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 13 kernels + 5 helpers + 7 lerp leaves)\n", found);
 }
 
 void test_upload_constants(UploadFn abi_fn, BbNativeRc rc_fn) {
@@ -1852,18 +1863,124 @@ void test_gparam_blend_worker(GparamBlendFn abi_fn, BbNativeRc rc_fn) {
     std::puts("PASS gparamBlendWorker (0x21880a0: OOB + 3x maps + 63b hash + 7 leaves + NaN + fallback)");
 }
 
+void test_cull_volume_test_sphere(CullSphereFn abi_fn, BbNativeRc rc_fn) {
+    auto call_rc = [&](const void *vol, const void *sphere) -> uint32_t {
+        uint64_t stack[2] = {0x9988776655443322ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(vol);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(sphere);
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x9988776655443322ull);
+        assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+        return static_cast<uint32_t>(cpu.regs.r[0]);
+    };
+
+    auto ref_cull = [](const uint8_t *vol, const float sphere[4]) -> uint32_t {
+        const uint32_t count = get_u32(vol + 0x10);
+        if (count == 0) return 2u;
+        const uint8_t *planes = reinterpret_cast<const uint8_t *>(get_u64(vol + 0x18));
+        const float cx = sphere[0], cy = sphere[1], cz = sphere[2], cw = 1.0f;
+        const float r = sphere[3];
+        const float neg_r = neg_f32(r);
+        uint32_t partial = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            float p[4];
+            std::memcpy(p, planes + i * 16, 16);
+            const float dot = ((cx * p[0]) + (cy * p[1])) + ((cz * p[2]) + (cw * p[3]));
+            if (dot > r) return 0u;
+            if (dot > neg_r) partial = 1u;
+        }
+        return 2u - partial;
+    };
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float den = std::numeric_limits<float>::denorm_min();
+
+    // 1. count == 0 returns 2 even if sphere has NaNs.
+    {
+        alignas(16) uint8_t vol[0x20]{};
+        alignas(16) const float sp[4] = {nan, nan, nan, nan};
+        alignas(16) float sp_copy[4];
+        std::memcpy(sp_copy, sp, sizeof(sp));
+        assert(abi_fn(vol, sp) == 2u);
+        assert(call_rc(vol, sp) == 2u);
+        assert(std::memcmp(sp, sp_copy, sizeof(sp)) == 0);
+    }
+
+    // 2. 6-plane box volume: inside, intersecting, outside, exact boundary, NaN/Inf/neg/denorm.
+    alignas(16) const float planes[6][4] = {
+        { 1.0f,  0.0f,  0.0f, -5.0f},
+        {-1.0f,  0.0f,  0.0f, -5.0f},
+        { 0.0f,  1.0f,  0.0f, -5.0f},
+        { 0.0f, -1.0f,  0.0f, -5.0f},
+        { 0.0f,  0.0f,  1.0f, -5.0f},
+        { 0.0f,  0.0f, -1.0f, -5.0f},
+    };
+    alignas(16) uint8_t vol[0x20]{};
+    put_u32(vol + 0x10, 6u);
+    put_u64(vol + 0x18, reinterpret_cast<uint64_t>(planes));
+    uint8_t vol_orig[0x20];
+    std::memcpy(vol_orig, vol, sizeof(vol));
+    uint8_t planes_orig[sizeof(planes)];
+    std::memcpy(planes_orig, planes, sizeof(planes));
+
+    const float cases[][4] = {
+        {0.0f, 0.0f, 0.0f, 1.0f},      // inside (2)
+        {4.0f, 0.0f, 0.0f, 1.0f},      // exact -r boundary (2)
+        {4.0f, 0.0f, 0.0f, 1.5f},      // intersecting (1)
+        {6.0f, 0.0f, 0.0f, 1.0f},      // exact +r boundary (1)
+        {6.0f, 0.0f, 0.0f, 0.9999f},   // outside (0)
+        {0.0f, 0.0f, 0.0f, -0.0f},     // -0.0f radius (2)
+        {0.0f, 0.0f, 0.0f, -1.0f},     // negative radius (0)
+        {0.0f, 0.0f, 0.0f, inf},       // +Inf radius (2)
+        {0.0f, 0.0f, 0.0f, -inf},      // -Inf radius (0)
+        {0.0f, 0.0f, 0.0f, nan},       // NaN radius -> unordered ja not taken (2)
+        {nan,  0.0f, 0.0f, 1.0f},      // NaN x (2)
+        {inf,  0.0f, 0.0f, 1.0f},      // +Inf x (0)
+        {5.0f - den, 0.0f, 0.0f, den}, // denormal (2)
+    };
+    for (const auto &c : cases) {
+        alignas(16) float sp[4] = {c[0], c[1], c[2], c[3]};
+        alignas(16) float sp_orig[4];
+        std::memcpy(sp_orig, sp, sizeof(sp));
+        const uint32_t exp = ref_cull(vol, sp);
+        assert(abi_fn(vol, sp) == exp);
+        assert(call_rc(vol, sp) == exp);
+        assert(std::memcmp(sp, sp_orig, sizeof(sp)) == 0);
+        assert(std::memcmp(vol, vol_orig, sizeof(vol)) == 0);
+        assert(std::memcmp(planes, planes_orig, sizeof(planes)) == 0);
+    }
+
+    // 3. Exact mulps + 2x haddps non-associativity check (cancellation in (p0+p1) vs (p2+p3)).
+    {
+        alignas(16) const float p_na[1][4] = {{1e16f, -1e16f, 1.0f, 0.5f}};
+        alignas(16) uint8_t v_na[0x20]{};
+        put_u32(v_na + 0x10, 1u);
+        put_u64(v_na + 0x18, reinterpret_cast<uint64_t>(p_na));
+        alignas(16) const float sp_na[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        const uint32_t exp = ref_cull(v_na, sp_na);
+        assert(exp == 0u); // (1e16 + -1e16) + (1.0 + 0.5) = 1.5 > 1.0 -> outside (0)
+        assert(abi_fn(v_na, sp_na) == exp);
+        assert(call_rc(v_na, sp_na) == exp);
+    }
+
+    std::puts("PASS cullVolumeTestSphere (0x0ec9ec0: count=0, in/cross/out, NaN/Inf/neg/denorm, 2x haddps)");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[12]{};
-    BbNativeRc rc_fns[12]{};
-    uint64_t offsets[12]{};
-    size_t sizes[12]{};
+    const void *native_fns[13]{};
+    BbNativeRc rc_fns[13]{};
+    uint64_t offsets[13]{};
+    size_t sizes[13]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 12, &count);
-    assert(count == 12);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 13, &count);
+    assert(count == 13);
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
@@ -1876,6 +1993,7 @@ int main() {
     assert(offsets[9] == OFF_ALLOC_BUCKET && sizes[9] == SZ_ALLOC_BUCKET);
     assert(offsets[10] == OFF_FRUSTUM_AABB && sizes[10] == SZ_FRUSTUM_AABB);
     assert(offsets[11] == OFF_GPARAM_LOOKUP && sizes[11] == SZ_GPARAM_LOOKUP);
+    assert(offsets[12] == OFF_CULL_SPHERE && sizes[12] == SZ_CULL_SPHERE);
 
     test_upload_constants(reinterpret_cast<UploadFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_yebis_factor(reinterpret_cast<YebisFactorFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
@@ -1888,6 +2006,7 @@ int main() {
     test_alloc_bucket(reinterpret_cast<AllocBucketFn>(const_cast<void *>(native_fns[9])), rc_fns[9]);
     test_frustum_test_aabb(reinterpret_cast<FrustumAabbFn>(const_cast<void *>(native_fns[10])), rc_fns[10]);
     test_gparam_table_lookup(reinterpret_cast<GparamLookupFn>(const_cast<void *>(native_fns[11])), rc_fns[11]);
+    test_cull_volume_test_sphere(reinterpret_cast<CullSphereFn>(const_cast<void *>(native_fns[12])), rc_fns[12]);
     test_gparam_blend_worker(reinterpret_cast<GparamBlendFn>(const_cast<void *>(native_fns[8])), rc_fns[8]);
     runtime_engine_native_report();
     return 0;

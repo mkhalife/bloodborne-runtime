@@ -120,6 +120,7 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
         offset = 0;
+        ++wrap_count;
 
         // Swap watches and reset waiting cursors.
         std::swap(previous_watches, current_watches);
@@ -133,6 +134,25 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
 
     mapped_size = size;
     return true;
+}
+
+bool StreamBuffer::WouldWrapIntoCurrentTick(u64 size, u64 alignment) const noexcept {
+    if (!mapped_data.empty() && !is_coherent) {
+        size = Common::AlignUp(size, non_coherent_atom_size);
+        alignment =
+            alignment > 0 ? std::lcm(alignment, non_coherent_atom_size) : non_coherent_atom_size;
+    }
+    if (size > this->size_bytes) {
+        return true;
+    }
+    u64 next = offset;
+    if (alignment > 0) {
+        next = Common::AlignUp(next, alignment);
+    }
+    if (next + size <= this->size_bytes) {
+        return false;
+    }
+    return current_watch_cursor > 0 && current_watches[0].tick == ticks.CurrentTick();
 }
 
 std::pair<u8*, u64> StreamBuffer::Map(u64 size, u64 alignment, bool allow_wait) {

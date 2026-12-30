@@ -233,15 +233,20 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     // it read the image's data in stream order (issue #122: motion blur read a render target as a
     // buffer, 0x104ff00000, from a VRAM copy refreshed only once the CPU copy below landed, frames
     // later: the frame smeared while the camera turned). The game's memory still gets it below.
-    if (GuestInPlace() && image.info.guest_address != 0) {
+    const bool in_place =
+        (GuestInPlace() && buffer_cache.IsInPlace(image.info.guest_address, download_size)) ||
+        (UnifiedGuestMemory() &&
+         buffer_cache.IsUnifiedInPlace(image.info.guest_address, download_size));
+    if (in_place && image.info.guest_address != 0) {
         const auto [arena, offset] =
             buffer_cache.ObtainBuffer(image.info.guest_address, download_size, true);
         image_copy.buffer_offset = offset;
         runtime.DownloadImage(&image, arena, std::span{&image_copy, 1});
         BumpImageStateEpoch();
-        if (buffer_cache.IsInPlace(image.info.guest_address, download_size)) {
-            return;
+        if (sync) {
+            device.Recorder().Finish();
         }
+        return;
     }
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);

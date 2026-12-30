@@ -48,6 +48,9 @@
  *   0x22e7140 (0x2fc B,  764 B): FD4::GparamTable::lookupEntry
  *     Pure leaf kernel eliminating 4x ldiv PLT calls (zero guest calls).
  *
+ *   0x0ec9ec0 (0x079 B,  121 B): CG::CullVolume::testSphere
+ *     Pure NEON SIMD leaf kernel (zero guest calls); exact mulps + 2x haddps dot order.
+ *
  * Intentionally NOT replaced (per soundness rule):
  *   0x1d6f9d0 (0x70c B, 1804 B): FD4::ModelInstance::submit
  *     - Calls 0x224df10 with 9 arguments (6 GPR + 3 stack args + xmm0), which cannot be
@@ -57,7 +60,15 @@
  *       the disassembly (`call [rax]` at 0x1d6fdfe and `call [rax+0x18]` in an RB-tree walk at
  *       0x1d6fe5a).
  *
- * All twelve installed functions (and their verified inlined helpers/leaves) have zero fs-relative
+ *   0x21c8c50 (0xc46 B, 3142 B): CG::SkinningBuffer::update
+ *     - Not limited to 0x2168a20 + 0x261a1b0: also performs 3 indirect virtual calls through a
+ *       TLS frame allocator (`fs:[0] + [0x53e4658] + 0xc8`, fallback `[0x5540688]`) for temp
+ *       alloc (`[rax+0x58]`) and tail-jump free (`[rax+0x70]`).
+ *     - Reads uninitialized `ecx` (`mov ecx, ecx` at 0x21c8cba) when `[rsi + 0x2093] == 0`.
+ *     - Contains a full 4x4 cofactor/adjugate inverse loop (0x21c8df0..0x21c906b) with `-0.0`
+ *       lane sign masks (0x4920c80) whose edge behavior on singular/NaN matrices is high-risk.
+ *
+ * All thirteen installed functions (and their verified inlined helpers/leaves) have zero fs-relative
  * TLS loads and zero lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit
  * hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse (0 ULP vs guest).
@@ -177,6 +188,9 @@ enum {
     ENG_GPARAM_LOOKUP_OFFSET = 0x22e7140u,
     ENG_GPARAM_LOOKUP_SIZE = 0x2fcu, /* 764 bytes (ends at 0x22e743b ret) */
 
+    ENG_CULL_SPHERE_OFFSET = 0x0ec9ec0u,
+    ENG_CULL_SPHERE_SIZE = 0x079u, /* 121 bytes (ends at 0xec9f38 ret) */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -206,6 +220,7 @@ static const uint64_t ENG_LERP_I16_FNV1A = 0xc5653c0a91ac7253ull;
 static const uint64_t ENG_ALLOC_BUCKET_FNV1A = 0x51622928891dc63full;
 static const uint64_t ENG_FRUSTUM_AABB_FNV1A = 0xe629d658f9d2d3a4ull;
 static const uint64_t ENG_GPARAM_LOOKUP_FNV1A = 0x938690e783bc1243ull;
+static const uint64_t ENG_CULL_SPHERE_FNV1A = 0x59cfdaa27d6d8226ull;
 
 static uint64_t g_engine_image_base = 0;
 static int g_has_upload_const = 0;
@@ -227,6 +242,7 @@ static _Atomic uint64_t g_gparam_blend_calls = 0;
 static _Atomic uint64_t g_alloc_bucket_calls = 0;
 static _Atomic uint64_t g_frustum_aabb_calls = 0;
 static _Atomic uint64_t g_gparam_lookup_calls = 0;
+static _Atomic uint64_t g_cull_sphere_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -1884,6 +1900,71 @@ static void native_gparam_table_lookup_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
+/* Exact equivalent of 0x0ec9ec0 (CG::CullVolume::testSphere).
+ * Returns 0 (outside), 1 (intersecting), or 2 (inside; also 2 when plane count == 0).
+ * Matches exact vmulps + 2x vhaddps dot reduction and IEEE sign-bit flip on radius. */
+static uint32_t cull_volume_test_sphere_core(const uint8_t *vol, const uint8_t *sphere) {
+    const uint32_t count = engine_load_u32(vol + 0x10u);
+    if (count == 0u) return 2u;
+
+    const uint8_t *planes = (const uint8_t *)(uintptr_t)engine_load_u64(vol + 0x18u);
+#if defined(__ARM_NEON)
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const float32x4_t w_one = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float32x4_t raw = engine_load_f32x4(sphere);
+    const float32x4_t center = vaddq_f32(
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(raw), xyz_mask)),
+        w_one);
+    const float radius = vgetq_lane_f32(raw, 3);
+    const float neg_radius = engine_neg_f32(radius);
+
+    uint32_t partial = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const float32x4_t prod = vmulq_f32(center, engine_load_f32x4(planes + (size_t)i * 0x10u));
+        const float32x4_t h1 = vpaddq_f32(prod, prod);
+        const float32x4_t h2 = vpaddq_f32(h1, h1);
+        const float dot = vgetq_lane_f32(h2, 0);
+        if (dot > radius) return 0u;
+        if (dot > neg_radius) partial = 1u;
+    }
+    return 2u - partial;
+#else
+    float raw[4];
+    memcpy(raw, sphere, 16u);
+    const float center[4] = {raw[0], raw[1], raw[2], 1.0f};
+    const float radius = raw[3];
+    const float neg_radius = engine_neg_f32(radius);
+
+    uint32_t partial = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        float plane[4];
+        memcpy(plane, planes + (size_t)i * 0x10u, 16u);
+        const float p0 = center[0] * plane[0];
+        const float p1 = center[1] * plane[1];
+        const float p2 = center[2] * plane[2];
+        const float p3 = center[3] * plane[3];
+        const float dot = (p0 + p1) + (p2 + p3);
+        if (dot > radius) return 0u;
+        if (dot > neg_radius) partial = 1u;
+    }
+    return 2u - partial;
+#endif
+}
+
+static ABI uint32_t native_cull_volume_test_sphere(const void *vol, const void *sphere) {
+    atomic_fetch_add_explicit(&g_cull_sphere_calls, 1u, memory_order_relaxed);
+    return cull_volume_test_sphere_core((const uint8_t *)vol, (const uint8_t *)sphere);
+}
+
+static void native_cull_volume_test_sphere_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_cull_sphere_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)cull_volume_test_sphere_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                        (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
 static int engine_verify_hash(uint64_t image_base, uint32_t offset, uint32_t size,
                               uint64_t expected_hash) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -1999,6 +2080,10 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_GPARAM_LOOKUP_FNV1A,
                                       (const void *)native_gparam_table_lookup,
                                       native_gparam_table_lookup_rc);
+    const int cs = engine_install_one(image_base, ENG_CULL_SPHERE_OFFSET, ENG_CULL_SPHERE_SIZE,
+                                      ENG_CULL_SPHERE_FNV1A,
+                                      (const void *)native_cull_volume_test_sphere,
+                                      native_cull_volume_test_sphere_rc);
 
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
@@ -2024,16 +2109,18 @@ void runtime_engine_native_load(uint64_t image_base) {
     if (!ab) printf("Engine native: unexpected allocBucket (0x26addc0), left to the game\n");
     if (!fa) printf("Engine native: unexpected frustumTestAABB (0x22928a0), left to the game\n");
     if (!gl) printf("Engine native: unexpected gparamTableLookup (0x22e7140), left to the game\n");
+    if (!cs) printf("Engine native: unexpected cullVolumeTestSphere (0xec9ec0), left to the game\n");
 
-    const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl;
+    const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl + cs;
     if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 12 kernels enabled "
+        printf("Engine native: %d of 13 kernels enabled "
                "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
                "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
                "occUpdateQueryState=%d, gparamBlendWorker=%d[lerp=0x%02x], allocBucket=%d, "
-               "frustumTestAABB=%d, gparamTableLookup=%d; 0x1d6f9d0 left to recomp)\n",
-               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl);
+               "frustumTestAABB=%d, gparamTableLookup=%d, cullVolumeTestSphere=%d; "
+               "0x1d6f9d0/0x21c8c50 left to recomp)\n",
+               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs);
     }
 }
 
@@ -2051,14 +2138,17 @@ void runtime_engine_native_report(void) {
     const uint64_t ab = atomic_load_explicit(&g_alloc_bucket_calls, memory_order_relaxed);
     const uint64_t fa = atomic_load_explicit(&g_frustum_aabb_calls, memory_order_relaxed);
     const uint64_t gl = atomic_load_explicit(&g_gparam_lookup_calls, memory_order_relaxed);
+    const uint64_t cs = atomic_load_explicit(&g_cull_sphere_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
            "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
-           "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu\n",
+           "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu, "
+           "cullVolumeTestSphere=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
            (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
-           (unsigned long long)ab, (unsigned long long)fa, (unsigned long long)gl);
+           (unsigned long long)ab, (unsigned long long)fa, (unsigned long long)gl,
+           (unsigned long long)cs);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -2089,7 +2179,7 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[12] = {
+    const struct Entry entries[13] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
@@ -2114,8 +2204,10 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
          (const void *)native_frustum_test_aabb, native_frustum_test_aabb_rc},
         {ENG_GPARAM_LOOKUP_OFFSET, ENG_GPARAM_LOOKUP_SIZE,
          (const void *)native_gparam_table_lookup, native_gparam_table_lookup_rc},
+        {ENG_CULL_SPHERE_OFFSET, ENG_CULL_SPHERE_SIZE,
+         (const void *)native_cull_volume_test_sphere, native_cull_volume_test_sphere_rc},
     };
-    const int n = max_count < 12 ? max_count : 12;
+    const int n = max_count < 13 ? max_count : 13;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

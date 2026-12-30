@@ -4,6 +4,10 @@
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
@@ -131,7 +135,7 @@ static bool RunAhead() {
 
 static void WaitPreviousFrame();
 
-// BB_SUBMIT_AHEAD=K (default 2): the first K submissions of a frame do not wait for the previous
+// BB_SUBMIT_AHEAD=K (default 0 on iOS, 2 elsewhere): the first K submissions of a frame do not wait for the previous
 // frame, the next ones do. The game keeps two frame contexts and builds the next frame in the one
 // of the frame before the previous: the first submissions are translated while the GPU finishes
 // the previous frame instead of after it (1080p, Yahar'gul: 101 -> 154 FPS). Further on it
@@ -145,7 +149,13 @@ static bool overlap_off = false;
 static u32 SubmitsAhead() {
     static const u32 ahead = [] {
         const char* env = std::getenv("BB_SUBMIT_AHEAD");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // On iOS unified memory, overlapping frame F+1 submits before frame F retires lets the
+        // CPU overwrite in-place guest buffers mid-render (causes 20 Hz frame flashing).
+        return env ? u32(std::max(0, std::atoi(env))) : 0u;
+#else
         return env ? u32(std::max(0, std::atoi(env))) : 2u;
+#endif
     }();
     return overlap_off ? 0u : ahead;
 }

@@ -806,9 +806,9 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     event_eos.SignalFence(&WriteEosLabel);
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
-        // bbport BB_GUEST_IN_PLACE: a GPU copy from GDS in stream order, as the command processor
-        // stores it, instead of waiting for the whole GPU and storing on the CPU.
-        if (VideoCore::GuestInPlace()) {
+        // bbport BB_GUEST_IN_PLACE / UnifiedGuestMemory: a GPU copy from GDS in stream order, as
+        // the command processor stores it, instead of waiting for the whole GPU and storing on the CPU.
+        if (VideoCore::GuestInPlace() || VideoCore::UnifiedGuestMemory()) {
             rasterizer.CopyBuffer(reinterpret_cast<VAddr>(event_eos.Address()),
                                   event_eos.gds_index * sizeof(u32), sizeof(u32), false, true);
             return;
@@ -2592,7 +2592,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // bbport: the condition as the command processor reads it when it gets here: a
                 // fence the recording thread has yet to write (in stream order), else once the
                 // GPU has done the work before this packet (this thread decodes ahead of it).
-                if (rasterizer && VideoCore::GuestInPlace()) {
+                if (rasterizer && (VideoCore::GuestInPlace() || VideoCore::UnifiedGuestMemory())) {
                     const VAddr address = reinterpret_cast<VAddr>(cond_exec->Address());
                     u32 value = 0;
                     if (!PendingFenceValue(address, value)) {

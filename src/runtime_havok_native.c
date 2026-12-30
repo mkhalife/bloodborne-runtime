@@ -14,8 +14,14 @@
  *   0x2576270 (0x262 B,  610 B): "TtBuild Triangle Transforms" (default mode, unnormalized)
  *   0x0b6bcb0 (0x133 B,  307 B): hkpConvexVerticesShape::findClosestVertex (NEON leaf)
  *   0x0b489f0 (0x13d B,  317 B): hkpConvexVerticesShape::getAabb (NEON leaf)
+ *   0x0429b00 (0x08a B,  138 B): hk::Rotation::setFromQuaternion (NEON leaf)
+ *   0x044b9d0 (0x094 B,  148 B): hk::Matrix3::multiply (NEON leaf)
+ *   0x043b7e0 (0x04b B,   75 B): hk::Matrix4::setTransform (NEON leaf; rdi=src, rsi=dst)
+ *   0x07164b0 (0x3f0 B, 1008 B): "TtOutput Conversion" (stream format converter leaf)
+ *   0x0710100 (0x3a8 B,  936 B): "TtInput Conversion"  (stream format converter leaf)
+ *   0x0772ea0 (0xa23 B, 2595 B): hkCloth SAP particle-vs-triangle impulse solver (NEON leaf)
  *
- * All fourteen are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * All twenty are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
  * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
  * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
  * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
@@ -100,8 +106,33 @@ enum {
     CONVEX_GET_AABB_OFFSET = 0x0b489f0u,
     CONVEX_GET_AABB_SIZE = 0x13du,
 
+    ROT_FROM_QUAT_OFFSET = 0x0429b00u,
+    ROT_FROM_QUAT_SIZE = 0x08au,
+
+    MAT3_MUL_OFFSET = 0x044b9d0u,
+    MAT3_MUL_SIZE = 0x094u,
+
+    MAT4_SET_TRANSFORM_OFFSET = 0x043b7e0u,
+    MAT4_SET_TRANSFORM_SIZE = 0x04bu,
+
+    OUTPUT_CONV_OFFSET = 0x07164b0u,
+    OUTPUT_CONV_SIZE = 0x3f0u,
+
+    INPUT_CONV_OFFSET = 0x0710100u,
+    INPUT_CONV_SIZE = 0x3a8u,
+
+    SOLVE_TRI_IMPULSES_OFFSET = 0x0772ea0u,
+    SOLVE_TRI_IMPULSES_SIZE = 0xa23u,
+
+    /* BSS clamp upper bound for normal distance in 0x0772ea0. */
+    SOLVE_TRI_MAX_DIST_SLOT = 0x54435b0u,
+
     /* Game data/string addresses used by Havok's optional hkMonitorStream timer ring. */
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
+    STR_INPUT_CONV_BEGIN = 0x47ae4a7u,
+    STR_INPUT_CONV_END = 0x47ae4bau,
+    STR_OUTPUT_CONV_BEGIN = 0x47aec38u,
+    STR_OUTPUT_CONV_END = 0x47aec4cu,
     STR_SOLVE_LINKS_BEGIN = 0x47b1ce0u,
     STR_SOLVE_LINKS_END = 0x47b1ceeu,
     STR_SOLVE_BEND_BEGIN = 0x47b1e70u,
@@ -144,8 +175,19 @@ static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_RAW = 0x53b70dc351696193ull;
 static const uint64_t BUILD_TRI_XFORM_RAW_FNV1A_PATCHED = 0xef4d4d630b06b079ull;
 static const uint64_t CONVEX_CLOSEST_VERT_FNV1A = 0x5994084f810cc367ull;
 static const uint64_t CONVEX_GET_AABB_FNV1A = 0x70e2bdcb88cc499eull;
+static const uint64_t ROT_FROM_QUAT_FNV1A = 0x470d4b2bba76ff79ull;
+static const uint64_t MAT3_MUL_FNV1A = 0x6c873a6bb7d0e118ull;
+static const uint64_t MAT4_SET_TRANSFORM_FNV1A = 0xbd52d88ff838aa27ull;
+static const uint64_t OUTPUT_CONV_FNV1A_RAW = 0x55bdcd8df59a019bull;
+static const uint64_t OUTPUT_CONV_FNV1A_PATCHED = 0x421b7ae3ad64dfc1ull;
+static const uint64_t INPUT_CONV_FNV1A_RAW = 0xd7a9f96f0d2765d0ull;
+static const uint64_t INPUT_CONV_FNV1A_PATCHED = 0x407b6ce7d39a261eull;
+static const uint64_t SOLVE_TRI_IMPULSES_FNV1A = 0xa5bbfdbbd042d2d9ull;
 
 static uint64_t g_image_base = 0;
+#ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
+static const float *g_test_solver_max_dist_ptr = NULL;
+#endif
 
 static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -212,9 +254,64 @@ static inline float load_f32(const uint8_t *p) {
 
 static inline void store_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void store_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void store_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static inline int16_t load_i16(const uint8_t *p) {
+    int16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
 #if BB_HAVOK_NEON
 static inline void store_f32(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
 #endif
+
+static inline int32_t hk_x86_cvttss2si32(float v) {
+    if (!(v >= -2147483648.0f && v < 2147483648.0f)) return (int32_t)0x80000000u;
+    return (int32_t)v;
+}
+
+static inline float hk_bits_f32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint32_t hk_f32_bits(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline uint16_t hk_f32_to_f16_trunc(uint32_t bits) {
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const int32_t e = (int32_t)exp - 0x70;
+    uint32_t mant = bits & 0x7fffffu;
+    if (e > 0) {
+        return (uint16_t)(sign | ((uint32_t)e << 10) | (mant >> 13));
+    }
+    if (e >= -10) {
+        mant |= 0x800000u;
+        const uint32_t shift = (uint32_t)(0x71 - (int32_t)exp) & 31u;
+        return (uint16_t)(sign | ((mant >> shift) >> 13));
+    }
+    return 0u;
+}
+
+static inline uint32_t hk_f16_to_f32_bits(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15);
+    int32_t exp = (int32_t)((h >> 10) & 0x1fu);
+    uint32_t mant = (uint32_t)(h & 0x3ffu);
+    if (exp == 0) {
+        if (mant == 0u) return sign << 31;
+        exp = 1;
+        do {
+            mant += mant;
+            --exp;
+        } while ((mant & 0x400u) == 0u);
+        mant &= 0xfffffbfeu;
+    }
+    return (sign << 31) | (((uint32_t)exp << 23) + 0x38000000u) | (mant << 13);
+}
 
 /* Mirror Havok's hkMonitorStream begin/end entry write (no-op if disabled or full). */
 static inline uint64_t havok_monitor_stream(uint64_t fs_base) {
@@ -1645,6 +1742,506 @@ static void convex_get_aabb_core(const uint8_t *shape, const uint8_t *xform, uin
 #endif
 }
 
+/* Exact equivalent of 0x0429b00 (hk::Rotation::setFromQuaternion).
+ * rdi = dst (3x4 col-major), rsi = src quaternion (x,y,z,w).
+ * Preserves exact lane 3 values (r0[3], r1[3], 0.0f) and aliasing safety (rdi == rsi). */
+static void rot_from_quat_core(uint8_t *out, const uint8_t *q_ptr) {
+#if BB_HAVOK_NEON
+    const float32x4_t q = load_f32x4(q_ptr);
+    const float32x4_t q2 = vaddq_f32(q, q);
+    const float32x4_t qa = __builtin_shufflevector(q, q, 1, 0, 0, 1);
+    const float32x4_t q2a = __builtin_shufflevector(q2, q2, 1, 1, 2, 2);
+    const float32x4_t a = vmulq_f32(qa, q2a); /* (2y^2, 2xy, 2xz, 2yz) */
+
+    const float32x4_t qb = __builtin_shufflevector(q, q, 2, 3, 3, 3);
+    const float32x4_t q2b = __builtin_shufflevector(q2, q2, 2, 2, 1, 0);
+    const float32x4_t b = vmulq_f32(qb, q2b); /* (2z^2, 2wz, 2wy, 2wx) */
+
+    const float xx2 = vgetq_lane_f32(q, 0) * vgetq_lane_f32(q2, 0);
+    const float m22 = (1.0f - xx2) - vgetq_lane_f32(a, 0);
+
+    const uint32x4_t mask_a = {0x00000000u, 0x80000000u, 0x80000000u, 0x80000000u};
+    const uint32x4_t mask_b = {0x80000000u, 0x00000000u, 0x80000000u, 0x80000000u};
+    const float32x4_t an = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(a), mask_a));
+    const float32x4_t bn = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(b), mask_b));
+
+    const float32x4_t t1 = vsetq_lane_f32(vgetq_lane_f32(bn, 0) + 1.0f, bn, 0);
+    const float32x4_t r0 = vsubq_f32(t1, an);
+
+    const float32x4_t s0 = vsetq_lane_f32(xx2, an, 0);
+    const float32x4_t t2 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(t1), mask_a));
+    const float32x4_t r1t = vsubq_f32(t2, s0);
+    const float32x4_t r1 = __builtin_shufflevector(r1t, r1t, 1, 0, 3, 2);
+
+    const float32x4_t r2 = {vgetq_lane_f32(r1, 3), vgetq_lane_f32(r0, 3), m22, 0.0f};
+
+    store_f32x4(out + 0x00u, r0);
+    store_f32x4(out + 0x10u, r1);
+    store_f32x4(out + 0x20u, r2);
+#else
+    const float qx = load_f32(q_ptr + 0x00u);
+    const float qy = load_f32(q_ptr + 0x04u);
+    const float qz = load_f32(q_ptr + 0x08u);
+    const float qw = load_f32(q_ptr + 0x0cu);
+
+    const float x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+    const float yy2 = qy * y2, xy2 = qx * y2, xz2 = qx * z2, yz2 = qy * z2;
+    const float zz2 = qz * z2, wz2 = qw * z2, wy2 = qw * y2, wx2 = qw * x2;
+    const float xx2 = qx * x2;
+
+    const float n_zz2 = hk_bits_f32(hk_f32_bits(zz2) ^ 0x80000000u);
+    const float n_xy2 = hk_bits_f32(hk_f32_bits(xy2) ^ 0x80000000u);
+    const float n_xz2 = hk_bits_f32(hk_f32_bits(xz2) ^ 0x80000000u);
+    const float n_yz2 = hk_bits_f32(hk_f32_bits(yz2) ^ 0x80000000u);
+    const float n_wy2 = hk_bits_f32(hk_f32_bits(wy2) ^ 0x80000000u);
+    const float n_wz2 = hk_bits_f32(hk_f32_bits(wz2) ^ 0x80000000u);
+    const float n_wx2 = hk_bits_f32(hk_f32_bits(wx2) ^ 0x80000000u);
+
+    const float t10 = n_zz2 + 1.0f;
+    const float r0[4] = {t10 - yy2, wz2 - n_xy2, n_wy2 - n_xz2, n_wx2 - n_yz2};
+    const float r1[4] = {n_wz2 - n_xy2, t10 - xx2, wx2 - n_yz2, wy2 - n_xz2};
+    const float r2[4] = {r1[3], r0[3], (1.0f - xx2) - yy2, 0.0f};
+
+    memcpy(out + 0x00u, r0, 16u);
+    memcpy(out + 0x10u, r1, 16u);
+    memcpy(out + 0x20u, r2, 16u);
+#endif
+}
+
+/* Exact equivalent of 0x044b9d0 (hk::Matrix3::multiply).
+ * rdi = dst (3x4 col-major), rsi = A (3x4 col-major), rdx = B (3x4 col-major).
+ * Writes column 2, column 1, column 0 in exact disassembly order (aliasing-safe for all pairs). */
+static void mat3_mul_core(uint8_t *out, const uint8_t *a_ptr, const uint8_t *b_ptr) {
+#if BB_HAVOK_NEON
+    const float32x4_t a0 = load_f32x4(a_ptr + 0x00u);
+    const float32x4_t a1 = load_f32x4(a_ptr + 0x10u);
+    const float32x4_t a2 = load_f32x4(a_ptr + 0x20u);
+
+    const float32x4_t b2 = load_f32x4(b_ptr + 0x20u);
+    const float32x4_t c2 = vaddq_f32(
+        vmulq_laneq_f32(a2, b2, 2),
+        vaddq_f32(vmulq_laneq_f32(a0, b2, 0), vmulq_laneq_f32(a1, b2, 1)));
+    store_f32x4(out + 0x20u, c2);
+
+    const float32x4_t b1 = load_f32x4(b_ptr + 0x10u);
+    const float32x4_t c1 = vaddq_f32(
+        vmulq_laneq_f32(a2, b1, 2),
+        vaddq_f32(vmulq_laneq_f32(a0, b1, 0), vmulq_laneq_f32(a1, b1, 1)));
+    store_f32x4(out + 0x10u, c1);
+
+    const float32x4_t b0 = load_f32x4(b_ptr + 0x00u);
+    const float32x4_t c0 = vaddq_f32(
+        vmulq_laneq_f32(a2, b0, 2),
+        vaddq_f32(vmulq_laneq_f32(a0, b0, 0), vmulq_laneq_f32(a1, b0, 1)));
+    store_f32x4(out + 0x00u, c0);
+#else
+    float a0[4], a1[4], a2[4];
+    memcpy(a0, a_ptr + 0x00u, 16u);
+    memcpy(a1, a_ptr + 0x10u, 16u);
+    memcpy(a2, a_ptr + 0x20u, 16u);
+    for (int col = 2; col >= 0; --col) {
+        float b[4], r[4];
+        memcpy(b, b_ptr + (size_t)col * 0x10u, 16u);
+        for (int j = 0; j < 4; ++j) {
+            r[j] = (a2[j] * b[2]) + ((a0[j] * b[0]) + (a1[j] * b[1]));
+        }
+        memcpy(out + (size_t)col * 0x10u, r, 16u);
+    }
+#endif
+}
+
+/* Exact equivalent of 0x043b7e0 (hk::Matrix4::setTransform).
+ * NOTE: rdi = SRC (transform), rsi = DST (matrix4)! Verified from disassembly. */
+static void mat4_set_transform_core(const uint8_t *src, uint8_t *dst) {
+#if BB_HAVOK_NEON
+    const float32x4_t c0 = load_f32x4(src + 0x00u);
+    const float32x4_t c1 = load_f32x4(src + 0x10u);
+    const float32x4_t c2 = load_f32x4(src + 0x20u);
+    const float32x4_t c3 = load_f32x4(src + 0x30u);
+    store_f32x4(dst + 0x00u, vsetq_lane_f32(0.0f, c0, 3));
+    store_f32x4(dst + 0x10u, vsetq_lane_f32(0.0f, c1, 3));
+    store_f32x4(dst + 0x20u, vsetq_lane_f32(0.0f, c2, 3));
+    store_f32x4(dst + 0x30u, vsetq_lane_f32(1.0f, c3, 3));
+#else
+    float c0[4], c1[4], c2[4], c3[4];
+    memcpy(c0, src + 0x00u, 16u);
+    memcpy(c1, src + 0x10u, 16u);
+    memcpy(c2, src + 0x20u, 16u);
+    memcpy(c3, src + 0x30u, 16u);
+    c0[3] = 0.0f;
+    c1[3] = 0.0f;
+    c2[3] = 0.0f;
+    c3[3] = 1.0f;
+    memcpy(dst + 0x00u, c0, 16u);
+    memcpy(dst + 0x10u, c1, 16u);
+    memcpy(dst + 0x20u, c2, 16u);
+    memcpy(dst + 0x30u, c3, 16u);
+#endif
+}
+
+/* Exact equivalent of 0x07164b0 ("TtOutput Conversion").
+ * rdi = desc, rsi = src_bufs, rdx = dst_bufs.
+ * Stream slots sit at offsets {0x10, 0x38, 0x50, 0x68}; count comes from dst_buf+0x08. */
+static void output_conversion_core(const uint8_t *desc, const uint8_t *src_bufs,
+                                   const uint8_t *dst_bufs, uint64_t fs_base) {
+    static const uint8_t kBufOffsets[4] = {0x10u, 0x38u, 0x50u, 0x68u};
+    const uint64_t stream = havok_monitor_stream(fs_base);
+    havok_monitor_push(stream, STR_OUTPUT_CONV_BEGIN);
+
+    const uint32_t num_streams = (uint32_t)desc[0x4du];
+    for (uint32_t s = 0u; s < num_streams; ++s) {
+        const uint8_t *entry = desc + 0x40u + (size_t)s * 3u;
+        const uint32_t buf_idx = (uint32_t)entry[0];
+        const uint32_t fmt = (uint32_t)entry[2];
+        if (fmt > 4u || buf_idx >= 4u) continue;
+
+        const uint8_t *dst_desc = dst_bufs + kBufOffsets[buf_idx];
+        const uint8_t *src_desc = src_bufs + kBufOffsets[buf_idx];
+        uint8_t *dst = (uint8_t *)(uintptr_t)load_u64(dst_desc + 0x00u);
+        const uint8_t *src = (const uint8_t *)(uintptr_t)load_u64(src_desc + 0x00u);
+        const uint32_t count = load_u32(dst_desc + 0x08u);
+        const size_t dst_stride = (size_t)dst_desc[0x0cu];
+        const size_t src_stride = (size_t)src_desc[0x0cu];
+        if (count == 0u) continue;
+
+        switch (fmt) {
+        case 0u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                memcpy(dst, src, 16u);
+            }
+            break;
+        case 1u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                memcpy(dst, src, 12u);
+            }
+            break;
+        case 2u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                float v[4];
+                memcpy(v, src, 16u);
+                for (int k = 0; k < 4; ++k) {
+                    const float t = 127.5f + (127.5f * v[k]);
+                    const int ge_2p31 = (2147483648.0f <= t);
+                    const int ge_2p32 = (4294967296.0f <= t);
+                    float u = t - (ge_2p31 ? 2147483648.0f : 0.0f);
+                    u = (u > 0.0f) ? u : 0.0f;
+                    uint32_t iv = (uint32_t)hk_x86_cvttss2si32(u);
+                    if (ge_2p31) iv += 0x80000000u;
+                    if (ge_2p32) iv = 0xffffffffu;
+                    dst[k] = (uint8_t)iv;
+                }
+            }
+            break;
+        case 3u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                float v[3];
+                memcpy(v, src, 12u);
+                for (int k = 0; k < 3; ++k) {
+                    const float c = (1.0f < v[k]) ? 1.0f : v[k];
+                    const int32_t iv = hk_x86_cvttss2si32(c * 32767.0f);
+                    store_u16(dst + (size_t)k * 2u, (uint16_t)iv);
+                }
+            }
+            break;
+        case 4u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                store_u16(dst + 0u, hk_f32_to_f16_trunc(load_u32(src + 0u)));
+                store_u16(dst + 2u, hk_f32_to_f16_trunc(load_u32(src + 4u)));
+                store_u16(dst + 4u, hk_f32_to_f16_trunc(load_u32(src + 8u)));
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    havok_monitor_push(stream, STR_OUTPUT_CONV_END);
+}
+
+/* Exact equivalent of 0x0710100 ("TtInput Conversion").
+ * rdi = desc, rsi = src_bufs, rdx = dst_bufs.
+ * Stream slots sit at offsets {0x10, 0x38, 0x50, 0x68}; count comes from src_buf+0x08. */
+static void input_conversion_core(const uint8_t *desc, const uint8_t *src_bufs,
+                                  const uint8_t *dst_bufs, uint64_t fs_base) {
+    static const uint8_t kBufOffsets[4] = {0x10u, 0x38u, 0x50u, 0x68u};
+    const uint64_t stream = havok_monitor_stream(fs_base);
+    havok_monitor_push(stream, STR_INPUT_CONV_BEGIN);
+
+    const uint32_t num_streams = (uint32_t)desc[0x4du];
+    for (uint32_t s = 0u; s < num_streams; ++s) {
+        const uint8_t *entry = desc + 0x40u + (size_t)s * 3u;
+        const uint32_t buf_idx = (uint32_t)entry[0];
+        const uint32_t fmt = (uint32_t)entry[2];
+        if (fmt > 4u || buf_idx >= 4u) continue;
+
+        const uint8_t *src_desc = src_bufs + kBufOffsets[buf_idx];
+        const uint8_t *dst_desc = dst_bufs + kBufOffsets[buf_idx];
+        const uint8_t *src = (const uint8_t *)(uintptr_t)load_u64(src_desc + 0x00u);
+        uint8_t *dst = (uint8_t *)(uintptr_t)load_u64(dst_desc + 0x00u);
+        const uint32_t count = load_u32(src_desc + 0x08u);
+        const size_t src_stride = (size_t)src_desc[0x0cu];
+        const size_t dst_stride = (size_t)dst_desc[0x0cu];
+        if (count == 0u) continue;
+
+        switch (fmt) {
+        case 0u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                memcpy(dst, src, 16u);
+            }
+            break;
+        case 1u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                const uint32_t zero = 0u;
+                memcpy(dst + 0u, src, 12u);
+                memcpy(dst + 12u, &zero, 4u);
+            }
+            break;
+        case 2u: {
+            const float scale = hk_bits_f32(0x3c008081u); /* 1.0f / 127.5f */
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                float out[4];
+                for (int k = 0; k < 4; ++k) {
+                    out[k] = -1.0f + ((float)(int32_t)src[k] * scale);
+                }
+                memcpy(dst, out, 16u);
+            }
+            break;
+        }
+        case 3u: {
+            const float scale = hk_bits_f32(0x38000100u); /* 1.0f / 32767.0f */
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                const float out[4] = {
+                    (float)(int32_t)load_i16(src + 0u) * scale,
+                    (float)(int32_t)load_i16(src + 2u) * scale,
+                    (float)(int32_t)load_i16(src + 4u) * scale,
+                    0.0f,
+                };
+                memcpy(dst, out, 16u);
+            }
+            break;
+        }
+        case 4u:
+            for (uint32_t i = 0u; i < count; ++i, src += src_stride, dst += dst_stride) {
+                /* Matches disassembly: lane 3 (dst+0x0c) is intentionally left untouched. */
+                store_u32(dst + 0u, hk_f16_to_f32_bits(load_u16(src + 0u)));
+                store_u32(dst + 4u, hk_f16_to_f32_bits(load_u16(src + 2u)));
+                store_u32(dst + 8u, hk_f16_to_f32_bits(load_u16(src + 4u)));
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    havok_monitor_push(stream, STR_INPUT_CONV_END);
+}
+
+static inline float hk_solve_maxss(float a, float b) { return (a > b) ? a : b; }
+static inline float hk_solve_minss(float a, float b) { return (a < b) ? a : b; }
+
+static inline float hk_solve_rsqrt_nr_scalar(float x) {
+    const float r0 = 1.0f / sqrtf(x);
+    return (r0 * 0.5f) * (3.0f - ((r0 * r0) * x));
+}
+
+/* Exact equivalent of 0x0772ea0 (Havok SAP particle-vs-triangle impulse solver).
+ * Matches exact vrcpps+NR, vrsqrtps+NR, vdpps, inward edge normals, vpalignr max fold,
+ * Schraudolph fast expf, and BSS upper clamp at 0x54435b0. */
+static void solve_tri_impulses_core(const uint8_t *particle_pos,
+                                    int32_t count_a, const uint8_t *list_a,
+                                    const uint8_t *tri_verts, int32_t count_b,
+                                    const uint8_t *list_b, const uint8_t *radius_ptr,
+                                    uint8_t *out_impulses) {
+    if (count_a <= 0 || count_b <= 0) return;
+
+    const float *max_dist_ptr = NULL;
+#ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
+    max_dist_ptr = g_test_solver_max_dist_ptr;
+#endif
+    if (!max_dist_ptr) {
+        max_dist_ptr = (const float *)(uintptr_t)(g_image_base + SOLVE_TRI_MAX_DIST_SLOT);
+    }
+
+    const float r0 = load_f32(radius_ptr);
+    const float denom = (r0 * r0) + hk_bits_f32(0x38d1b717u); /* 1e-4f */
+    const float two_denom = 2.0f * denom;
+    const float inv_two_denom = sse_rcp_nr(two_denom);
+    const float two_over_denom = 2.0f * sse_rcp_nr(denom);
+
+    uint32_t cached_tri = 0xffffffffu;
+    float tri_scale = 1.0f;
+    float lens[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float un[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint8_t *pa = list_a;
+    const uint8_t *pb = list_b;
+    int32_t rem_a = count_a;
+    int32_t rem_b = count_b;
+
+    while (rem_a > 0 && rem_b > 0) {
+        const uint16_t minx_a = load_u16(pa + 0x00u);
+        const uint16_t minx_b = load_u16(pb + 0x00u);
+        const int swapped = (minx_a > minx_b) ? 1 : 0;
+        const uint8_t *lead = swapped ? pb : pa;
+        const uint8_t *scan = swapped ? pa : pb;
+        const uint16_t lead_max_x = load_u16(lead + 0x08u);
+        const uint32_t lead_min_yz = load_u32(lead + 0x02u);
+        const uint32_t lead_max_yz = load_u32(lead + 0x0au);
+
+        for (; load_u16(scan + 0x00u) < lead_max_x; scan += 0x10u) {
+            const uint32_t d1 = lead_max_yz - load_u32(scan + 0x02u);
+            const uint32_t d2 = load_u32(scan + 0x0au) - lead_min_yz;
+            if (((d1 | d2) & 0x80008000u) != 0u) continue;
+
+            const uint32_t p_idx = swapped ? (uint32_t)load_u16(scan + 0x06u)
+                                           : (uint32_t)load_u16(pa + 0x06u);
+            const uint32_t t_idx = swapped ? (uint32_t)load_u16(pb + 0x06u)
+                                           : (uint32_t)load_u16(scan + 0x06u);
+
+            const uint8_t *tri = tri_verts + (size_t)t_idx * 0x30u;
+            float v0[4], v1[4];
+            memcpy(v0, tri + 0x00u, 16u);
+            memcpy(v1, tri + 0x10u, 16u);
+
+            if (cached_tri != t_idx) {
+                float v2[4];
+                memcpy(v2, tri + 0x20u, 16u);
+                float e0[4], e1[4], e2[4];
+                for (int k = 0; k < 4; ++k) {
+                    e0[k] = v1[k] - v0[k];
+                    e1[k] = v2[k] - v1[k];
+                    e2[k] = v2[k] - v0[k];
+                }
+                const float n[4] = {
+                    (e0[1] * e1[2]) - (e0[2] * e1[1]),
+                    (e0[2] * e1[0]) - (e0[0] * e1[2]),
+                    (e0[0] * e1[1]) - (e0[1] * e1[0]),
+                    (e0[3] * e1[3]) - (e0[3] * e1[3]),
+                };
+                const float dots[4] = {
+                    (e0[0] * e0[0] + e0[1] * e0[1]) + (e0[2] * e0[2] + 0.0f),
+                    (e2[0] * e2[0] + e2[1] * e2[1]) + (e2[2] * e2[2] + 0.0f),
+                    (e1[0] * e1[0] + e1[1] * e1[1]) + (e1[2] * e1[2] + 0.0f),
+                    (n[0] * n[0] + n[1] * n[1]) + (n[2] * n[2] + 0.0f),
+                };
+                float inv[4];
+                for (int k = 0; k < 4; ++k) {
+                    inv[k] = hk_solve_rsqrt_nr_scalar(dots[k]);
+                    lens[k] = dots[k] * inv[k];
+                }
+                for (int k = 0; k < 4; ++k) {
+                    u0[k] = e0[k] * inv[0];
+                    u2[k] = e2[k] * inv[1];
+                    u1[k] = e1[k] * inv[2];
+                    un[k] = n[k] * inv[3];
+                }
+                /* c0 = cross(u0, un), c1 = cross(un, u2), c2 = cross(u1, un). */
+                c0[0] = (u0[1] * un[2]) - (u0[2] * un[1]);
+                c0[1] = (u0[2] * un[0]) - (u0[0] * un[2]);
+                c0[2] = (u0[0] * un[1]) - (u0[1] * un[0]);
+                c0[3] = (u0[3] * un[3]) - (u0[3] * un[3]);
+
+                c1[0] = (un[1] * u2[2]) - (un[2] * u2[1]);
+                c1[1] = (un[2] * u2[0]) - (un[0] * u2[2]);
+                c1[2] = (un[0] * u2[1]) - (un[1] * u2[0]);
+                c1[3] = (un[3] * u2[3]) - (un[3] * u2[3]);
+
+                c2[0] = (u1[1] * un[2]) - (u1[2] * un[1]);
+                c2[1] = (u1[2] * un[0]) - (u1[0] * un[2]);
+                c2[2] = (u1[0] * un[1]) - (u1[1] * un[0]);
+                c2[3] = (u1[3] * un[3]) - (u1[3] * un[3]);
+
+                const float area_clamped = hk_solve_minss(lens[3], two_denom);
+                tri_scale = inv_two_denom * area_clamped;
+                cached_tri = t_idx;
+            }
+
+            float p[4];
+            memcpy(p, particle_pos + (size_t)p_idx * 0x10u, 16u);
+            float d0[4], d1v[4];
+            for (int k = 0; k < 4; ++k) {
+                d0[k] = p[k] - v0[k];
+                d1v[k] = p[k] - v1[k];
+            }
+            const float proj[4] = {
+                (d0[0] * u0[0] + d0[1] * u0[1]) + (d0[2] * u0[2] + 0.0f),
+                (d0[0] * u2[0] + d0[1] * u2[1]) + (d0[2] * u2[2] + 0.0f),
+                (d1v[0] * u1[0] + d1v[1] * u1[1]) + (d1v[2] * u1[2] + 0.0f),
+                (d0[0] * un[0] + d0[1] * un[1]) + (d0[2] * un[2] + 0.0f),
+            };
+            const float lo[4] = {0.0f, 0.0f, 0.0f, -1000000.0f};
+            const float hi[4] = {lens[0], lens[1], lens[2], *max_dist_ptr};
+            float cl[4];
+            for (int k = 0; k < 4; ++k) {
+                const float t = hk_solve_maxss(proj[k], lo[k]);
+                cl[k] = hk_solve_minss(t, hi[k]);
+            }
+
+            float q0[4], q1[4], q2[4], q3[4];
+            for (int k = 0; k < 4; ++k) {
+                q0[k] = v0[k] + (u0[k] * cl[0]);
+                q1[k] = v0[k] + (u2[k] * cl[1]);
+                q2[k] = v1[k] + (u1[k] * cl[2]);
+                q3[k] = p[k] - (un[k] * cl[3]);
+            }
+            float dq0[4], dq1[4], dq2[4], dq3[4];
+            for (int k = 0; k < 4; ++k) {
+                dq0[k] = q0[k] - p[k];
+                dq1[k] = q1[k] - p[k];
+                dq2[k] = q2[k] - p[k];
+                dq3[k] = q3[k] - p[k];
+            }
+            const float dsq0 = (dq0[0] * dq0[0] + dq0[1] * dq0[1]) + (dq0[2] * dq0[2] + 0.0f);
+            const float dsq1 = (dq1[0] * dq1[0] + dq1[1] * dq1[1]) + (dq1[2] * dq1[2] + 0.0f);
+            const float dsq2 = (dq2[0] * dq2[0] + dq2[1] * dq2[1]) + (dq2[2] * dq2[2] + 0.0f);
+            const float dsq3 = (dq3[0] * dq3[0] + dq3[1] * dq3[1]) + (dq3[2] * dq3[2] + 0.0f);
+
+            const float best01_d = (dsq0 < dsq1) ? dsq0 : dsq1;
+
+            const float s0 = (c0[0] * d0[0] + c0[1] * d0[1]) + (c0[2] * d0[2] + 0.0f);
+            const float s1 = (c1[0] * d0[0] + c1[1] * d0[1]) + (c1[2] * d0[2] + 0.0f);
+            const float s2 = (c2[0] * d1v[0] + c2[1] * d1v[1]) + (c2[2] * d1v[2] + 0.0f);
+            /* Matches vpalignr + 2x vmaxps fold: lane0 = max(max(s2, s0), max(0.0f, s1)). */
+            const float m0 = hk_solve_maxss(s2, s0);
+            const float m1 = hk_solve_maxss(0.0f, s1);
+            const float smax = hk_solve_maxss(m0, m1);
+
+            const float dsq3_eff = (smax <= 0.0f) ? dsq3 : 33.0f;
+            const float best23_d = (dsq2 < dsq3_eff) ? dsq2 : dsq3_eff;
+            const float min_dsq = (best01_d < best23_d) ? best01_d : best23_d;
+
+            float t = hk_bits_f32(hk_f32_bits(two_over_denom * min_dsq) ^ 0x80000000u);
+            t = hk_solve_maxss(-87.0f, t);
+            t = (t * 12102203.0f) + 1064807296.0f;
+            const float w = hk_bits_f32((uint32_t)hk_x86_cvttss2si32(t));
+            const float imp_scale = tri_scale * w;
+
+            const float dir[4] = {un[0], un[1], un[2], 0.0f - proj[3]};
+            float acc[4];
+            uint8_t *dst = out_impulses + (size_t)p_idx * 0x10u;
+            memcpy(acc, dst, 16u);
+            for (int k = 0; k < 4; ++k) {
+                acc[k] = (dir[k] * imp_scale) + acc[k];
+            }
+            memcpy(dst, acc, 16u);
+        }
+
+        if (swapped) {
+            pb += 0x10u;
+            --rem_b;
+        } else {
+            pa += 0x10u;
+            --rem_a;
+        }
+    }
+}
+
 static ABI void native_qs_transform_to_matrix(const void *qs, void *out) {
     qs_transform_to_matrix_core((const uint8_t *)qs, (uint8_t *)out);
 }
@@ -1858,6 +2455,102 @@ static void native_convex_get_aabb_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+static ABI void native_rot_from_quat(void *out, const void *q_ptr) {
+    rot_from_quat_core((uint8_t *)out, (const uint8_t *)q_ptr);
+}
+
+static void native_rot_from_quat_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    rot_from_quat_core((uint8_t *)(uintptr_t)regs->r[7],
+                       (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_mat3_mul(void *out, const void *a_ptr, const void *b_ptr) {
+    mat3_mul_core((uint8_t *)out, (const uint8_t *)a_ptr, (const uint8_t *)b_ptr);
+}
+
+static void native_mat3_mul_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    mat3_mul_core((uint8_t *)(uintptr_t)regs->r[7],
+                  (const uint8_t *)(uintptr_t)regs->r[6],
+                  (const uint8_t *)(uintptr_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_mat4_set_transform(const void *src, void *dst) {
+    mat4_set_transform_core((const uint8_t *)src, (uint8_t *)dst);
+}
+
+static void native_mat4_set_transform_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    mat4_set_transform_core((const uint8_t *)(uintptr_t)regs->r[7],
+                            (uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_output_conversion(const void *desc, const void *src_bufs,
+                                         const void *dst_bufs) {
+    output_conversion_core((const uint8_t *)desc, (const uint8_t *)src_bufs,
+                           (const uint8_t *)dst_bufs, 0);
+}
+
+static void native_output_conversion_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    output_conversion_core((const uint8_t *)(uintptr_t)regs->r[7],
+                           (const uint8_t *)(uintptr_t)regs->r[6],
+                           (const uint8_t *)(uintptr_t)regs->r[2],
+                           cpu_read_fs_base(cpu));
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_input_conversion(const void *desc, const void *src_bufs,
+                                        const void *dst_bufs) {
+    input_conversion_core((const uint8_t *)desc, (const uint8_t *)src_bufs,
+                          (const uint8_t *)dst_bufs, 0);
+}
+
+static void native_input_conversion_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    input_conversion_core((const uint8_t *)(uintptr_t)regs->r[7],
+                          (const uint8_t *)(uintptr_t)regs->r[6],
+                          (const uint8_t *)(uintptr_t)regs->r[2],
+                          cpu_read_fs_base(cpu));
+    regs->rip = pop_ret_rc(regs);
+}
+
+static ABI void native_solve_tri_impulses(const void *particle_pos, void *unused_rsi,
+                                          int32_t count_a, const void *list_a,
+                                          const void *tri_verts, int32_t count_b,
+                                          const void *list_b, const void *radius_ptr,
+                                          void *out_impulses) {
+    (void)unused_rsi;
+    solve_tri_impulses_core((const uint8_t *)particle_pos, count_a, (const uint8_t *)list_a,
+                            (const uint8_t *)tri_verts, count_b, (const uint8_t *)list_b,
+                            (const uint8_t *)radius_ptr, (uint8_t *)out_impulses);
+}
+
+static void native_solve_tri_impulses_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint64_t sp = regs->r[4];
+    const uint8_t *list_b = (const uint8_t *)(uintptr_t)load_u64((const uint8_t *)(uintptr_t)(sp + 0x08u));
+    const uint8_t *radius_ptr = (const uint8_t *)(uintptr_t)load_u64((const uint8_t *)(uintptr_t)(sp + 0x10u));
+    uint8_t *out_impulses = (uint8_t *)(uintptr_t)load_u64((const uint8_t *)(uintptr_t)(sp + 0x18u));
+    solve_tri_impulses_core((const uint8_t *)(uintptr_t)regs->r[7],
+                            (int32_t)regs->r[2],
+                            (const uint8_t *)(uintptr_t)regs->r[1],
+                            (const uint8_t *)(uintptr_t)regs->r[8],
+                            (int32_t)regs->r[9],
+                            list_b, radius_ptr, out_impulses);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -1946,6 +2639,30 @@ void runtime_havok_native_load(uint64_t image_base) {
                                CONVEX_GET_AABB_FNV1A, CONVEX_GET_AABB_FNV1A,
                                (const void *)native_convex_get_aabb,
                                native_convex_get_aabb_rc);
+    const int rq = install_one(image_base, ROT_FROM_QUAT_OFFSET, ROT_FROM_QUAT_SIZE,
+                               ROT_FROM_QUAT_FNV1A, ROT_FROM_QUAT_FNV1A,
+                               (const void *)native_rot_from_quat,
+                               native_rot_from_quat_rc);
+    const int m3 = install_one(image_base, MAT3_MUL_OFFSET, MAT3_MUL_SIZE,
+                               MAT3_MUL_FNV1A, MAT3_MUL_FNV1A,
+                               (const void *)native_mat3_mul,
+                               native_mat3_mul_rc);
+    const int m4 = install_one(image_base, MAT4_SET_TRANSFORM_OFFSET, MAT4_SET_TRANSFORM_SIZE,
+                               MAT4_SET_TRANSFORM_FNV1A, MAT4_SET_TRANSFORM_FNV1A,
+                               (const void *)native_mat4_set_transform,
+                               native_mat4_set_transform_rc);
+    const int oc = install_one(image_base, OUTPUT_CONV_OFFSET, OUTPUT_CONV_SIZE,
+                               OUTPUT_CONV_FNV1A_PATCHED, OUTPUT_CONV_FNV1A_RAW,
+                               (const void *)native_output_conversion,
+                               native_output_conversion_rc);
+    const int ic = install_one(image_base, INPUT_CONV_OFFSET, INPUT_CONV_SIZE,
+                               INPUT_CONV_FNV1A_PATCHED, INPUT_CONV_FNV1A_RAW,
+                               (const void *)native_input_conversion,
+                               native_input_conversion_rc);
+    const int ti = install_one(image_base, SOLVE_TRI_IMPULSES_OFFSET, SOLVE_TRI_IMPULSES_SIZE,
+                               SOLVE_TRI_IMPULSES_FNV1A, SOLVE_TRI_IMPULSES_FNV1A,
+                               (const void *)native_solve_tri_impulses,
+                               native_solve_tri_impulses_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -1960,18 +2677,31 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!tf1) printf("Havok native: unexpected buildTriXformRaw (0x2576270), left to the game\n");
     if (!cv) printf("Havok native: unexpected convexClosestVert (0xb6bcb0), left to the game\n");
     if (!ga) printf("Havok native: unexpected convexGetAabb (0xb489f0), left to the game\n");
-    const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga;
+    if (!rq) printf("Havok native: unexpected rotFromQuat (0x429b00), left to the game\n");
+    if (!m3) printf("Havok native: unexpected mat3Mul (0x44b9d0), left to the game\n");
+    if (!m4) printf("Havok native: unexpected mat4SetTransform (0x43b7e0), left to the game\n");
+    if (!oc) printf("Havok native: unexpected outputConv (0x7164b0), left to the game\n");
+    if (!ic) printf("Havok native: unexpected inputConv (0x710100), left to the game\n");
+    if (!ti) printf("Havok native: unexpected solveTriImpulses (0x772ea0), left to the game\n");
+    const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
+                      rq + m3 + m4 + oc + ic + ti;
     if (total > 0) {
-        printf("Havok native: %d of 14 kernels enabled "
+        printf("Havok native: %d of 20 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
-               "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d)\n",
-               total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga);
+               "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
+               "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d)\n",
+               total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
+               rq, m3, m4, oc, ic, ti);
     }
 }
 
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-/* Test-only accessors for the 9 kernel entrypoints exercised without eboot.elf. */
+void runtime_havok_native_set_test_solver_max_dist(const float *ptr) {
+    g_test_solver_max_dist_ptr = ptr;
+}
+
+/* Test-only accessors for the 15 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -1981,7 +2711,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[9] = {
+    const struct Entry entries[15] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -2000,8 +2730,20 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_convex_closest_vertex, native_convex_closest_vertex_rc},
         {CONVEX_GET_AABB_OFFSET, CONVEX_GET_AABB_SIZE,
          (const void *)native_convex_get_aabb, native_convex_get_aabb_rc},
+        {ROT_FROM_QUAT_OFFSET, ROT_FROM_QUAT_SIZE,
+         (const void *)native_rot_from_quat, native_rot_from_quat_rc},
+        {MAT3_MUL_OFFSET, MAT3_MUL_SIZE,
+         (const void *)native_mat3_mul, native_mat3_mul_rc},
+        {MAT4_SET_TRANSFORM_OFFSET, MAT4_SET_TRANSFORM_SIZE,
+         (const void *)native_mat4_set_transform, native_mat4_set_transform_rc},
+        {OUTPUT_CONV_OFFSET, OUTPUT_CONV_SIZE,
+         (const void *)native_output_conversion, native_output_conversion_rc},
+        {INPUT_CONV_OFFSET, INPUT_CONV_SIZE,
+         (const void *)native_input_conversion, native_input_conversion_rc},
+        {SOLVE_TRI_IMPULSES_OFFSET, SOLVE_TRI_IMPULSES_SIZE,
+         (const void *)native_solve_tri_impulses, native_solve_tri_impulses_rc},
     };
-    const int n = max_count < 9 ? max_count : 9;
+    const int n = max_count < 15 ? max_count : 15;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

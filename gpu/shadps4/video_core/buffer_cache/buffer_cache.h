@@ -156,6 +156,15 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// bbport UnifiedGuestMemory: true when an uncompleted GPU submission read [addr, addr + size)
+    [[nodiscard]] bool IsRegionGpuReadInFlight(VAddr addr, size_t size) const;
+
+    /// bbport UnifiedGuestMemory: true when [addr, addr + size) maps whole into the unified pool
+    [[nodiscard]] bool IsUnifiedInPlace(VAddr addr, u64 size);
+
+    /// bbport UnifiedGuestMemory: invalidate per-tick stream memo after a CPU/GPU write
+    static void BumpUnifiedStreamEpoch() noexcept;
+
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
 
@@ -239,6 +248,9 @@ public:
                                                               bool clamp_huge = false);
     /// Whether any part of the range is.
     [[nodiscard]] bool IsAnyInPlace(VAddr addr, u64 size) const {
+        if (UnifiedGuestMemory() && size != 0) {
+            return IsRegionGpuReadInFlight(addr, size);
+        }
         if (LayerActive() && size != 0) {
             return !IsInVramLayer(addr, size); // bbport BB_LAYER_MEMORY: not all in one mirror
         }
@@ -525,8 +537,8 @@ private:
     };
     /// Set true once any GPU-written range is recorded in memory_tracker (sound O(1) short-circuit).
     std::atomic<bool> tracker_has_gpu_writes{false};
-    /// Shared rate-limiter for RefreshTicks() in IsRegionGpuModified (avoids _tlv_get_addr).
-    std::atomic<u64> last_tick_refresh{0};
+    /// Shared rate-limiter for RefreshTicks() in IsRegionGpuModified / IsRegionGpuReadInFlight.
+    mutable std::atomic<u64> last_tick_refresh{0};
 
     std::unique_ptr<MemoryTracker> memory_tracker;
 

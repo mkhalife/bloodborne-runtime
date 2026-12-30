@@ -9,9 +9,11 @@
 #include <atomic>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <xxhash.h>
 #include <magic_enum/magic_enum.hpp>
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
@@ -147,6 +149,331 @@ UnifiedWriteProbeHistory& UnifiedWriteHistory() {
     return history;
 }
 
+bool UnifiedOverwriteCheckEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_UNIFIED_OVERWRITE_CHECK");
+        if (!value || std::strcmp(value, "1") != 0) {
+            return false;
+        }
+        std::printf("Unified overwrite check: enabled (BB_UNIFIED_OVERWRITE_CHECK=1)\n");
+        return true;
+    }();
+    return enabled;
+}
+
+struct UnifiedOverwriteProbe {
+    static constexpr size_t Capacity = 4096;
+    static constexpr u64 MaxTrackedBytes = 4_MB;
+    static constexpr size_t MaxUnmutatedRanges = 16384;
+    static constexpr size_t TopRanges = 15;
+
+    struct Entry {
+        u64 addr = 0;
+        u64 size = 0;
+        u64 tick = 0;
+        u64 hash = 0;
+        int vma_type = -1;
+        u8 kind = 0; // 0: buf_gt16k, 1: buf_le16k_gpumod, 2: texel, 3: image
+    };
+    struct BucketKey {
+        u8 kind = 0;
+        u8 size_bucket = 0;
+        int vma_type = -1;
+        bool operator==(const BucketKey& o) const = default;
+    };
+    struct BucketKeyHash {
+        size_t operator()(const BucketKey& k) const noexcept {
+            return (size_t(k.kind) << 24) ^ (size_t(k.size_bucket) << 16) ^
+                   size_t(static_cast<u32>(k.vma_type));
+        }
+    };
+    struct RangeKey {
+        u64 addr = 0;
+        u64 size = 0;
+        int vma_type = -1;
+        u8 kind = 0;
+        bool operator==(const RangeKey& o) const = default;
+    };
+    struct RangeKeyHash {
+        size_t operator()(const RangeKey& k) const noexcept {
+            const u64 h1 = k.addr ^ (k.size * 0x9e3779b97f4a7c15ULL);
+            return static_cast<size_t>(h1 ^ (u64(static_cast<u32>(k.vma_type)) << 32) ^
+                                       (u64(k.kind) << 56));
+        }
+    };
+    struct DedupKey {
+        u64 addr = 0;
+        u64 size = 0;
+        bool operator==(const DedupKey& o) const = default;
+    };
+    struct DedupKeyHash {
+        size_t operator()(const DedupKey& k) const noexcept {
+            return static_cast<size_t>(k.addr ^ (k.size * 0x9e3779b97f4a7c15ULL));
+        }
+    };
+    struct Stats {
+        u64 checked = 0;
+        u64 mutated = 0;
+    };
+
+    static const char* KindName(u8 kind) noexcept {
+        switch (kind) {
+        case 0:
+            return "buf_gt16k";
+        case 1:
+            return "buf_le16k_gpumod";
+        case 2:
+            return "texel";
+        case 3:
+            return "image";
+        default:
+            return "unknown";
+        }
+    }
+    static u8 SizeBucket(u64 size) noexcept {
+        if (size <= 4_KB) {
+            return 0;
+        }
+        if (size <= 16_KB) {
+            return 1;
+        }
+        if (size <= 64_KB) {
+            return 2;
+        }
+        if (size <= 256_KB) {
+            return 3;
+        }
+        if (size <= 1_MB) {
+            return 4;
+        }
+        return 5;
+    }
+    static const char* SizeBucketName(u8 bucket) noexcept {
+        static constexpr const char* Names[] = {"<=4K", "4K-16K", "16K-64K", "64K-256K",
+                                                "256K-1M", "1M-4M"};
+        return bucket < 6 ? Names[bucket] : ">4M";
+    }
+    static bool TryHashGuestRange(VAddr addr, u64 size, int& out_vma_type, u64& out_hash) {
+        if (size == 0 || size > MaxTrackedBytes) {
+            return false;
+        }
+        int prot = 0;
+        int type = -1;
+        uintptr_t end = 0;
+        if (!runtime_memory_vma_info(addr, &prot, &type, &end)) {
+            return false;
+        }
+        if (!(prot & 0x1) || end <= addr || size > end - addr) {
+            return false;
+        }
+        out_vma_type = type;
+        out_hash = XXH3_64bits(reinterpret_cast<const void*>(addr), size);
+        return true;
+    }
+
+    std::mutex mutex;
+    std::array<Entry, Capacity> ring{};
+    size_t head = 0;
+    size_t tail = 0;
+    size_t count = 0;
+    u64 dedup_tick = ~0ULL;
+    std::unordered_set<DedupKey, DedupKeyHash> dedup;
+    std::atomic<u64> last_checked_tick{0};
+    std::unordered_map<BucketKey, Stats, BucketKeyHash> buckets;
+    std::unordered_map<RangeKey, Stats, RangeKeyHash> ranges;
+    u64 total_recorded = 0;
+    u64 total_checked = 0;
+    u64 total_mutated = 0;
+    u64 total_skipped_unmapped = 0;
+    u64 total_dropped_ring = 0;
+    std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
+
+    void Record(VAddr addr, u32 size, u64 tick, u8 kind) {
+        if (size == 0 || size > MaxTrackedBytes) {
+            return;
+        }
+        {
+            std::scoped_lock lock{mutex};
+            if (tick != dedup_tick) {
+                dedup_tick = tick;
+                dedup.clear();
+            }
+            if (!dedup.insert({addr, size}).second) {
+                return;
+            }
+        }
+        int vma_type = -1;
+        u64 hash = 0;
+        if (!TryHashGuestRange(addr, size, vma_type, hash)) {
+            return;
+        }
+        std::scoped_lock lock{mutex};
+        if (count == Capacity) {
+            tail = (tail + 1) % Capacity;
+            --count;
+            ++total_dropped_ring;
+        }
+        ring[head] = Entry{
+            .addr = addr,
+            .size = size,
+            .tick = tick,
+            .hash = hash,
+            .vma_type = vma_type,
+            .kind = kind,
+        };
+        head = (head + 1) % Capacity;
+        ++count;
+        ++total_recorded;
+    }
+
+    void CheckCompleted(u64 completed_tick) {
+        if (completed_tick == last_checked_tick.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::scoped_lock lock{mutex};
+        const u64 prev = last_checked_tick.load(std::memory_order_relaxed);
+        if (completed_tick <= prev) {
+            return;
+        }
+        last_checked_tick.store(completed_tick, std::memory_order_relaxed);
+
+        std::vector<Entry> ready;
+        size_t remaining = count;
+        size_t write = tail;
+        size_t read = tail;
+        for (size_t i = 0; i < remaining; ++i) {
+            const Entry& e = ring[read];
+            if (e.tick <= completed_tick) {
+                ready.push_back(e);
+            } else {
+                ring[write] = e;
+                write = (write + 1) % Capacity;
+            }
+            read = (read + 1) % Capacity;
+        }
+        head = write;
+        count -= ready.size();
+
+        for (const Entry& e : ready) {
+            int live_vma_type = -1;
+            u64 live_hash = 0;
+            if (!TryHashGuestRange(e.addr, e.size, live_vma_type, live_hash)) {
+                ++total_skipped_unmapped;
+                continue;
+            }
+            const bool mutated = live_hash != e.hash;
+            ++total_checked;
+            if (mutated) {
+                ++total_mutated;
+            }
+            auto& b = buckets[{e.kind, SizeBucket(e.size), e.vma_type}];
+            ++b.checked;
+            if (mutated) {
+                ++b.mutated;
+            }
+            const RangeKey rkey{e.addr, e.size, e.vma_type, e.kind};
+            auto it = ranges.find(rkey);
+            if (it != ranges.end()) {
+                ++it->second.checked;
+                if (mutated) {
+                    ++it->second.mutated;
+                }
+            } else if (mutated || ranges.size() < MaxUnmutatedRanges) {
+                ranges.emplace(rkey, Stats{1, mutated ? 1ULL : 0ULL});
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::seconds(5)) {
+            last_report = now;
+            Report(completed_tick);
+        }
+    }
+
+    void Report(u64 completed_tick) const {
+        const double rate = total_checked ? (100.0 * double(total_mutated) / double(total_checked))
+                                          : 0.0;
+        std::printf("Unified overwrite check (completed_tick=%llu): recorded=%llu checked=%llu "
+                    "mutated=%llu (%.2f%%) unmapped_skip=%llu ring_drop=%llu live=%zu\n",
+                    static_cast<unsigned long long>(completed_tick),
+                    static_cast<unsigned long long>(total_recorded),
+                    static_cast<unsigned long long>(total_checked),
+                    static_cast<unsigned long long>(total_mutated), rate,
+                    static_cast<unsigned long long>(total_skipped_unmapped),
+                    static_cast<unsigned long long>(total_dropped_ring), count);
+        struct BucketRow {
+            BucketKey key;
+            Stats stats;
+        };
+        std::vector<BucketRow> brows;
+        brows.reserve(buckets.size());
+        for (const auto& [k, s] : buckets) {
+            brows.push_back({k, s});
+        }
+        std::sort(brows.begin(), brows.end(), [](const BucketRow& a, const BucketRow& b) {
+            if (a.stats.mutated != b.stats.mutated) {
+                return a.stats.mutated > b.stats.mutated;
+            }
+            return a.stats.checked > b.stats.checked;
+        });
+        for (const auto& row : brows) {
+            const double brate =
+                row.stats.checked ? (100.0 * double(row.stats.mutated) / double(row.stats.checked))
+                                  : 0.0;
+            std::printf("  bucket kind=%s vma=%d size=%s: %llu/%llu (%.2f%%)\n",
+                        KindName(row.key.kind), row.key.vma_type,
+                        SizeBucketName(row.key.size_bucket),
+                        static_cast<unsigned long long>(row.stats.mutated),
+                        static_cast<unsigned long long>(row.stats.checked), brate);
+        }
+        struct RangeRow {
+            RangeKey key;
+            Stats stats;
+        };
+        std::vector<RangeRow> rrows;
+        rrows.reserve(ranges.size());
+        for (const auto& [k, s] : ranges) {
+            if (s.mutated > 0) {
+                rrows.push_back({k, s});
+            }
+        }
+        std::sort(rrows.begin(), rrows.end(), [](const RangeRow& a, const RangeRow& b) {
+            if (a.stats.mutated != b.stats.mutated) {
+                return a.stats.mutated > b.stats.mutated;
+            }
+            return a.stats.checked > b.stats.checked;
+        });
+        const size_t n = std::min(TopRanges, rrows.size());
+        for (size_t i = 0; i < n; ++i) {
+            const auto& row = rrows[i];
+            std::printf("  top[%zu] %#012llx+%llu kind=%s vma=%d: %llu/%llu\n", i,
+                        static_cast<unsigned long long>(row.key.addr),
+                        static_cast<unsigned long long>(row.key.size), KindName(row.key.kind),
+                        row.key.vma_type, static_cast<unsigned long long>(row.stats.mutated),
+                        static_cast<unsigned long long>(row.stats.checked));
+        }
+    }
+};
+
+UnifiedOverwriteProbe& OverwriteProbe() {
+    static UnifiedOverwriteProbe probe;
+    return probe;
+}
+
+void CheckUnifiedOverwrites(Backend::Device& device) {
+    if (!UnifiedOverwriteCheckEnabled()) {
+        return;
+    }
+    OverwriteProbe().CheckCompleted(device.CompletedTick());
+}
+
+void RecordUnifiedOverwrite(Backend::Device& device, VAddr addr, u32 size, u8 kind) {
+    if (!UnifiedOverwriteCheckEnabled()) {
+        return;
+    }
+    OverwriteProbe().Record(addr, size, device.CurrentTick(), kind);
+}
+
 // bbport: the tick of the newest GPU write per 64 KiB of guest memory, per 1 MiB for writes over
 // 16 MiB (ObtainBuffer with is_written: the only place ranges become GPU-modified). A readback
 // waits for that submission only and copies on the readback queue, not behind the queued
@@ -172,6 +499,8 @@ struct GpuWriteTicks {
     Table coarse{CoarseShift}; ///< 1 MiB pages (writes over FineLimit)
     std::atomic<bool> has_coarse{false};
     std::atomic<u64> max_tick{0}; ///< monotonically non-decreasing upper bound on all noted ticks
+    bool record_write_history = true;
+    explicit GpuWriteTicks(bool record_history = true) : record_write_history{record_history} {}
     std::mutex mutex;          ///< leaf creation
     u64 MaxTick() const noexcept {
         return max_tick.load(std::memory_order_acquire);
@@ -188,7 +517,7 @@ struct GpuWriteTicks {
                !max_tick.compare_exchange_weak(cur_max, tick, std::memory_order_release,
                                                std::memory_order_relaxed)) {
         }
-        if (UnifiedAccessProbeEnabled()) {
+        if (record_write_history && UnifiedAccessProbeEnabled()) {
             UnifiedWriteHistory().Note(address, size, tick);
         }
         const bool use_coarse = size > FineLimit;
@@ -207,7 +536,11 @@ struct GpuWriteTicks {
                     table.leaves[page >> LeafBits].store(leaf, std::memory_order_release);
                 }
             }
-            leaf[page & LeafMask].store(tick, std::memory_order_release);
+            u64 cur_leaf = leaf[page & LeafMask].load(std::memory_order_relaxed);
+            while (cur_leaf < tick &&
+                   !leaf[page & LeafMask].compare_exchange_weak(
+                       cur_leaf, tick, std::memory_order_release, std::memory_order_relaxed)) {
+            }
         }
     }
     /// The newest write tick in the range, 0 when none is known.
@@ -253,6 +586,11 @@ GpuWriteTicks& WriteTicks() {
     static GpuWriteTicks write_ticks;
     return write_ticks;
 }
+GpuWriteTicks& ReadTicks() {
+    static GpuWriteTicks read_ticks{false};
+    return read_ticks;
+}
+std::atomic<u64> g_unified_stream_epoch{0};
 
 // Notifications can be before or after a host write; this measures unfinished GPU work,
 // not simultaneous stores. Unified memory still needs ordering even without a readback copy.
@@ -809,6 +1147,7 @@ BufferCache::~BufferCache() {
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
     if (UnifiedGuestMemory()) {
+        BumpUnifiedStreamEpoch();
         ProbeUnifiedCpuAccess(device, device_addr, size, true);
         if (UnifiedCpuSyncEnabled()) {
             memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
@@ -1278,12 +1617,96 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // bindings still take the stream path below (renaming against later command writes).
     if (UnifiedGuestMemory()) {
         ProcessUnifiedUnmaps();
+        if (UnifiedOverwriteCheckEnabled()) {
+            CheckUnifiedOverwrites(device);
+        }
+        static const u64 unified_stream_max = [] {
+            const char* env = std::getenv("BB_UNIFIED_STREAM_MAX_KB");
+            const u64 kb = env ? std::strtoull(env, nullptr, 10) : 64ull;
+            const u64 max_bytes = STREAM_BUFFER_SIZE / 4;
+            const u64 requested = kb > (max_bytes / 1024ull) ? max_bytes : kb * 1024ull;
+            const u64 bytes = std::clamp<u64>(requested, STREAM_THRESHOLD, max_bytes);
+            std::printf("Unified stream renaming: read-only buffers up to %llu KiB (BB_UNIFIED_STREAM_MAX_KB)\n",
+                        static_cast<unsigned long long>(bytes / 1024ull));
+            return bytes;
+        }();
+        // Per-tick deduped renaming for dynamic read-only buffers up to unified_stream_max (default
+        // 64 KiB) under UnifiedGuestMemory: prevents mid-flight CPU overwrites while copying each
+        // shared buffer at most once per submission tick.
+        if (!is_written && !is_texel_buffer && size > STREAM_THRESHOLD &&
+            size <= unified_stream_max && !IsRegionGpuModified(device_addr, size)) {
+            struct UnifiedStreamMemo {
+                u64 tick = ~0ULL;
+                u64 epoch = ~0ULL;
+                u64 wrap = ~0ULL;
+                u64 addr = 0;
+                u64 offset = 0;
+                u32 size = 0;
+            };
+            static constexpr size_t kMemoSlots = 64;
+            thread_local std::array<UnifiedStreamMemo, kMemoSlots> memo{};
+            thread_local u64 memo_tick = ~0ULL;
+            thread_local u64 memo_epoch = ~0ULL;
+            thread_local u64 memo_wrap = ~0ULL;
+            const u64 cur_tick = device.CurrentTick();
+            const u64 cur_epoch = g_unified_stream_epoch.load(std::memory_order_acquire);
+            const u64 cur_wrap = stream_buffer.WrapCount();
+            if (memo_tick != cur_tick || memo_epoch != cur_epoch || memo_wrap != cur_wrap) {
+                memo_tick = cur_tick;
+                memo_epoch = cur_epoch;
+                memo_wrap = cur_wrap;
+                for (auto& e : memo) {
+                    e.tick = ~0ULL;
+                    e.epoch = ~0ULL;
+                    e.wrap = ~0ULL;
+                }
+            }
+            const size_t slot = ((device_addr >> 6) ^ (size >> 4)) & (kMemoSlots - 1);
+            auto& entry = memo[slot];
+            if (entry.tick == cur_tick && entry.epoch == cur_epoch && entry.wrap == cur_wrap &&
+                entry.addr == device_addr && entry.size == size) {
+                return {&stream_buffer, entry.offset};
+            }
+            const u64 align = device.GetCapabilities().uniform_min_alignment;
+            if (!stream_buffer.WouldWrapIntoCurrentTick(size, align)) {
+                const auto [data, offset] = stream_buffer.Map(size, align);
+                if (data) {
+                    int prot = 0, vma_type = -1;
+                    uintptr_t vma_end = 0;
+                    if (runtime_memory_vma_info(device_addr, &prot, &vma_type, &vma_end) &&
+                        (prot & 0x1) && vma_end > device_addr && size <= vma_end - device_addr) {
+                        std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                    } else {
+                        memory->CopySparseMemory(device_addr, data, size);
+                    }
+                    stream_buffer.Commit();
+                    const u64 post_wrap = stream_buffer.WrapCount();
+                    if (post_wrap != cur_wrap) {
+                        memo_wrap = post_wrap;
+                        for (auto& e : memo) {
+                            e.tick = ~0ULL;
+                            e.epoch = ~0ULL;
+                            e.wrap = ~0ULL;
+                        }
+                    }
+                    memo[slot] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
+                    return {&stream_buffer, offset};
+                }
+            }
+        }
         if (is_written || size > STREAM_THRESHOLD || IsRegionGpuModified(device_addr, size)) {
             if (const auto range = UnifiedRange(device_addr, size)) {
                 if (is_written) {
                     NoteWriteTick(device_addr, size);
-                } else if (is_texel_buffer) {
-                    SynchronizeMemoryFromImage(range->first, range->second, device_addr, size);
+                } else {
+                    ReadTicks().Note(device_addr, size, device.CurrentTick());
+                    if (is_texel_buffer) {
+                        SynchronizeMemoryFromImage(range->first, range->second, device_addr, size);
+                    }
+                }
+                if (!is_written && UnifiedOverwriteCheckEnabled()) {
+                    const u8 kind = is_texel_buffer ? 2 : (size > STREAM_THRESHOLD ? 0 : 1);
+                    RecordUnifiedOverwrite(device, device_addr, size, kind);
                 }
                 return *range;
             }
@@ -1505,7 +1928,18 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteMirror(VAd
 
 std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAddr device_addr,
                                                                            u32 size) {
-    if (!GuestInPlace() || size == 0) {
+    if (size == 0) {
+        return std::nullopt;
+    }
+    if (UnifiedGuestMemory()) {
+        ProcessUnifiedUnmaps();
+        const auto target = UnifiedRange(device_addr, size);
+        if (target) {
+            NoteWriteTick(device_addr, size);
+        }
+        return target;
+    }
+    if (!GuestInPlace()) {
         return std::nullopt;
     }
     if (LayerMode()) {
@@ -1538,7 +1972,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     // bbport UnifiedGuestMemory: texture data is read by the GPU where it is.
     if (UnifiedGuestMemory()) {
         ProcessUnifiedUnmaps();
+        if (UnifiedOverwriteCheckEnabled()) {
+            CheckUnifiedOverwrites(device);
+        }
         if (const auto range = UnifiedRange(device_addr, size)) {
+            ReadTicks().Note(device_addr, size, device.CurrentTick());
+            if (UnifiedOverwriteCheckEnabled()) {
+                RecordUnifiedOverwrite(device, device_addr, size, 3);
+            }
             return *range;
         }
     }
@@ -1670,6 +2111,39 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
         return !(device.CompletedTick() >= (tick));
     }
     return false;
+}
+
+bool BufferCache::IsRegionGpuReadInFlight(VAddr addr, size_t size) const {
+    if (!UnifiedGuestMemory() || size == 0) {
+        return false;
+    }
+    const u64 max_t = ReadTicks().MaxTick();
+    if (max_t == 0 || device.CompletedTick() >= max_t) {
+        return false;
+    }
+    const u64 tick = ReadTicks().Newest(addr, size);
+    if (tick == 0 || device.CompletedTick() >= tick) {
+        return false;
+    }
+    const u64 now = __rdtsc();
+    const u64 prev = last_tick_refresh.load(std::memory_order_relaxed);
+    if (now - prev > 800000) {
+        last_tick_refresh.store(now, std::memory_order_relaxed);
+        device.RefreshTicks();
+    }
+    return device.CompletedTick() < tick;
+}
+
+bool BufferCache::IsUnifiedInPlace(VAddr addr, u64 size) {
+    if (!UnifiedGuestMemory() || size == 0) {
+        return false;
+    }
+    ProcessUnifiedUnmaps();
+    return UnifiedRange(addr, size).has_value();
+}
+
+void BufferCache::BumpUnifiedStreamEpoch() noexcept {
+    g_unified_stream_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void BufferCache::ProcessFaultBuffer() {
@@ -2504,6 +2978,9 @@ void BufferCache::NoteLayerMiss(VAddr address, u64 size, bool is_written) {
 }
 
 void BufferCache::NoteAssetWrite(VAddr addr, u64 size) {
+    if (UnifiedGuestMemory() && size != 0) {
+        BumpUnifiedStreamEpoch();
+    }
     if (!GuestInPlace() || WriteTracking() || size == 0) {
         return;
     }
@@ -3254,6 +3731,9 @@ void BufferCache::UnmapInPlace(VAddr addr, u64 size) {
 
 void BufferCache::Maintain() {
     maintained_epoch = packet_epoch;
+    if (UnifiedGuestMemory() && UnifiedOverwriteCheckEnabled()) {
+        CheckUnifiedOverwrites(device);
+    }
     if (VramTrapsEnabled()) {
         ReportVramTraps();
     }
@@ -3643,11 +4123,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, u64 arena_offs
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
     texture_cache.BumpImageStateEpoch();
     if (UnifiedGuestMemory()) {
-        if (UnifiedCpuSyncEnabled()) {
-            NoteWriteTick(device_addr, image.info.guest_size);
-        } else if (UnifiedAccessProbeEnabled()) {
-            UnifiedWriteHistory().Note(device_addr, image.info.guest_size, device.CurrentTick());
-        }
+        NoteWriteTick(device_addr, image.info.guest_size);
     }
     DropShadows(device_addr, size);
     // A GPU write like any other: what the GPU copies there each frame (a render target read as a
@@ -4219,11 +4695,14 @@ void BufferCache::ReportArenaBinds() {
 namespace VideoCore {
 void BufferCache::NoteWriteTick(VAddr address, u64 size) {
     WriteTicks().Note(address, size, device.CurrentTick());
-    if (UnifiedGuestMemory() && UnifiedCpuSyncEnabled() && size) {
-        // The GPU already writes the imported pool. Reuse page-state transitions without
-        // uploading CPU bytes: protect reads/writes until the binding's work completes.
-        tracker_has_gpu_writes.store(true, std::memory_order_release);
-        memory_tracker->ForEachUploadRange(address, size, true, [](u64, u64) {}, [] {});
+    if (UnifiedGuestMemory() && size) {
+        BumpUnifiedStreamEpoch();
+        if (UnifiedCpuSyncEnabled()) {
+            // The GPU already writes the imported pool. Reuse page-state transitions without
+            // uploading CPU bytes: protect reads/writes until the binding's work completes.
+            tracker_has_gpu_writes.store(true, std::memory_order_release);
+            memory_tracker->ForEachUploadRange(address, size, true, [](u64, u64) {}, [] {});
+        }
     }
 }
 } // namespace VideoCore

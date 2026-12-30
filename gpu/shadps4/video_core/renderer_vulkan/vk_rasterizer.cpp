@@ -390,7 +390,8 @@ bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
         const char* env = std::getenv("BB_GPU_COMMAND_WRITES");
         return !env || env[0] != '0';
     }();
-    if (!enabled || !VideoCore::GuestInPlace() || size == 0 || (address | size) % 4 != 0) {
+    if (!enabled || (!VideoCore::GuestInPlace() && !VideoCore::UnifiedGuestMemory()) ||
+        size == 0 || (address | size) % 4 != 0) {
         return false;
     }
     // bbport BB_LAYER_MEMORY: a range whole in a mirror is written there too (asked first: the
@@ -546,11 +547,7 @@ void Rasterizer::SubmitForSignalsNow() {
     PublishSignals(); // the end of a guest submission
     static const auto interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_FLUSH_US");
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-        const long long us = env ? std::strtoll(env, nullptr, 10) : 6000ll;
-#else
         const long long us = env ? std::strtoll(env, nullptr, 10) : 2000ll;
-#endif
         return us > 0 ? us : 0ll;
     }());
     if (!HasUnsubmittedSignals()) {
@@ -575,11 +572,7 @@ void Rasterizer::SubmitForSignalsNow() {
         device.IsComplete(device.CurrentTick() - 1);
     static const auto idle_min_interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_IDLE_MIN_US");
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-        const long long us = env ? std::strtoll(env, nullptr, 10) : 6000ll;
-#else
         const long long us = env ? std::strtoll(env, nullptr, 10) : 0ll;
-#endif
         return us > 0 ? us : 0ll;
     }());
     const bool owed = signal_flush_owed.exchange(false, std::memory_order_acq_rel);
@@ -4480,11 +4473,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // bbport: the PS4 build samples most scene textures with little or no anisotropic filtering.
 // Behind the temporal upscaler the output shows the detail of the output's mip level, and
 // surfaces seen at a grazing angle (stairs, floors, walls along the view) stay blurred.
-// Mipmapped linear samplers of graphics draws get BB_ANISO (16; 0 = the game's) times.
+// Mipmapped linear samplers of graphics draws get BB_ANISO (4 on iOS, 16 elsewhere; 0 = the game's) times.
 void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
     static const int forced = [] {
         const char* value = std::getenv("BB_ANISO");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        return value ? std::atoi(value) : 4;
+#else
         return value ? std::atoi(value) : 16;
+#endif
     }();
     if (!is_depth && !pipeline_is_compute) {
         // The game's filters, once per kind: min filter, mip filter, ratio.
@@ -5298,6 +5295,10 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
         if (!buffer_cache.IsAnyInPlace(address, num_bytes) &&
             !buffer_cache.IsRegionGpuModified(address, num_bytes) &&
             !VideoCore::BufferCache::LayerMirrored(address, num_bytes)) {
+            // Re-ensure deferred copies/signals finished in case CompletedTick() advanced across
+            // DrainDrawPipe() after DmaMayWriteOnCpu() returned false.
+            WaitHostCopiesFor(address, num_bytes);
+            WaitDeferredSignals();
             // Lift write traps/watchers on dst before writing in host memory (avoids a SIGSEGV
             // per DMA fill on pages tracked for buffers or sibling 16 KiB subpages).
             if (VideoCore::WriteTracking()) {
@@ -5328,7 +5329,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 bool Rasterizer::DmaMayWriteOnCpu(VAddr dst, u32 num_bytes) {
     // The first condition of both: false only where they record a GPU fill or copy. The model
     // of 0.3 keeps its waits (the new memory and translation model only).
-    if (!VideoCore::GuestInPlace()) {
+    if (!VideoCore::GuestInPlace() && !VideoCore::UnifiedGuestMemory()) {
         return true;
     }
     return !buffer_cache.IsAnyInPlace(dst, num_bytes) &&
@@ -5347,6 +5348,10 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             !VideoCore::BufferCache::LayerMirrored(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            // Re-ensure deferred copies/signals finished in case CompletedTick() advanced across
+            // DrainDrawPipe() after DmaMayWriteOnCpu() returned false.
+            WaitHostCopiesFor(dst, num_bytes);
+            WaitDeferredSignals();
             // Lift write traps/watchers on dst before copying in host memory (avoids a SIGSEGV
             // per DMA copy on pages tracked for buffers or sibling 16 KiB subpages).
             if (VideoCore::WriteTracking()) {
@@ -5425,6 +5430,9 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
 }
 
 void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool recording_thread) {
+    if (VideoCore::UnifiedGuestMemory() && size != 0) {
+        VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+    }
     if (VideoCore::WriteTracking() || !IsMapped(addr, size)) {
         return; // tracking catches it, or the GPU does not use it
     }

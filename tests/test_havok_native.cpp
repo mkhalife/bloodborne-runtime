@@ -8,6 +8,12 @@
  *   - 0x2576270 (610 B):  "TtBuild Triangle Transforms" (mode 1/default: raw)
  *   - 0x0b6bcb0 (307 B):  hkpConvexVerticesShape::findClosestVertex
  *   - 0x0b489f0 (317 B):  hkpConvexVerticesShape::getAabb
+ *   - 0x0429b00 (138 B):  hk::Rotation::setFromQuaternion
+ *   - 0x044b9d0 (148 B):  hk::Matrix3::multiply
+ *   - 0x043b7e0 (75 B):   hk::Matrix4::setTransform
+ *   - 0x07164b0 (1008 B): "TtOutput Conversion"
+ *   - 0x0710100 (936 B):  "TtInput Conversion"
+ *   - 0x0772ea0 (2595 B): hkCloth SAP particle-vs-triangle impulse solver
  *
  * Links against runtime_havok_native.c compiled as strict C11 with mocked bbcpu registration
  * hooks, testing both ABI and _rc entrypoints plus real eboot.elf raw & patched FNV-1a hashes
@@ -72,6 +78,7 @@ static int g_mock_native_calls = 0;
 extern "C" {
 void runtime_havok_native_load(uint64_t image_base);
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
+void runtime_havok_native_set_test_solver_max_dist(const float *ptr);
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count);
@@ -119,6 +126,24 @@ enum : uint64_t {
 
     OFF_CONVEX_GET_AABB = 0x0b489f0u,
     SIZE_CONVEX_GET_AABB = 0x13du,
+
+    OFF_ROT_FROM_QUAT = 0x0429b00u,
+    SIZE_ROT_FROM_QUAT = 0x08au,
+
+    OFF_MAT3_MUL = 0x044b9d0u,
+    SIZE_MAT3_MUL = 0x094u,
+
+    OFF_MAT4_SET_TRANSFORM = 0x043b7e0u,
+    SIZE_MAT4_SET_TRANSFORM = 0x04bu,
+
+    OFF_OUTPUT_CONV = 0x07164b0u,
+    SIZE_OUTPUT_CONV = 0x3f0u,
+
+    OFF_INPUT_CONV = 0x0710100u,
+    SIZE_INPUT_CONV = 0x3a8u,
+
+    OFF_SOLVE_TRI_IMPULSES = 0x0772ea0u,
+    SIZE_SOLVE_TRI_IMPULSES = 0xa23u,
 
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_MESH_DEFORM_BEGIN = 0x47b2f61u,
@@ -603,13 +628,15 @@ void test_eboot_hashes(const char *path) {
     runtime_havok_native_load(base);
     assert(g_hooks.empty());
 
-    // 1) Raw eboot.elf bytes must verify & register all 9 tested kernels.
+    // 1) Raw eboot.elf bytes must verify & register all 15 tested kernels.
     setenv("BB_NATIVE_HAVOK", "1", 1);
     g_hooks.clear();
     runtime_havok_native_load(base);
     const uint64_t kTested[] = {
         OFF_QUAT_UNPACK40, OFF_MESH_DEFORM, OFF_SPLINE_VEC, OFF_SPLINE_ROT,
         OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW, OFF_CONVEX_CLOSEST, OFF_CONVEX_GET_AABB,
+        OFF_ROT_FROM_QUAT, OFF_MAT3_MUL, OFF_MAT4_SET_TRANSFORM,
+        OFF_OUTPUT_CONV, OFF_INPUT_CONV, OFF_SOLVE_TRI_IMPULSES,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -624,6 +651,12 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_TRI_RAW].excl_size == SIZE_TRI_RAW);
     assert(g_hooks[base + OFF_CONVEX_CLOSEST].excl_size == SIZE_CONVEX_CLOSEST);
     assert(g_hooks[base + OFF_CONVEX_GET_AABB].excl_size == SIZE_CONVEX_GET_AABB);
+    assert(g_hooks[base + OFF_ROT_FROM_QUAT].excl_size == SIZE_ROT_FROM_QUAT);
+    assert(g_hooks[base + OFF_MAT3_MUL].excl_size == SIZE_MAT3_MUL);
+    assert(g_hooks[base + OFF_MAT4_SET_TRANSFORM].excl_size == SIZE_MAT4_SET_TRANSFORM);
+    assert(g_hooks[base + OFF_OUTPUT_CONV].excl_size == SIZE_OUTPUT_CONV);
+    assert(g_hooks[base + OFF_INPUT_CONV].excl_size == SIZE_INPUT_CONV);
+    assert(g_hooks[base + OFF_SOLVE_TRI_IMPULSES].excl_size == SIZE_SOLVE_TRI_IMPULSES);
 
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
@@ -634,7 +667,7 @@ void test_eboot_hashes(const char *path) {
             ++fs_patches;
         }
     }
-    assert(fs_patches >= 10);
+    assert(fs_patches >= 14);
     g_hooks.clear();
     runtime_havok_native_load(base);
     for (uint64_t off : kTested) {
@@ -652,7 +685,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (9/9 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (15/15 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1307,6 +1340,548 @@ void test_convex_get_aabb() {
     std::printf("  PASS convex_get_aabb (0x0b489f0: count 0/1/4/5/8/9/12/32, shear, NaN, -0.0f)\n");
 }
 
+void test_rot_from_quat() {
+    auto hook = g_hooks.at(OFF_ROT_FROM_QUAT);
+    using Fn = void (*)(void *, const void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    auto ref_rot = [](const float q[4], float out[12]) {
+        const float x2 = q[0] + q[0], y2 = q[1] + q[1], z2 = q[2] + q[2];
+        const float yy2 = q[1] * y2, xy2 = q[0] * y2, xz2 = q[0] * z2, yz2 = q[1] * z2;
+        const float zz2 = q[2] * z2, wz2 = q[3] * z2, wy2 = q[3] * y2, wx2 = q[3] * x2;
+        const float xx2 = q[0] * x2;
+        auto xneg = [](float v) { return bits_f32(f32_bits(v) ^ 0x80000000u); };
+        const float t10 = xneg(zz2) + 1.0f;
+        const float r0[4] = {t10 - yy2, wz2 - xneg(xy2), xneg(wy2) - xneg(xz2), xneg(wx2) - xneg(yz2)};
+        const float r1[4] = {xneg(wz2) - xneg(xy2), t10 - xx2, wx2 - xneg(yz2), wy2 - xneg(xz2)};
+        const float r2[4] = {r1[3], r0[3], (1.0f - xx2) - yy2, 0.0f};
+        std::memcpy(out + 0, r0, 16);
+        std::memcpy(out + 4, r1, 16);
+        std::memcpy(out + 8, r2, 16);
+    };
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float inputs[][4] = {
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, -1.0f},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.5f, -0.5f, 0.5f, 0.5f},
+        {0.1f, -0.2f, 0.3f, 0.9f},
+        {-0.0f, 0.0f, -0.0f, -0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {nan, 0.2f, 0.3f, 0.4f},
+        {inf, 0.0f, 0.0f, 1.0f},
+    };
+    for (const auto &in : inputs) {
+        alignas(16) float q[4] = {in[0], in[1], in[2], in[3]};
+        alignas(16) float q_orig[4];
+        std::memcpy(q_orig, q, sizeof(q));
+        alignas(16) float ref[12]{}, got_abi[12]{}, got_rc[12]{};
+        ref_rot(q, ref);
+        fn(got_abi, q);
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(got_rc), reinterpret_cast<uint64_t>(q), 0);
+        assert(std::memcmp(q, q_orig, sizeof(q)) == 0);
+        for (int k = 0; k < 12; ++k) {
+            assert_f32_exact(got_abi[k], ref[k], "rot_from_quat_abi", k);
+            assert_f32_exact(got_rc[k], ref[k], "rot_from_quat_rc", k);
+        }
+        // In-place aliasing check (out == q).
+        alignas(16) float alias_buf[12]{};
+        std::memcpy(alias_buf, q, sizeof(q));
+        fn(alias_buf, alias_buf);
+        for (int k = 0; k < 12; ++k) assert_f32_exact(alias_buf[k], ref[k], "rot_from_quat_alias", k);
+    }
+
+    std::mt19937 rng(0x0429b001u);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    for (int i = 0; i < 200; ++i) {
+        alignas(16) float q[4] = {dist(rng), dist(rng), dist(rng), dist(rng)};
+        alignas(16) float ref[12]{}, got[12]{};
+        ref_rot(q, ref);
+        fn(got, q);
+        for (int k = 0; k < 12; ++k) assert_f32_exact(got[k], ref[k], "rot_from_quat_rand", k);
+    }
+    std::printf("  PASS rot_from_quat (0x0429b00: edge + NaN/Inf/-0.0f + alias + 200 random, ABI & _rc)\n");
+}
+
+void test_mat3_mul() {
+    auto hook = g_hooks.at(OFF_MAT3_MUL);
+    using Fn = void (*)(void *, const void *, const void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    auto ref_mul = [](const float a[12], const float b[12], float out[12]) {
+        for (int col = 2; col >= 0; --col) {
+            const float *bv = b + col * 4;
+            for (int j = 0; j < 4; ++j) {
+                out[col * 4 + j] = (a[8 + j] * bv[2]) + ((a[0 + j] * bv[0]) + (a[4 + j] * bv[1]));
+            }
+        }
+    };
+
+    std::mt19937 rng(0x044b9d01u);
+    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int t = 0; t < 100; ++t) {
+        alignas(16) float a[12], b[12], a_orig[12], b_orig[12], ref[12]{}, got_abi[12]{}, got_rc[12]{};
+        for (int k = 0; k < 12; ++k) { a[k] = dist(rng); b[k] = dist(rng); }
+        if (t == 0) { a[3] = nan; b[7] = -0.0f; }
+        std::memcpy(a_orig, a, sizeof(a));
+        std::memcpy(b_orig, b, sizeof(b));
+        ref_mul(a, b, ref);
+        fn(got_abi, a, b);
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(got_rc),
+                 reinterpret_cast<uint64_t>(a), reinterpret_cast<uint64_t>(b));
+        assert(std::memcmp(a, a_orig, sizeof(a)) == 0);
+        assert(std::memcmp(b, b_orig, sizeof(b)) == 0);
+        for (int k = 0; k < 12; ++k) {
+            assert_f32_exact(got_abi[k], ref[k], "mat3_mul_abi", k);
+            assert_f32_exact(got_rc[k], ref[k], "mat3_mul_rc", k);
+        }
+        // Aliasing checks: out == a, out == b, out == a == b.
+        if (t < 3) {
+            alignas(16) float ali[12];
+            std::memcpy(ali, a, sizeof(a));
+            fn(ali, ali, b);
+            for (int k = 0; k < 12; ++k) assert_f32_exact(ali[k], ref[k], "mat3_mul_alias_a", k);
+            std::memcpy(ali, b, sizeof(b));
+            fn(ali, a, ali);
+            for (int k = 0; k < 12; ++k) assert_f32_exact(ali[k], ref[k], "mat3_mul_alias_b", k);
+            alignas(16) float ref_aa[12];
+            ref_mul(a, a, ref_aa);
+            std::memcpy(ali, a, sizeof(a));
+            fn(ali, ali, ali);
+            for (int k = 0; k < 12; ++k) assert_f32_exact(ali[k], ref_aa[k], "mat3_mul_alias_ab", k);
+        }
+    }
+    std::printf("  PASS mat3_mul (0x044b9d0: 100 random + NaN/-0.0f + all alias combos, ABI & _rc)\n");
+}
+
+void test_mat4_set_transform() {
+    auto hook = g_hooks.at(OFF_MAT4_SET_TRANSFORM);
+    using Fn = void (*)(const void *, void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    alignas(16) const float src_orig[16] = {
+        1.0f, 2.0f, 3.0f, nan,
+        4.0f, 5.0f, 6.0f, inf,
+        7.0f, 8.0f, 9.0f, -0.0f,
+       -1.5f, 2.5f, -3.5f, 99.0f,
+    };
+    alignas(16) float src[16], dst_abi[16], dst_rc[16];
+    std::memcpy(src, src_orig, sizeof(src));
+    std::memset(dst_abi, 0xaa, sizeof(dst_abi));
+    std::memset(dst_rc, 0x55, sizeof(dst_rc));
+    // Verify rdi=src, rsi=dst!
+    fn(src, dst_abi);
+    call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(src), reinterpret_cast<uint64_t>(dst_rc), 0);
+    assert(std::memcmp(src, src_orig, sizeof(src)) == 0);
+    for (int col = 0; col < 4; ++col) {
+        const float exp_w = (col == 3) ? 1.0f : 0.0f;
+        for (int j = 0; j < 3; ++j) {
+            assert_f32_exact(dst_abi[col * 4 + j], src_orig[col * 4 + j], "mat4_set_x_abi", col * 4 + j);
+            assert_f32_exact(dst_rc[col * 4 + j], src_orig[col * 4 + j], "mat4_set_x_rc", col * 4 + j);
+        }
+        assert_f32_exact(dst_abi[col * 4 + 3], exp_w, "mat4_set_x_w_abi", col);
+        assert_f32_exact(dst_rc[col * 4 + 3], exp_w, "mat4_set_x_w_rc", col);
+    }
+    // In-place aliasing check (src == dst).
+    fn(src, src);
+    for (int k = 0; k < 16; ++k) assert_f32_exact(src[k], dst_abi[k], "mat4_set_x_alias", k);
+    std::printf("  PASS mat4_set_transform (0x043b7e0: rdi=src/rsi=dst, NaN/Inf/-0.0f w, alias, ABI & _rc)\n");
+}
+
+void test_output_conversion() {
+    auto hook = g_hooks.at(OFF_OUTPUT_CONV);
+    using Fn = void (*)(const void *, const void *, const void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    auto ref_f32_to_f16 = [](uint32_t bits) -> uint16_t {
+        uint32_t sign = (bits >> 16) & 0x8000u;
+        uint32_t exp = (bits >> 23) & 0xffu;
+        int32_t e = static_cast<int32_t>(exp) - 0x70;
+        uint32_t mant = bits & 0x7fffffu;
+        if (e > 0) return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (mant >> 13));
+        if (e >= -10) {
+            mant |= 0x800000u;
+            uint32_t shift = static_cast<uint32_t>(0x71 - static_cast<int32_t>(exp)) & 31u;
+            return static_cast<uint16_t>(sign | ((mant >> shift) >> 13));
+        }
+        return 0u;
+    };
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Test all 5 formats + count=0 + fmt=5 skip + non-zero count sourced from dst+0x8!
+    for (uint8_t fmt = 0; fmt <= 5; ++fmt) {
+        const uint32_t count = (fmt == 5) ? 4u : 8u;
+        alignas(16) std::vector<uint8_t> src(count * 16, 0), src_orig;
+        for (uint32_t i = 0; i < count; ++i) {
+            float v[4] = {
+                static_cast<float>(i) * 0.25f - 1.0f,
+                1.0f,
+                -1.5f,
+                static_cast<float>(i) * 0.5f,
+            };
+            if (i == 4) { v[0] = nan; v[1] = inf; v[2] = -inf; v[3] = -0.0f; }
+            if (i == 5) { v[0] = 1.01f; v[1] = 2e7f; v[2] = 4e7f; v[3] = 1e-6f; } // wrap/2^31/2^32/subnorm
+            if (i == 6) { v[0] = -1e-20f; v[1] = 6.103515625e-5f; v[2] = 5.96046448e-8f; v[3] = 1234.5f; }
+            std::memcpy(src.data() + i * 16, v, 16);
+        }
+        src_orig = src;
+
+        const uint8_t dst_stride = (fmt == 0) ? 16 : (fmt == 1) ? 12 : (fmt == 2) ? 4 : 6;
+        std::vector<uint8_t> dst_abi(count * dst_stride, 0xcc);
+        std::vector<uint8_t> dst_rc(count * dst_stride, 0xcc);
+        std::vector<uint8_t> dst_ref(count * dst_stride, 0xcc);
+
+        alignas(16) uint8_t desc[0x60]{};
+        desc[0x4d] = 1;
+        desc[0x40] = 1;   // buf_idx = 1 (offset 0x38)
+        desc[0x42] = fmt;
+
+        alignas(16) uint8_t src_bufs[0x80]{}, dst_bufs_abi[0x80]{}, dst_bufs_rc[0x80]{};
+        uint64_t p_src = reinterpret_cast<uint64_t>(src.data());
+        uint64_t p_da = reinterpret_cast<uint64_t>(dst_abi.data());
+        uint64_t p_dr = reinterpret_cast<uint64_t>(dst_rc.data());
+        uint32_t bogus_src_count = 999u; // prove count comes from dst+0x8!
+        std::memcpy(src_bufs + 0x38 + 0x00, &p_src, 8);
+        std::memcpy(src_bufs + 0x38 + 0x08, &bogus_src_count, 4);
+        src_bufs[0x38 + 0x0c] = 16;
+        std::memcpy(dst_bufs_abi + 0x38 + 0x00, &p_da, 8);
+        std::memcpy(dst_bufs_abi + 0x38 + 0x08, &count, 4);
+        dst_bufs_abi[0x38 + 0x0c] = dst_stride;
+        std::memcpy(dst_bufs_rc + 0x38 + 0x00, &p_dr, 8);
+        std::memcpy(dst_bufs_rc + 0x38 + 0x08, &count, 4);
+        dst_bufs_rc[0x38 + 0x0c] = dst_stride;
+
+        for (uint32_t i = 0; i < count && fmt <= 4; ++i) {
+            const uint8_t *s = src.data() + i * 16;
+            uint8_t *d = dst_ref.data() + i * dst_stride;
+            if (fmt == 0) std::memcpy(d, s, 16);
+            else if (fmt == 1) std::memcpy(d, s, 12);
+            else if (fmt == 2) {
+                float v[4]; std::memcpy(v, s, 16);
+                for (int k = 0; k < 4; ++k) {
+                    float t = 127.5f + (127.5f * v[k]);
+                    bool ge31 = (2147483648.0f <= t), ge32 = (4294967296.0f <= t);
+                    float u = t - (ge31 ? 2147483648.0f : 0.0f);
+                    u = (u > 0.0f) ? u : 0.0f;
+                    uint32_t iv = (u >= -2147483648.0f && u < 2147483648.0f)
+                        ? static_cast<uint32_t>(static_cast<int32_t>(u)) : 0x80000000u;
+                    if (ge31) iv += 0x80000000u;
+                    if (ge32) iv = 0xffffffffu;
+                    d[k] = static_cast<uint8_t>(iv);
+                }
+            } else if (fmt == 3) {
+                float v[3]; std::memcpy(v, s, 12);
+                for (int k = 0; k < 3; ++k) {
+                    float c = (1.0f < v[k]) ? 1.0f : v[k];
+                    float p = c * 32767.0f;
+                    int32_t iv = (p >= -2147483648.0f && p < 2147483648.0f)
+                        ? static_cast<int32_t>(p) : static_cast<int32_t>(0x80000000u);
+                    uint16_t u = static_cast<uint16_t>(iv);
+                    std::memcpy(d + k * 2, &u, 2);
+                }
+            } else if (fmt == 4) {
+                for (int k = 0; k < 3; ++k) {
+                    uint32_t b = 0; std::memcpy(&b, s + k * 4, 4);
+                    uint16_t h = ref_f32_to_f16(b);
+                    std::memcpy(d + k * 2, &h, 2);
+                }
+            }
+        }
+
+        fn(desc, src_bufs, dst_bufs_abi);
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(desc),
+                 reinterpret_cast<uint64_t>(src_bufs), reinterpret_cast<uint64_t>(dst_bufs_rc));
+        assert(src == src_orig);
+        assert(dst_abi == dst_ref);
+        assert(dst_rc == dst_ref);
+    }
+
+    // Zero streams + zero count safety.
+    {
+        alignas(16) uint8_t desc[0x60]{}, bufs[0x80]{};
+        fn(desc, bufs, bufs);
+        desc[0x4d] = 1;
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(desc),
+                 reinterpret_cast<uint64_t>(bufs), reinterpret_cast<uint64_t>(bufs));
+    }
+    std::printf("  PASS output_conversion (0x07164b0: fmts 0-5, dst count, wrap/NaN/Inf/subnorm, ABI & _rc)\n");
+}
+
+void test_input_conversion() {
+    auto hook = g_hooks.at(OFF_INPUT_CONV);
+    using Fn = void (*)(const void *, const void *, const void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    auto ref_f16_to_f32 = [](uint16_t h) -> uint32_t {
+        uint32_t sign = static_cast<uint32_t>(h >> 15);
+        int32_t exp = static_cast<int32_t>((h >> 10) & 0x1fu);
+        uint32_t mant = static_cast<uint32_t>(h & 0x3ffu);
+        if (exp == 0) {
+            if (mant == 0u) return sign << 31;
+            exp = 1;
+            do { mant += mant; --exp; } while ((mant & 0x400u) == 0u);
+            mant &= 0xfffffbfeu;
+        }
+        return (sign << 31) | ((static_cast<uint32_t>(exp) << 23) + 0x38000000u) | (mant << 13);
+    };
+
+    for (uint8_t fmt = 0; fmt <= 5; ++fmt) {
+        const uint32_t count = (fmt == 5) ? 4u : 8u;
+        const uint8_t src_stride = (fmt == 0) ? 16 : (fmt == 1) ? 12 : (fmt == 2) ? 4 : 6;
+        std::vector<uint8_t> src(count * src_stride, 0), src_orig;
+        if (fmt == 0 || fmt == 1) {
+            for (uint32_t i = 0; i < count; ++i) {
+                float v[4] = {1.0f + i, -2.0f + i, 3.5f, 99.0f};
+                std::memcpy(src.data() + i * src_stride, v, src_stride);
+            }
+        } else if (fmt == 2) {
+            const uint8_t vals[] = {0, 1, 127, 128, 254, 255, 64, 192};
+            for (uint32_t i = 0; i < count; ++i)
+                for (int k = 0; k < 4; ++k) src[i * 4 + k] = vals[(i + k) & 7];
+        } else if (fmt == 3) {
+            const int16_t vals[] = {-32768, -1, 0, 1, 16384, 32767, -16384, 1234};
+            for (uint32_t i = 0; i < count; ++i)
+                for (int k = 0; k < 3; ++k) std::memcpy(src.data() + i * 6 + k * 2, &vals[(i + k) & 7], 2);
+        } else if (fmt == 4) {
+            const uint16_t vals[] = {0x0000u, 0x8000u, 0x0001u, 0x03ffu, 0x3c00u, 0xbc00u, 0x7c00u, 0x7fffu};
+            for (uint32_t i = 0; i < count; ++i)
+                for (int k = 0; k < 3; ++k) std::memcpy(src.data() + i * 6 + k * 2, &vals[(i + k) & 7], 2);
+        }
+        src_orig = src;
+
+        // Pre-fill dst with sentinel 0xde so we prove case 4 leaves lane 3 untouched!
+        alignas(16) std::vector<uint8_t> dst_abi(count * 16, 0xde);
+        alignas(16) std::vector<uint8_t> dst_rc(count * 16, 0xde);
+        alignas(16) std::vector<uint8_t> dst_ref(count * 16, 0xde);
+
+        alignas(16) uint8_t desc[0x60]{};
+        desc[0x4d] = 1;
+        desc[0x40] = 2;   // buf_idx = 2 (offset 0x50)
+        desc[0x42] = fmt;
+
+        alignas(16) uint8_t src_bufs[0x80]{}, dst_bufs_abi[0x80]{}, dst_bufs_rc[0x80]{};
+        uint64_t p_src = reinterpret_cast<uint64_t>(src.data());
+        uint64_t p_da = reinterpret_cast<uint64_t>(dst_abi.data());
+        uint64_t p_dr = reinterpret_cast<uint64_t>(dst_rc.data());
+        uint32_t bogus_dst_count = 999u; // prove count comes from src+0x8!
+        std::memcpy(src_bufs + 0x50 + 0x00, &p_src, 8);
+        std::memcpy(src_bufs + 0x50 + 0x08, &count, 4);
+        src_bufs[0x50 + 0x0c] = src_stride;
+        std::memcpy(dst_bufs_abi + 0x50 + 0x00, &p_da, 8);
+        std::memcpy(dst_bufs_abi + 0x50 + 0x08, &bogus_dst_count, 4);
+        dst_bufs_abi[0x50 + 0x0c] = 16;
+        std::memcpy(dst_bufs_rc + 0x50 + 0x00, &p_dr, 8);
+        std::memcpy(dst_bufs_rc + 0x50 + 0x08, &bogus_dst_count, 4);
+        dst_bufs_rc[0x50 + 0x0c] = 16;
+
+        for (uint32_t i = 0; i < count && fmt <= 4; ++i) {
+            const uint8_t *s = src.data() + i * src_stride;
+            uint8_t *d = dst_ref.data() + i * 16;
+            if (fmt == 0) std::memcpy(d, s, 16);
+            else if (fmt == 1) { std::memcpy(d, s, 12); uint32_t z = 0; std::memcpy(d + 12, &z, 4); }
+            else if (fmt == 2) {
+                float sc = bits_f32(0x3c008081u);
+                float out[4];
+                for (int k = 0; k < 4; ++k) out[k] = -1.0f + (static_cast<float>(s[k]) * sc);
+                std::memcpy(d, out, 16);
+            } else if (fmt == 3) {
+                float sc = bits_f32(0x38000100u);
+                int16_t a[3]; std::memcpy(a, s, 6);
+                float out[4] = {a[0] * sc, a[1] * sc, a[2] * sc, 0.0f};
+                std::memcpy(d, out, 16);
+            } else if (fmt == 4) {
+                for (int k = 0; k < 3; ++k) {
+                    uint16_t h = 0; std::memcpy(&h, s + k * 2, 2);
+                    uint32_t b = ref_f16_to_f32(h);
+                    std::memcpy(d + k * 4, &b, 4);
+                }
+            }
+        }
+
+        fn(desc, src_bufs, dst_bufs_abi);
+        call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(desc),
+                 reinterpret_cast<uint64_t>(src_bufs), reinterpret_cast<uint64_t>(dst_bufs_rc));
+        assert(src == src_orig);
+        assert(dst_abi == dst_ref);
+        assert(dst_rc == dst_ref);
+    }
+    std::printf("  PASS input_conversion (0x0710100: fmts 0-5, src count, f16 lane-3 untouched, ABI & _rc)\n");
+}
+
+void test_solve_tri_impulses() {
+    auto hook = g_hooks.at(OFF_SOLVE_TRI_IMPULSES);
+    using Fn = void (*)(const void *, void *, int32_t, const void *,
+                        const void *, int32_t, const void *, const void *, void *);
+    Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+    struct Aabb {
+        uint16_t minX, minY, minZ, idx;
+        uint16_t maxX, maxY, maxZ, pad;
+    };
+    static_assert(sizeof(Aabb) == 16, "Aabb size mismatch");
+
+    const float max_dist = 0.5f;
+    runtime_havok_native_set_test_solver_max_dist(&max_dist);
+
+    auto ref_solve = [&](const float *pos, int32_t ca, const Aabb *la,
+                         const float *tris, int32_t cb, const Aabb *lb,
+                         const float *rad_p, float *imp) {
+        if (ca <= 0 || cb <= 0) return;
+        auto rcp_nr = [](float x) { float r0 = 1.0f / x; return r0 * (2.0f - x * r0); };
+        auto rsqrt_nr = [](float x) { float r0 = 1.0f / std::sqrt(x); return (r0 * 0.5f) * (3.0f - (r0 * r0) * x); };
+        auto maxss = [](float a, float b) { return (a > b) ? a : b; };
+        auto minss = [](float a, float b) { return (a < b) ? a : b; };
+        auto cross = [](const float a[4], const float b[4], float o[4]) {
+            o[0] = (a[1] * b[2]) - (a[2] * b[1]);
+            o[1] = (a[2] * b[0]) - (a[0] * b[2]);
+            o[2] = (a[0] * b[1]) - (a[1] * b[0]);
+            o[3] = (a[3] * b[3]) - (a[3] * b[3]);
+        };
+        auto dot3 = [](const float a[4], const float b[4]) {
+            return (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + 0.0f);
+        };
+
+        float r = *rad_p;
+        float denom = (r * r) + bits_f32(0x38d1b717u);
+        float two_denom = 2.0f * denom;
+        float inv_two_denom = rcp_nr(two_denom);
+        float two_over_denom = 2.0f * rcp_nr(denom);
+
+        uint32_t cached = 0xffffffffu;
+        float tri_scale = 1.0f, lens[4]{}, u0[4]{}, u1[4]{}, u2[4]{}, un[4]{}, c0[4]{}, c1[4]{}, c2[4]{};
+        const Aabb *pa = la, *pb = lb;
+        int32_t ra = ca, rb = cb;
+        while (ra > 0 && rb > 0) {
+            bool sw = pa->minX > pb->minX;
+            const Aabb *lead = sw ? pb : pa, *scan = sw ? pa : pb;
+            uint32_t lmin_yz, lmax_yz;
+            std::memcpy(&lmin_yz, &lead->minY, 4);
+            std::memcpy(&lmax_yz, &lead->maxY, 4);
+            for (; scan->minX < lead->maxX; ++scan) {
+                uint32_t smin_yz, smax_yz;
+                std::memcpy(&smin_yz, &scan->minY, 4);
+                std::memcpy(&smax_yz, &scan->maxY, 4);
+                if (((lmax_yz - smin_yz) | (smax_yz - lmin_yz)) & 0x80008000u) continue;
+                uint32_t pi = sw ? scan->idx : pa->idx;
+                uint32_t ti = sw ? pb->idx : scan->idx;
+                const float *tv = tris + ti * 12;
+                const float *v0 = tv, *v1 = tv + 4, *v2 = tv + 8;
+                if (cached != ti) {
+                    float e0[4], e1[4], e2[4], n[4];
+                    for (int k = 0; k < 4; ++k) { e0[k] = v1[k] - v0[k]; e1[k] = v2[k] - v1[k]; e2[k] = v2[k] - v0[k]; }
+                    cross(e0, e1, n);
+                    float ds[4] = {dot3(e0, e0), dot3(e2, e2), dot3(e1, e1), dot3(n, n)};
+                    float inv[4];
+                    for (int k = 0; k < 4; ++k) { inv[k] = rsqrt_nr(ds[k]); lens[k] = ds[k] * inv[k]; }
+                    for (int k = 0; k < 4; ++k) {
+                        u0[k] = e0[k] * inv[0]; u2[k] = e2[k] * inv[1];
+                        u1[k] = e1[k] * inv[2]; un[k] = n[k] * inv[3];
+                    }
+                    cross(u0, un, c0); cross(un, u2, c1); cross(u1, un, c2);
+                    tri_scale = inv_two_denom * minss(lens[3], two_denom);
+                    cached = ti;
+                }
+                const float *p = pos + pi * 4;
+                float d0[4], d1v[4];
+                for (int k = 0; k < 4; ++k) { d0[k] = p[k] - v0[k]; d1v[k] = p[k] - v1[k]; }
+                float proj[4] = {dot3(d0, u0), dot3(d0, u2), dot3(d1v, u1), dot3(d0, un)};
+                float lo[4] = {0.0f, 0.0f, 0.0f, -1000000.0f};
+                float hi[4] = {lens[0], lens[1], lens[2], max_dist};
+                float cl[4], q0[4], q1[4], q2[4], q3[4], dq0[4], dq1[4], dq2[4], dq3[4];
+                for (int k = 0; k < 4; ++k) cl[k] = minss(maxss(proj[k], lo[k]), hi[k]);
+                for (int k = 0; k < 4; ++k) {
+                    q0[k] = v0[k] + u0[k] * cl[0]; q1[k] = v0[k] + u2[k] * cl[1];
+                    q2[k] = v1[k] + u1[k] * cl[2]; q3[k] = p[k] - un[k] * cl[3];
+                    dq0[k] = q0[k] - p[k]; dq1[k] = q1[k] - p[k]; dq2[k] = q2[k] - p[k]; dq3[k] = q3[k] - p[k];
+                }
+                float dsq0 = dot3(dq0, dq0), dsq1 = dot3(dq1, dq1), dsq2 = dot3(dq2, dq2), dsq3 = dot3(dq3, dq3);
+                float b01 = (dsq0 < dsq1) ? dsq0 : dsq1;
+                float s0 = dot3(c0, d0), s1 = dot3(c1, d0), s2 = dot3(c2, d1v);
+                float smax = maxss(maxss(s2, s0), maxss(0.0f, s1));
+                float d3e = (smax <= 0.0f) ? dsq3 : 33.0f;
+                float b23 = (dsq2 < d3e) ? dsq2 : d3e;
+                float md = (b01 < b23) ? b01 : b23;
+                float t = bits_f32(f32_bits(two_over_denom * md) ^ 0x80000000u);
+                t = maxss(-87.0f, t);
+                t = (t * 12102203.0f) + 1064807296.0f;
+                float w = bits_f32(static_cast<uint32_t>(static_cast<int32_t>(t)));
+                float sc = tri_scale * w;
+                float dir[4] = {un[0], un[1], un[2], 0.0f - proj[3]};
+                for (int k = 0; k < 4; ++k) imp[pi * 4 + k] = (dir[k] * sc) + imp[pi * 4 + k];
+            }
+            if (sw) { ++pb; --rb; } else { ++pa; --ra; }
+        }
+    };
+
+    alignas(16) const float particles[3 * 4] = {
+        0.2f, 0.2f, 0.1f, 0.0f,   // interior of tri 0
+        2.0f, 0.5f, 0.05f, 0.0f,  // exterior near edge of tri 0
+        0.1f, 0.1f, -0.05f, 0.0f, // other side of tri 0, triggers cached_tri hit
+    };
+    alignas(16) const float tris[2 * 12] = {
+        0.0f, 0.0f, 0.0f, 0.0f,   1.0f, 0.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f, 0.0f,
+        5.0f, 5.0f, 5.0f, 0.0f,   6.0f, 5.0f, 5.0f, 0.0f,   5.0f, 6.0f, 5.0f, 0.0f,
+    };
+    // Sorted by minX with sentinel (minX=0xffff) at end of each array.
+    // Includes both swapped (la.minX > lb.minX) and non-swapped pairs plus Y/Z miss!
+    alignas(16) const Aabb list_a[4] = {
+        {10, 10, 10, 0, 50, 50, 50, 0},
+        {20, 10, 10, 1, 60, 50, 50, 0},
+        {30, 80, 10, 2, 70, 90, 50, 0}, // Y miss against tri 0
+        {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+    };
+    alignas(16) const Aabb list_b[3] = {
+        {5,  10, 10, 0, 45, 50, 50, 0}, // minX=5 < 10 -> swapped!
+        {35, 10, 10, 1, 55, 50, 50, 0},
+        {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+    };
+    const float radius = 0.25f;
+
+    alignas(16) float ref[12], got_abi[12], got_rc[12];
+    for (int k = 0; k < 12; ++k) ref[k] = got_abi[k] = got_rc[k] = 0.125f * static_cast<float>(k);
+
+    ref_solve(particles, 3, list_a, tris, 2, list_b, &radius, ref);
+    fn(particles, nullptr, 3, list_a, tris, 2, list_b, &radius, got_abi);
+
+    // Invoke 9-arg _rc entrypoint (6 GPR + 3 stack args).
+    BbCpu cpu{};
+    uint64_t stack[5] = {
+        0xdeadbeefcafebabeull,
+        reinterpret_cast<uint64_t>(list_b),
+        reinterpret_cast<uint64_t>(&radius),
+        reinterpret_cast<uint64_t>(got_rc),
+        0,
+    };
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(particles);
+    cpu.regs.r[6] = 0;
+    cpu.regs.r[2] = 3;
+    cpu.regs.r[1] = reinterpret_cast<uint64_t>(list_a);
+    cpu.regs.r[8] = reinterpret_cast<uint64_t>(tris);
+    cpu.regs.r[9] = 2;
+    hook.rc_fn(&cpu);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+    assert(cpu.regs.rip == 0xdeadbeefcafebabeull);
+
+    for (int k = 0; k < 12; ++k) {
+        assert_f32_exact(got_abi[k], ref[k], "solve_tri_abi", k);
+        assert_f32_exact(got_rc[k], ref[k], "solve_tri_rc", k);
+    }
+
+    // Zero-count safety.
+    fn(particles, nullptr, 0, list_a, tris, 2, list_b, &radius, got_abi);
+    fn(particles, nullptr, 3, list_a, tris, 0, list_b, &radius, got_abi);
+    runtime_havok_native_set_test_solver_max_dist(nullptr);
+    std::printf("  PASS solve_tri_impulses (0x0772ea0: swapped/non-swapped, cached tri, in/out, 9-arg ABI & _rc)\n");
+}
+
 void test_monitor_stream() {
     // Verify that _rc cleanly skips monitor writes when fs_base is 0.
     alignas(16) uint8_t deform[0x80] = {};
@@ -1365,13 +1940,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[9] = {};
-        BbNativeRc rc_fns[9] = {};
-        uint64_t offsets[9] = {};
-        size_t sizes[9] = {};
+        const void *native_fns[15] = {};
+        BbNativeRc rc_fns[15] = {};
+        uint64_t offsets[15] = {};
+        size_t sizes[15] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 9, &count);
-        assert(count == 9);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 15, &count);
+        assert(count == 15);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -1389,6 +1964,12 @@ int main() {
     test_spline_sample_vec();
     test_convex_closest_vertex();
     test_convex_get_aabb();
+    test_rot_from_quat();
+    test_mat3_mul();
+    test_mat4_set_transform();
+    test_output_conversion();
+    test_input_conversion();
+    test_solve_tri_impulses();
     test_monitor_stream();
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

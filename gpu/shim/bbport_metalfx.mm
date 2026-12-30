@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <dlfcn.h>
 #include <mutex>
@@ -89,9 +90,11 @@ struct Scaler::Impl {
     // MetalFX's own textures: it requires a private output, and these have the usage it asks for.
     id<MTLTexture> color, depth, motion, output;
     id<MTLTexture> native_depth;
+    uint32_t native_input_w = 0;
+    uint32_t native_input_h = 0;
+    bool native_dynamic = false;
     id<MTLRenderPipelineState> depth_copy_pipeline;
     id<MTLDepthStencilState> depth_copy_state;
-    id<MTLSamplerState> depth_copy_sampler;
     NSUInteger color_bytes = 8;
     // An asynchronous frame's failure, reported by the next Encode's caller (TakeError). Shared
     // with the completion handlers, which may run after the scaler is gone.
@@ -211,6 +214,81 @@ std::unique_ptr<Scaler> Scaler::Create(const Config& config, const Heaps& heaps,
     }
 }
 
+namespace {
+
+bool ConfigureNativeScaler(Scaler::Impl& impl, uint32_t tex_w, uint32_t tex_h,
+                           bool dynamic_content, std::string& error) {
+    Class cls = DescriptorClass();
+    if (!cls) {
+        error = "MetalFX.framework did not load";
+        return false;
+    }
+    id<MTLDevice> device = impl.device;
+    const Config& config = impl.config;
+    MTLFXTemporalScalerDescriptor* descriptor = [[cls alloc] init];
+    descriptor.inputWidth = tex_w;
+    descriptor.inputHeight = tex_h;
+    descriptor.outputWidth = config.out_width;
+    descriptor.outputHeight = config.out_height;
+    descriptor.colorTextureFormat = config.color == ColorFormat::Rgba16Float
+                                        ? MTLPixelFormatRGBA16Float
+                                        : MTLPixelFormatRGBA8Unorm;
+    descriptor.depthTextureFormat = MTLPixelFormatDepth32Float;
+    descriptor.motionTextureFormat = MTLPixelFormatRG16Float;
+    descriptor.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.autoExposureEnabled = config.hdr;
+    if (dynamic_content) {
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            if ([descriptor respondsToSelector:@selector(setInputContentPropertiesEnabled:)]) {
+                descriptor.inputContentPropertiesEnabled = YES;
+                const float content_scale_w = float(config.out_width) / float(config.in_width);
+                const float content_scale_h = float(config.out_height) / float(config.in_height);
+                const float padded_scale_w = float(config.out_width) / float(tex_w);
+                const float padded_scale_h = float(config.out_height) / float(tex_h);
+                float min_scale = std::min(std::min(content_scale_w, content_scale_h),
+                                           std::min(padded_scale_w, padded_scale_h));
+                float max_scale = std::max(std::max(content_scale_w, content_scale_h),
+                                           std::max(padded_scale_w, padded_scale_h));
+                if (@available(macOS 14.0, iOS 17.0, *)) {
+                    if ([cls respondsToSelector:@selector(supportedInputContentMinScaleForDevice:)]) {
+                        const float dev_min = [cls supportedInputContentMinScaleForDevice:device];
+                        const float dev_max = [cls supportedInputContentMaxScaleForDevice:device];
+                        min_scale = std::clamp(min_scale, dev_min, dev_max);
+                        max_scale = std::clamp(max_scale, dev_min, dev_max);
+                    }
+                }
+                descriptor.inputContentMinScale = min_scale;
+                descriptor.inputContentMaxScale = max_scale;
+            }
+        }
+    }
+    id<MTLFXTemporalScaler> scaler = [descriptor newTemporalScalerWithDevice:device];
+    if (!scaler) {
+        error = "newTemporalScalerWithDevice failed";
+        return false;
+    }
+    MTLTextureDescriptor* td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                           width:tex_w
+                                                          height:tex_h
+                                                       mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> native_depth = [device newTextureWithDescriptor:td];
+    if (!native_depth) {
+        error = "MetalFX depth conversion texture creation failed";
+        return false;
+    }
+    impl.scaler = scaler;
+    impl.native_depth = native_depth;
+    impl.native_input_w = tex_w;
+    impl.native_input_h = tex_h;
+    impl.native_dynamic = dynamic_content;
+    return true;
+}
+
+} // namespace
+
 std::unique_ptr<Scaler> Scaler::CreateNative(const Config& config, void* device_handle,
                                              std::string& error) {
     @autoreleasepool {
@@ -235,45 +313,26 @@ std::unique_ptr<Scaler> Scaler::CreateNative(const Config& config, void* device_
                 return nullptr;
             }
         }
-        MTLFXTemporalScalerDescriptor* descriptor = [[cls alloc] init];
-        descriptor.inputWidth = config.in_width;
-        descriptor.inputHeight = config.in_height;
-        descriptor.outputWidth = config.out_width;
-        descriptor.outputHeight = config.out_height;
-        descriptor.colorTextureFormat = config.color == ColorFormat::Rgba16Float
-                                            ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-        descriptor.depthTextureFormat = MTLPixelFormatDepth32Float;
-        descriptor.motionTextureFormat = MTLPixelFormatRG16Float;
-        descriptor.outputTextureFormat = MTLPixelFormatRGBA16Float;
-        descriptor.autoExposureEnabled = config.hdr;
-        impl->scaler = [descriptor newTemporalScalerWithDevice:device];
-        if (!impl->scaler) {
-            error = "newTemporalScalerWithDevice failed";
+        if (!ConfigureNativeScaler(*impl, config.in_width, config.in_height, false, error)) {
             return nullptr;
         }
         // The game's depth source is often Depth32Float_Stencil8. Metal cannot make a
         // Depth32Float view of it, while MetalFX requires Depth32Float. Copy its depth aspect
-        // through a depth-only render pass on the same command buffer.
-        MTLTextureDescriptor* td =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                               width:config.in_width
-                                                              height:config.in_height
-                                                           mipmapped:NO];
-        td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        impl->native_depth = [device newTextureWithDescriptor:td];
+        // through a depth-only render pass on the same command buffer, reading exact top-left
+        // pixels so padded targets never squash depth against color and motion.
         NSString* source =
             @"#include <metal_stdlib>\n"
              "using namespace metal;\n"
-             "struct V { float4 pos [[position]]; float2 uv; };\n"
+             "struct V { float4 pos [[position]]; };\n"
              "vertex V depth_copy_vs(uint id [[vertex_id]]) {\n"
              "  float2 p = float2((id << 1) & 2, id & 2);\n"
-             "  V v; v.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-             "  v.uv = float2(p.x, 1.0 - p.y); return v; }\n"
+             "  V v; v.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return v; }\n"
              "struct D { float depth [[depth(any)]]; };\n"
-             "fragment D depth_copy_fs(V in [[stage_in]], depth2d<float> tex [[texture(0)]],\n"
-             "                         sampler s [[sampler(0)]]) {\n"
-             "  D d; d.depth = tex.sample(s, in.uv); return d; }\n";
+             "fragment D depth_copy_fs(V in [[stage_in]], depth2d<float> tex [[texture(0)]]) {\n"
+             "  uint2 coord = uint2(in.pos.xy);\n"
+             "  coord.x = min(coord.x, tex.get_width() - 1);\n"
+             "  coord.y = min(coord.y, tex.get_height() - 1);\n"
+             "  D d; d.depth = tex.read(coord); return d; }\n";
         NSError* ns_error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&ns_error];
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
@@ -285,12 +344,7 @@ std::unique_ptr<Scaler> Scaler::CreateNative(const Config& config, void* device_
         dd.depthCompareFunction = MTLCompareFunctionAlways;
         dd.depthWriteEnabled = YES;
         impl->depth_copy_state = [device newDepthStencilStateWithDescriptor:dd];
-        MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
-        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
-        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        impl->depth_copy_sampler = [device newSamplerStateWithDescriptor:sd];
-        if (!impl->native_depth || !impl->depth_copy_pipeline || !impl->depth_copy_state ||
-            !impl->depth_copy_sampler) {
+        if (!impl->native_depth || !impl->depth_copy_pipeline || !impl->depth_copy_state) {
             error = ns_error ? Describe(ns_error) : "MetalFX depth conversion setup failed";
             return nullptr;
         }
@@ -310,7 +364,22 @@ bool Scaler::EncodeNative(const Frame& frame, void* command_buffer,
             error = "a Metal frame texture or command buffer is missing";
             return false;
         }
-        if (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+        const uint32_t tex_w = static_cast<uint32_t>(color.width);
+        const uint32_t tex_h = static_cast<uint32_t>(color.height);
+        const bool is_padded =
+            tex_w != impl->config.in_width || tex_h != impl->config.in_height;
+        if (tex_w != impl->native_input_w || tex_h != impl->native_input_h ||
+            is_padded != impl->native_dynamic) {
+            if (!ConfigureNativeScaler(*impl, tex_w, tex_h, is_padded, error)) {
+                return false;
+            }
+            if (is_padded) {
+                std::printf("MetalFX native: configured padded input %ux%u (content %ux%u)\n",
+                            tex_w, tex_h, impl->config.in_width, impl->config.in_height);
+            }
+        }
+        if (depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+            depth.width != impl->native_input_w || depth.height != impl->native_input_h) {
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.depthAttachment.texture = impl->native_depth;
             rp.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -319,7 +388,6 @@ bool Scaler::EncodeNative(const Frame& frame, void* command_buffer,
             [enc setRenderPipelineState:impl->depth_copy_pipeline];
             [enc setDepthStencilState:impl->depth_copy_state];
             [enc setFragmentTexture:depth atIndex:0];
-            [enc setFragmentSamplerState:impl->depth_copy_sampler atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
             depth = impl->native_depth;
@@ -333,8 +401,8 @@ bool Scaler::EncodeNative(const Frame& frame, void* command_buffer,
         scaler.depthTexture = depth;
         scaler.motionTexture = motion;
         scaler.outputTexture = output;
-        scaler.inputContentWidth = impl->config.in_width;
-        scaler.inputContentHeight = impl->config.in_height;
+        scaler.inputContentWidth = std::min(impl->config.in_width, tex_w);
+        scaler.inputContentHeight = std::min(impl->config.in_height, tex_h);
         scaler.jitterOffsetX = frame.jitter_x;
         scaler.jitterOffsetY = frame.jitter_y;
         scaler.motionVectorScaleX = frame.motion_scale_x;

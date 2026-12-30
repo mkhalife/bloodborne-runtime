@@ -239,7 +239,7 @@ public:
     /// (BB_LAYER_READ_TRAPS): copied back first. False: not such a page.
     bool OnVramDataAccess(VAddr addr, bool assume_locks);
     /// End of a guest submission: submits the work recorded so far when signals wait for it and
-    /// the last submission is BB_HONEST_FLUSH_US (6000 on iOS, 2000 elsewhere) old: the GPU starts on
+    /// the last submission is BB_HONEST_FLUSH_US (2000 us default) old: the GPU starts on
     /// it as the hardware would, instead of at the end of the frame, and the guest's mid-frame
     /// waits end sooner.
     void SubmitForSignals();
