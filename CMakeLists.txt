@@ -404,6 +404,15 @@ if (BUILD_TESTING)
             ${BB_WARNINGS})
         target_include_directories(engine-native-test PRIVATE src bbcpu/src)
         list(APPEND BB_TESTS engine-native-test)
+
+        add_executable(crc64-native-test EXCLUDE_FROM_ALL
+            tests/test_crc64_native.c src/runtime_crc64.c)
+        target_compile_definitions(crc64-native-test PRIVATE
+            BB_HAVE_BBCPU BB_CRC64_NATIVE_TEST_EXPORTS)
+        target_compile_options(crc64-native-test PRIVATE
+            -std=c11 -O2 ${BB_WARNINGS})
+        target_include_directories(crc64-native-test PRIVATE src bbcpu/src)
+        list(APPEND BB_TESTS crc64-native-test)
     endif()
     if (APPLE AND BB_ARCH STREQUAL "arm64")
         add_executable(native-rc-test EXCLUDE_FROM_ALL tests/test_native_rc.c)

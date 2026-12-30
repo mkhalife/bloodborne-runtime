@@ -1064,7 +1064,7 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
         const uintptr_t sub_hi=next>end ? last : ((next-1)>>12);
         for (uintptr_t p=sub_lo; p<=sub_hi; ++p) {
             const uint8_t old=trap_reasons[p], now=on ? (uint8_t)(old|reason) : (uint8_t)(old & ~reason);
-            if (old!=now) trap_reasons[p]=now;
+            if (old!=now) __atomic_store_n(&trap_reasons[p],now,__ATOMIC_RELEASE);
         }
         const int new_level=trap_host_page_level(hp,next);
         const int change=old_level!=new_level;
@@ -1092,8 +1092,32 @@ void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
         const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;
         const uintptr_t hi=hp_end>TRAP_LIMIT ? TRAP_LIMIT : hp_end;
         const uint64_t last=(hi-1)>>12;
-        for (uint64_t p=lo>>12; p<=last; ++p)
-            if (__atomic_load_n(&table[p],__ATOMIC_ACQUIRE)) { hook(address,size); return; }
+        uint64_t p=lo>>12;
+        while (p<=last) {
+            const uintptr_t addr=(uintptr_t)&table[p];
+            const uint64_t rem=last-p;
+            if ((addr & 7u)==0 && rem>=7) {
+                typedef uint64_t __attribute__((may_alias)) bb_u64_alias;
+                if (__atomic_load_n((const bb_u64_alias *)(const void *)&table[p],__ATOMIC_ACQUIRE)) {
+                    hook(address,size);
+                    return;
+                }
+                p+=8;
+            } else if ((addr & 3u)==0 && rem>=3) {
+                typedef uint32_t __attribute__((may_alias)) bb_u32_alias;
+                if (__atomic_load_n((const bb_u32_alias *)(const void *)&table[p],__ATOMIC_ACQUIRE)) {
+                    hook(address,size);
+                    return;
+                }
+                p+=4;
+            } else {
+                if (__atomic_load_n(&table[p],__ATOMIC_ACQUIRE)) {
+                    hook(address,size);
+                    return;
+                }
+                ++p;
+            }
+        }
     }
     const _Atomic(uint64_t) *gwatch=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
     if (gwatch && hp_end>WATCH_BASE && hp_start<WATCH_LIMIT) {
