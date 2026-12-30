@@ -193,10 +193,14 @@ struct Info : InfoPersistent {
         VAddr pgm_base;
     };
     static constexpr u32 MaxUdSnapshots = 6;
+    static inline std::atomic<u32> active_ud_snapshot_threads{0};
     static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
     static inline thread_local u32 num_ud_snapshots = 0;
 
     const UdSnapshot* Snapshot() const noexcept {
+        if (active_ud_snapshot_threads.load(std::memory_order_relaxed) == 0) [[likely]] {
+            return nullptr;
+        }
         for (u32 i = 0; i < num_ud_snapshots; ++i) {
             if (ud_snapshots[i].info == this) {
                 return &ud_snapshots[i];
@@ -298,6 +302,19 @@ struct Info : InfoPersistent {
     const AmdGpu::Buffer* attrib_override{};
     /// The tessellation constants, from the programs' headers rather than game memory.
     const TessellationDataConstantBuffer* tess_override{};
+
+    void UpdateSharpContiguous() noexcept {
+        const u32 flat_size = srt_info.flattened_bufsize_dw;
+        for (auto& buf : buffers) {
+            buf.sharp_fetch.UpdateContiguous(flat_size);
+        }
+        for (auto& img : images) {
+            img.sharp_fetch.UpdateContiguous(flat_size);
+        }
+        for (auto& samp : samplers) {
+            samp.sharp_fetch.UpdateContiguous(flat_size);
+        }
+    }
 
     void RefreshFlatBuf() {
         if (flat_override) {

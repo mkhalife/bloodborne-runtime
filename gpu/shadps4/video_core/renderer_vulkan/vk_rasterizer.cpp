@@ -830,6 +830,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> cur_targets{};
+    u64 cur_target_bloom = 0;
     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
@@ -846,6 +847,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
         cur_targets[cb] = image_id;
+        cur_target_bloom |= ImageIdBloom(image_id);
     }
 
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
@@ -864,9 +866,11 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
         cur_targets[AmdGpu::NUM_COLOR_BUFFERS] = image_id;
+        cur_target_bloom |= ImageIdBloom(image_id);
     } else {
         db_desc.first = {};
     }
+    target_id_bloom = cur_target_bloom;
     if (cur_targets != last_prepared_targets) {
         last_prepared_targets = cur_targets;
         texture_cache.BumpImageStateEpoch();
@@ -1567,6 +1571,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                          stage.flat_size, stage.pgm_base};
         in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
     }
+    if (Shader::Info::num_ud_snapshots == 0 && packet.num_stages > 0) {
+        Shader::Info::active_ud_snapshot_threads.fetch_add(1, std::memory_order_release);
+    }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     self.num_ring_stages = packet.num_stages;
     const AmdGpu::ComputeProgram* cs = nullptr;
@@ -1663,7 +1670,11 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         self.DrawRecord(static_cast<const GraphicsPipeline*>(packet.pipeline), packet.prepared,
                         packet.is_indexed, packet.index_offset);
     }
+    const bool had_snapshots = Shader::Info::num_ud_snapshots > 0;
     Shader::Info::num_ud_snapshots = 0;
+    if (had_snapshots) {
+        Shader::Info::active_ud_snapshot_threads.fetch_sub(1, std::memory_order_release);
+    }
     self.num_ring_stages = 0;
     self.packet_vsharps = {};
     if (self.constant_ring) {
@@ -2412,6 +2423,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
     last_prepared_targets = {};
+    target_id_bloom = 0;
     texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
@@ -2511,6 +2523,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
     last_prepared_targets = {};
+    target_id_bloom = 0;
     texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
@@ -2584,6 +2597,7 @@ u64 Rasterizer::Flush() {
     pending_direct_dirty = 0xffffffffu;
     last_emitted_index.valid = false;
     last_prepared_targets = {};
+    target_id_bloom = 0;
     texture_cache.BumpImageStateEpoch();
     last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
                         std::memory_order_relaxed);
@@ -2606,6 +2620,7 @@ void Rasterizer::Finish() {
 
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
+    prompts->Update();
     texture_cache.BumpImageStateEpoch();
     if (fault_process_pending) {
         fault_process_pending = false;
@@ -2888,6 +2903,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
     sampler_lod_bias = 0.0f;
     pipeline_is_compute = pipeline->IsCompute();
+    pipeline_has_storage_images = false;
+    for (const auto* stage : pipeline->GetStages()) {
+        if (stage && stage->has_storage_images) {
+            pipeline_has_storage_images = true;
+            break;
+        }
+    }
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
                       0xff) >= 5) {
@@ -3862,6 +3884,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                              Shader::PushData& push_data, u32& write_index) {
     BB_SECTION(BindBuffers);
     const u64 alignment = device.GetCapabilities().storage_min_alignment;
+    const Shader::StageSharpCache* sharp_cache =
+        !prepared && !DrawPipe::OnStageB() ? pipeline_cache.FindStageSharpCache(stage) : nullptr;
+    const bool use_sharp_cache = sharp_cache && sharp_cache->stage == &stage &&
+                                 sharp_cache->num_buffers == stage.buffers.size() &&
+                                 stage.buffers.size() <= Shader::NUM_BUFFERS;
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
@@ -3927,8 +3954,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
             }
         } else {
-            const auto vsharp =
-                prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
+            const auto vsharp = prepared          ? prepared->buffer_sharps[buffer_index]
+                                : use_sharp_cache ? sharp_cache->buffer_sharps[buffer_index]
+                                                  : desc.GetSharp(stage);
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
@@ -4076,7 +4104,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     BB_SECTION(BindTextures);
-    if (!on_helper) prompts->Update();
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
     std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
@@ -4084,6 +4111,19 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const AmdGpu::Image* sharps = prepared ? prepared->image_sharps : nullptr;
     const u64* hashes = prepared ? prepared->image_hashes : nullptr;
     const u32 num_images = static_cast<u32>(stage.images.size());
+    const Shader::StageSharpCache* sharp_cache =
+        !prepared && !on_helper && !DrawPipe::OnStageB()
+            ? pipeline_cache.FindStageSharpCache(stage)
+            : nullptr;
+    const bool use_sharp_cache = sharp_cache && sharp_cache->stage == &stage &&
+                                 sharp_cache->num_images == num_images &&
+                                 num_images <= Shader::NUM_IMAGES;
+    if (use_sharp_cache) {
+        sharps = sharp_cache->image_sharps.data();
+        if (sharp_cache->image_hashes_valid) {
+            hashes = sharp_cache->image_hashes.data();
+        }
+    }
     bool set_memo_eligible = !on_helper && num_images > 0 &&
                              num_images <= TextureSet::MaxImages &&
                              !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
@@ -4098,12 +4138,23 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     if (set_memo_eligible && !prepared) {
-        for (u32 i = 0; i < num_images; ++i) {
-            local_sharps[i] = stage.images[i].GetSharp(stage);
-            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        if (use_sharp_cache) {
+            if (!sharp_cache->image_hashes_valid) {
+                for (u32 i = 0; i < num_images; ++i) {
+                    sharp_cache->image_hashes[i] =
+                        ImageDescHash(sharp_cache->image_sharps[i], stage.images[i]);
+                }
+                sharp_cache->image_hashes_valid = true;
+            }
+            hashes = sharp_cache->image_hashes.data();
+        } else {
+            for (u32 i = 0; i < num_images; ++i) {
+                local_sharps[i] = stage.images[i].GetSharp(stage);
+                local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+            }
+            sharps = local_sharps.data();
+            hashes = local_hashes.data();
         }
-        sharps = local_sharps.data();
-        hashes = local_hashes.data();
     }
     if (set_memo_eligible && sharps &&
         BindTexturesFromSet(stage, sharps, hashes, first_image_idx, barrier, set_slot)) {
@@ -4386,17 +4437,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     if (set_ok && image_bindings.size() == stage.images.size()) {
         // Remember the set: the same T#s resolve the same way while no image is (un)registered.
+        const size_t set_idx = static_cast<size_t>(set_slot - texture_sets.data());
         set_slot->generation = texture_cache.RegistryGeneration();
         set_slot->scene_generation = scene_targets->Generation();
         set_slot->validated_epoch = 0;
         set_slot->validated_upscaler_state = 0;
+        set_slot->id_bloom = 0;
+        set_slot->last_marked_tick = 0;
         set_slot->all_sampled_ready = false;
+        set_slot->has_null_entries = false;
         set_slot->count = static_cast<u32>(stage.images.size());
-        std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
+        std::copy_n(resolved.begin(), set_slot->count, texture_set_entries[set_idx].begin());
     } else if (set_slot) {
         set_slot->key = 0;
         set_slot->validated_epoch = 0;
+        set_slot->id_bloom = 0;
+        set_slot->last_marked_tick = 0;
         set_slot->all_sampled_ready = false;
+        set_slot->has_null_entries = false;
     }
 
     u32 image_info_idx = first_image_idx;
@@ -4460,10 +4518,16 @@ void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
+    const Shader::StageSharpCache* sharp_cache =
+        !prepared && !DrawPipe::OnStageB() ? pipeline_cache.FindStageSharpCache(stage) : nullptr;
+    const bool use_sharp_cache = sharp_cache && sharp_cache->stage == &stage &&
+                                 sharp_cache->num_samplers == stage.samplers.size() &&
+                                 stage.samplers.size() <= Shader::NUM_SAMPLERS;
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
         const auto& sampler = stage.samplers[sampler_index];
-        auto ssharp =
-            prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
+        auto ssharp = prepared          ? prepared->sampler_sharps[sampler_index]
+                      : use_sharp_cache ? sharp_cache->sampler_sharps[sampler_index]
+                                        : sampler.GetSharp(stage);
         if (SamplerProbeEnabled()) {
             ProbeSampler(stage, sampler_index, ssharp, prepared != nullptr, "bind");
         }
@@ -4555,13 +4619,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             set_ptr->generation = ~0ull;
             set_ptr->validated_epoch = 0;
             set_ptr->validated_upscaler_state = 0;
+            set_ptr->id_bloom = 0;
+            set_ptr->last_marked_tick = 0;
             set_ptr->all_sampled_ready = false;
+            set_ptr->has_null_entries = false;
             std::memcpy(set_ptr->hashes.data(), hashes, hash_bytes);
             slot = set_ptr;
             return false;
         }
     }
     TextureSet& set = *set_ptr;
+    const size_t set_idx = static_cast<size_t>(&set - texture_sets.data());
+    const auto& entries = texture_set_entries[set_idx];
     slot = &set;
     const bool prompts_active = prompts->Active();
     const bool upscaler_on = upscaler->Enabled();
@@ -4573,8 +4642,24 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         last_texture_set = &set;
         slot = nullptr;
         runtime.BeforeImageAccess();
+        if (!pipeline_has_storage_images && (target_id_bloom & set.id_bloom) == 0 &&
+            !set.has_null_entries) {
+            const u64 current_tick = device.CurrentTick();
+            if (set.last_marked_tick != current_tick) {
+                for (u32 i = 0; i < count; ++i) {
+                    texture_cache.MarkFound(entries[i].id);
+                }
+                set.last_marked_tick = current_tick;
+            }
+            const u32 old_size = static_cast<u32>(image_infos.size());
+            image_infos.resize(old_size + count);
+            std::memcpy(image_infos.data() + old_size, set.fast_bindings.data(),
+                        count * sizeof(VideoCore::Backend::ImageBinding));
+            (void)first_image_idx;
+            return true;
+        }
         for (u32 i = 0; i < count; ++i) {
-            const auto& entry = set.entries[i];
+            const auto& entry = entries[i];
             if (!entry.id) {
                 image_infos.push_back({.view = NullImageView(stage.images[i], sharps[i]),
                                        .layout = VideoCore::Backend::GeneralLayout});
@@ -4585,7 +4670,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             image.binding.is_bound = 1u;
             bound_images.emplace_back(entry.id);
             image.usage.texture = 1u;
-            image_infos.push_back({.view = entry.view, .layout = set.cached_layout[i]});
+            image_infos.push_back({.view = entry.view, .layout = set.fast_bindings[i].layout});
         }
         (void)first_image_idx;
         return true;
@@ -4595,7 +4680,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     bool can_cache_ready = !prompts_active;
     std::array<VideoCore::Image*, TextureSet::MaxImages> resolved_images{};
     for (u32 i = 0; i < count; ++i) {
-        const auto& entry = set.entries[i];
+        const auto& entry = entries[i];
         if (!entry.id) {
             continue;
         }
@@ -4614,7 +4699,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             ++texture_set_misses;
             set.generation = ~0ull;
             set.validated_epoch = 0;
+            set.id_bloom = 0;
+            set.last_marked_tick = 0;
             set.all_sampled_ready = false;
+            set.has_null_entries = false;
             return false;
         }
         if (entry.proxy || image.scene_proxy) {
@@ -4629,7 +4717,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     bool any_transited = false;
     std::array<u32, TextureSet::MaxImages> layouts{};
     for (u32 i = 0; i < count; ++i) {
-        const auto& entry = set.entries[i];
+        const auto& entry = entries[i];
         if (!entry.id) {
             image_infos.push_back({.view = NullImageView(stage.images[i], sharps[i]),
                                    .layout = VideoCore::Backend::GeneralLayout});
@@ -4664,12 +4752,27 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         texture_cache.BumpImageStateEpoch();
     }
     if (can_cache_ready) {
+        u64 bloom = 0;
+        bool has_null = false;
+        for (u32 i = 0; i < count; ++i) {
+            const auto& entry = entries[i];
+            if (!entry.id) {
+                has_null = true;
+                set.fast_bindings[i] = {};
+            } else {
+                bloom |= ImageIdBloom(entry.id);
+                set.fast_bindings[i] = {.view = entry.view, .layout = layouts[i]};
+            }
+        }
+        set.id_bloom = bloom;
+        set.has_null_entries = has_null;
         set.validated_epoch = state_epoch;
         set.validated_upscaler_state = upscaler_state;
-        set.cached_layout = layouts;
+        set.last_marked_tick = device.CurrentTick();
         set.all_sampled_ready = true;
     } else {
         set.validated_epoch = 0;
+        set.last_marked_tick = 0;
         set.all_sampled_ready = false;
     }
     (void)first_image_idx;

@@ -8,6 +8,7 @@
 #include <type_traits>
 
 extern "C" std::uint64_t runtime_guest_call(const void* fn, int count, const std::uint64_t* args);
+extern "C" std::uint64_t runtime_guest_call_abi(const void* fn, int count, const std::uint64_t* args);
 
 namespace BbGuest {
 template <typename T>
@@ -27,6 +28,22 @@ R Call(F fn, Args... args) {
     const std::uint64_t values[sizeof...(Args) ? sizeof...(Args) : 1] = {ToArg(args)...};
     const std::uint64_t result =
         runtime_guest_call(reinterpret_cast<const void*>(fn), int(sizeof...(Args)), values);
+    if constexpr (std::is_void_v<R>) {
+        return;
+    } else if constexpr (std::is_pointer_v<R>) {
+        return reinterpret_cast<R>(static_cast<std::uintptr_t>(result));
+    } else {
+        return static_cast<R>(result);
+    }
+}
+
+/// Calls an ABI-boundary guest function fn(args...) (integer and pointer arguments only) through
+/// runtime_guest_call_abi and returns its result as R.
+template <typename R, typename F, typename... Args>
+R CallAbi(F fn, Args... args) {
+    const std::uint64_t values[sizeof...(Args) ? sizeof...(Args) : 1] = {ToArg(args)...};
+    const std::uint64_t result =
+        runtime_guest_call_abi(reinterpret_cast<const void*>(fn), int(sizeof...(Args)), values);
     if constexpr (std::is_void_v<R>) {
         return;
     } else if constexpr (std::is_pointer_v<R>) {

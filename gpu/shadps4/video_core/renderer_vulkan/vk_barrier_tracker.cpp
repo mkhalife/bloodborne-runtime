@@ -244,9 +244,10 @@ void BarrierTracker::InsertIntoVector(std::vector<Interval>& vec, u64 start, u64
         }
         return;
     }
-    const auto first = std::find_if(vec.begin(), vec.end(), [start](const Interval& iv) {
-        return iv.end >= start || (iv.end != ~u64{0} && iv.end + 1 == start);
-    });
+    const u64 key = start > 0 ? start - 1 : 0;
+    const auto first = std::lower_bound(
+        vec.begin(), vec.end(), key,
+        [](const Interval& iv, u64 value) { return iv.end < value; });
     if (first == vec.end()) {
         vec.push_back({start, end});
         return;

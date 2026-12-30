@@ -2662,20 +2662,25 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         }
     }
     if (seq != NoSeq && BbStats::enabled) {
-        BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
+        const u64 sub = BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
+        static thread_local u32 last_rusage_sec = ~0u;
+        const u32 cur_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+        if (cur_sec != last_rusage_sec || (sub & 63) == 0) {
+            last_rusage_sec = cur_sec;
 #ifdef __linux__
-        if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
+            if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
 #else // no per-thread rusage on macOS: CPU times only, no context switch counts
-        if (rusage usage{}; true) {
-            bb_thread_cpu_time(&usage.ru_utime, &usage.ru_stime);
+            if (rusage usage{}; true) {
+                bb_thread_cpu_time(&usage.ru_utime, &usage.ru_stime);
 #endif
-            BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
-                                       std::memory_order_relaxed);
-            BbStats::gpu_sys_us.store(u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
-                                      std::memory_order_relaxed);
-            BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
-            BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
-            BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+                BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
+                                           std::memory_order_relaxed);
+                BbStats::gpu_sys_us.store(u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
+                                          std::memory_order_relaxed);
+                BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
+                BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
+                BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+            }
         }
     }
 

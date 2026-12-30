@@ -1053,7 +1053,7 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             std::uint32_t dwords[8];
             const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj + 0x10u);
-            if (op.cand_count > 1u) {
+            if (!plan.all_single_cand && op.cand_count > 1u) {
                 std::memcpy(dwords, src, sizeof(dwords));
                 src = dwords;
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
@@ -1090,7 +1090,7 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             std::uint32_t dwords[4];
             const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj);
-            if (op.cand_count > 1u) {
+            if (!plan.all_single_cand && op.cand_count > 1u) {
                 std::memcpy(dwords, src, sizeof(dwords));
                 src = dwords;
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
@@ -1126,14 +1126,16 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             if (!addr) {
                 return false;
             }
-            for (std::uint32_t c = 1; c < op.cand_count; ++c) {
-                const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
-                if (snap.values[cb_base + idx] != addr ||
-                    snap.cb_sizes[cb_size_base + idx] != size) {
-                    if (allow_first_on_disagree) {
-                        break;
+            if (!plan.all_single_cand && op.cand_count > 1u) {
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
+                    if (snap.values[cb_base + idx] != addr ||
+                        snap.cb_sizes[cb_size_base + idx] != size) {
+                        if (allow_first_on_disagree) {
+                            break;
+                        }
+                        return false;
                     }
-                    return false;
                 }
             }
             if (op.contiguous && op.dword_count == 4u &&
@@ -1589,6 +1591,27 @@ struct DirectStateCache {
             idx = (idx + 1u) & Mask;
         }
         return false;
+    }
+
+    /// Zero-copy pointer lookup for write-once caches (Clear() must never run concurrently).
+    /// Pairs acquire load of slot.key with release store after slot.val is written.
+    const T* FindPtr(std::uint64_t key) const {
+        if (!key) {
+            return nullptr;
+        }
+        std::size_t idx = SlotIndex(key);
+        for (std::size_t step = 0; step < Cap; ++step) {
+            const Slot& slot = slots[idx];
+            const std::uint64_t k = slot.key.load(std::memory_order_acquire);
+            if (k == key) {
+                return &slot.val;
+            }
+            if (k == 0) {
+                return nullptr;
+            }
+            idx = (idx + 1u) & Mask;
+        }
+        return nullptr;
     }
 
     /// Returns true if inserted, false if already present or cache at load limit.
@@ -2332,6 +2355,40 @@ struct DirectShadowState {
                std::memcmp(next_size, vb_size, sizeof(vb_size)) == 0 &&
                std::memcmp(next_stride, vb_stride, sizeof(vb_stride)) == 0 &&
                std::memcmp(next_offset, vb_offset, sizeof(vb_offset)) == 0;
+    }
+
+    /// Exact comparison of only the active vertex buffer slots indicated by `mask`.
+    bool MatchesVertexBuffersMasked(std::uint32_t mask, const std::uint64_t next_ptr[32],
+                                    const std::uint64_t next_addr[32],
+                                    const std::uint32_t next_size[32],
+                                    const std::uint32_t next_stride[32],
+                                    const std::uint32_t next_offset[32]) const {
+        while (mask) {
+            const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            if (next_ptr[i] != vb_ptr[i] || next_addr[i] != vb_addr[i] ||
+                next_size[i] != vb_size[i] || next_stride[i] != vb_stride[i] ||
+                next_offset[i] != vb_offset[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void SaveVertexBuffersMasked(std::uint32_t mask, const std::uint64_t next_ptr[32],
+                                 const std::uint64_t next_addr[32],
+                                 const std::uint32_t next_size[32],
+                                 const std::uint32_t next_stride[32],
+                                 const std::uint32_t next_offset[32]) {
+        while (mask) {
+            const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            vb_ptr[i] = next_ptr[i];
+            vb_addr[i] = next_addr[i];
+            vb_size[i] = next_size[i];
+            vb_stride[i] = next_stride[i];
+            vb_offset[i] = next_offset[i];
+        }
     }
 
     void SaveVertexBuffers(const std::uint64_t next_ptr[32], const std::uint64_t next_addr[32],

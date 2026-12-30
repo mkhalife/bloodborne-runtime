@@ -29,12 +29,38 @@ struct SharpFetch {
     std::array<u32, N> immediates;
     std::array<SharpLocation, N> offsets;
     u8 load_mask;
+    bool contiguous = false;
 
     bool operator==(const SharpFetch&) const = default;
+
+    constexpr void UpdateContiguous(u32 flat_size) noexcept {
+        contiguous = false;
+        constexpr u8 full_mask = static_cast<u8>((1u << N) - 1u);
+        if (load_mask != full_mask) {
+            return;
+        }
+        const u32 base = offsets[0];
+        if (base == UNKNOWN_LOCATION || base + N > UNKNOWN_LOCATION) {
+            return;
+        }
+        if (flat_size == 0 || base + N > flat_size) {
+            return;
+        }
+        for (u32 i = 1; i < N; ++i) {
+            if (offsets[i] != base + i) {
+                return;
+            }
+        }
+        contiguous = true;
+    }
 
     template <u32 num_dwords = N>
         requires(num_dwords <= N)
     constexpr bool Fetch(const u32* flatbuf, T* out) const {
+        if (contiguous) [[likely]] {
+            std::memcpy(out, flatbuf + offsets[0], num_dwords * sizeof(u32));
+            return true;
+        }
         u8 mask = load_mask;
         for (u32 i = 0; i < num_dwords; i++) {
             if (offsets[i] == UNKNOWN_LOCATION) {
@@ -235,11 +261,18 @@ struct ImageResource {
         return true;
     }
 
+    u32 NumBindings(const AmdGpu::Image& tsharp) const noexcept {
+        if (mip_fallback_mode != MipStorageFallbackMode::DynamicIndex) {
+            return 1u;
+        }
+        return tsharp.last_level - tsharp.base_level + 1;
+    }
+
     u32 NumBindings(const auto& info) const {
-        const AmdGpu::Image tsharp = GetSharp(info);
-        return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex)
-                   ? (tsharp.last_level - tsharp.base_level + 1)
-                   : 1;
+        if (mip_fallback_mode != MipStorageFallbackMode::DynamicIndex) {
+            return 1u;
+        }
+        return NumBindings(GetSharp(info));
     }
 };
 using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;

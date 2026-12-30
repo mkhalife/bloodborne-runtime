@@ -400,6 +400,13 @@ private:
         VideoCore::SubresourceRange range;
         bool proxy = false; ///< sampled from the scene proxy (view: SampleProxy on each use)
     };
+    static constexpr u64 ImageIdBloom(VideoCore::ImageId id) noexcept {
+        if (!id) {
+            return 0;
+        }
+        const u32 h = id.index * 0x9E3779B1u;
+        return (u64{1} << (h & 63u)) | (u64{1} << ((h >> 6) & 63u));
+    }
     struct TextureSet {
         u64 key = 0;
         const Shader::Info* stage = nullptr;
@@ -407,17 +414,23 @@ private:
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u64 validated_epoch = 0;  ///< TextureCache::ImageStateEpoch when all_sampled_ready held
         u64 validated_upscaler_state = 0; ///< TemporalUpscaler::RedirectState at validation
+        u64 id_bloom = 0;         ///< 2-bit Bloom mask over entry.id.index
+        u64 last_marked_tick = 0; ///< device tick when MarkFound last ran for entries
         u32 count = 0;
         bool all_sampled_ready = false;
+        bool has_null_entries = false;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
-        std::array<TextureSetEntry, MaxImages> entries{};
-        std::array<u32, MaxImages> cached_layout{};
+        std::array<VideoCore::Backend::ImageBinding, MaxImages> fast_bindings{};
     };
-    /// 8192 slots (~8 MiB vs 32 MiB) keeps lookup metadata cache-resident on Apple Silicon.
-    std::array<TextureSet, 8192> texture_sets{};
+    static constexpr size_t TextureSetSlots = 8192;
+    /// Split hot probe/fast-binding table from cold TextureSetEntry array.
+    std::array<TextureSet, TextureSetSlots> texture_sets{};
+    std::array<std::array<TextureSetEntry, TextureSet::MaxImages>, TextureSetSlots>
+        texture_set_entries{};
     TextureSet* last_texture_set = nullptr;
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
+    u64 target_id_bloom = 0;
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
@@ -782,6 +795,7 @@ private:
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
     bool pipeline_is_compute = false; ///< bbport: the bound pipeline of BindResources
+    bool pipeline_has_storage_images = false;
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     u32 preupload_frame = ~0u; ///< bbport: frame of the last background pre-upload
     bool PendingWriteOverlaps(VAddr address, u64 size);

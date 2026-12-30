@@ -530,6 +530,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                                                            const PreparedDraw* prepared,
                                                            bool indirect, bool allow_fixed_quad) {
     used_prepared = nullptr;
+    ResetStageSharpCaches();
     sel.indirect = indirect;
     sel.allow_fixed_quad = allow_fixed_quad;
     NoteDrawTarget(liverpool->regs);
@@ -847,6 +848,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    ResetStageSharpCaches();
     if (!RefreshComputeKey()) {
         return nullptr;
     }
@@ -1157,6 +1159,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
     sel.fetch_shader = std::nullopt;
+    if (!sel.worker) {
+        ResetStageSharpCaches();
+    }
 
     Shader::Backend::Bindings binding{};
     Shader::Backend::Bindings domain_binding{};
@@ -1178,9 +1183,11 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
         const auto params = AmdGpu::GetParams(*pgm);
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
+        Shader::StageSharpCache* out_sharps =
+            sel.worker ? nullptr : &stage_sharp_caches[stage_out_idx];
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
-            GetProgram(sel, stage_in, stage_out, params, binding);
+            GetProgram(sel, stage_in, stage_out, params, binding, out_sharps);
         if (fetch_shader_) {
             sel.fetch_shader = fetch_shader_;
         }
@@ -1413,7 +1420,8 @@ bool PipelineCache::RefreshComputeKey() {
     const auto& cs_pgm = liverpool->GetCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
-        GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
+        GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding,
+                   &stage_sharp_caches[0]);
     return true;
 }
 
@@ -3039,7 +3047,8 @@ void PipelineCache::TranslateAhead(HwStage hw_stage, SwStage sw_stage,
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
-                                                Shader::Backend::Bindings& binding) {
+                                                Shader::Backend::Bindings& binding,
+                                                Shader::StageSharpCache* out_sharps) {
     if (!sel.worker) {
         CompileAhead();
     }
@@ -3109,6 +3118,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         const auto compile_start = std::chrono::steady_clock::now();
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, perm_idx, binding, cached);
+        new_program->info.UpdateSharpContiguous();
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         if (ShaderLogOn()) {
             LogVariant(params.hash, hw_stage, perm_idx,
@@ -3136,6 +3146,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (!program->info_template) {
         // Programs loaded by the pipeline cache warm-up get their template on first use.
         std::unique_lock lk{programs_mutex};
+        program->info.UpdateSharpContiguous();
         program->info_template = std::make_unique<Shader::Info>(program->info);
     }
     auto& info = program->info;
@@ -3157,10 +3168,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     // bbport: consecutive draws of a program almost always use the same permutation.
     auto it = program->last_used < program->modules.size() &&
                       program->modules[program->last_used].spec.Matches(
-                          info, runtime_info, profile, binding, fetch)
+                          info, runtime_info, profile, binding, fetch, out_sharps)
                   ? program->modules.begin() + program->last_used
                   : std::ranges::find_if(program->modules, [&](const Program::Module& m) {
-                        return m.spec.Matches(info, runtime_info, profile, binding, fetch);
+                        return m.spec.Matches(info, runtime_info, profile, binding, fetch,
+                                              out_sharps);
                     });
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);

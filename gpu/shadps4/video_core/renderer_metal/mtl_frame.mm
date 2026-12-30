@@ -536,7 +536,79 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
         [o.blit endEncoding];
         o.blit = nil;
     }
-    o.render = [o.cmd renderCommandEncoderWithDescriptor:o.pass_opened ? o.pass : o.pass_first];
+    // Lazily build the reopen Load-action descriptor only when a pass is actually reopened
+    // (o.pass == o.pass_first until then so PassShapeKey and !o.pass checks remain valid).
+    MTLRenderPassDescriptor* desc = o.pass_first;
+    if (o.pass_opened) {
+        if (o.pass != o.pass_storage) {
+            if (!o.pass_storage) {
+                o.pass_storage = [[MTLRenderPassDescriptor alloc] init];
+            }
+            MTLRenderPassDescriptor* first = o.pass_first;
+            MTLRenderPassDescriptor* again = o.pass_storage;
+            for (u32 i = 0; i < o.pass_color_count; ++i) {
+                auto* src = first.colorAttachments[i];
+                auto* dst = again.colorAttachments[i];
+                if (src.texture) {
+                    dst.texture = src.texture;
+                    dst.level = src.level;
+                    dst.slice = src.slice;
+                    dst.loadAction = MTLLoadActionLoad;
+                    dst.storeAction = MTLStoreActionStore;
+                } else {
+                    dst.texture = nil;
+                    dst.level = 0;
+                    dst.slice = 0;
+                    dst.loadAction = MTLLoadActionDontCare;
+                    dst.storeAction = MTLStoreActionDontCare;
+                }
+            }
+            auto* dsrc = first.depthAttachment;
+            auto* ddst = again.depthAttachment;
+            if (dsrc.texture) {
+                ddst.texture = dsrc.texture;
+                ddst.level = dsrc.level;
+                ddst.slice = dsrc.slice;
+                ddst.loadAction = MTLLoadActionLoad;
+                ddst.storeAction = MTLStoreActionStore;
+            } else {
+                ddst.texture = nil;
+                ddst.level = 0;
+                ddst.slice = 0;
+                ddst.loadAction = MTLLoadActionDontCare;
+                ddst.storeAction = MTLStoreActionDontCare;
+            }
+            auto* ssrc = first.stencilAttachment;
+            auto* sdst = again.stencilAttachment;
+            if (ssrc.texture) {
+                sdst.texture = ssrc.texture;
+                sdst.level = ssrc.level;
+                sdst.slice = ssrc.slice;
+                sdst.loadAction = MTLLoadActionLoad;
+                sdst.storeAction = MTLStoreActionStore;
+            } else {
+                sdst.texture = nil;
+                sdst.level = 0;
+                sdst.slice = 0;
+                sdst.loadAction = MTLLoadActionDontCare;
+                sdst.storeAction = MTLStoreActionDontCare;
+            }
+            if (o.pass_custom_dims) {
+                again.renderTargetWidth = first.renderTargetWidth;
+                again.renderTargetHeight = first.renderTargetHeight;
+                again.defaultRasterSampleCount = first.defaultRasterSampleCount;
+            } else {
+                again.renderTargetWidth = 0;
+                again.renderTargetHeight = 0;
+                again.defaultRasterSampleCount = 0;
+            }
+            again.renderTargetArrayLength =
+                o.pass_custom_layers ? first.renderTargetArrayLength : 0;
+            o.pass = again;
+        }
+        desc = o.pass;
+    }
+    o.render = [o.cmd renderCommandEncoderWithDescriptor:desc];
     o.pass_opened = true;
     o.cache = {};
     o.stage_bindings_dirty |= 0x3u;
@@ -1802,13 +1874,10 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     };
     if (!o.pass_first_storage) {
         o.pass_first_storage = [[MTLRenderPassDescriptor alloc] init];
-        o.pass_storage = [[MTLRenderPassDescriptor alloc] init];
     } else {
         reset_descriptor(o.pass_first_storage);
-        reset_descriptor(o.pass_storage);
     }
     MTLRenderPassDescriptor* rp = o.pass_first_storage;
-    MTLRenderPassDescriptor* again = o.pass_storage;
     const auto load = [](VkAttachmentLoadOp op) {
         return op == VK_ATTACHMENT_LOAD_OP_CLEAR       ? MTLLoadActionClear
                : op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? MTLLoadActionDontCare
@@ -1841,13 +1910,6 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         ca.clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]);
         clears |= (la == MTLLoadActionClear);
 
-        auto* ca2 = again.colorAttachments[i];
-        ca2.texture = texture;
-        ca2.level = at.level;
-        ca2.slice = at.slice;
-        ca2.loadAction = MTLLoadActionLoad;
-        ca2.storeAction = MTLStoreActionStore;
-
         width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
         height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
     }
@@ -1867,13 +1929,6 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
             da.clearDepth = depth->clearValue.depthStencil.depth;
             clears |= (la == MTLLoadActionClear);
 
-            auto* da2 = again.depthAttachment;
-            da2.texture = texture;
-            da2.level = at.level;
-            da2.slice = at.slice;
-            da2.loadAction = MTLLoadActionLoad;
-            da2.storeAction = MTLStoreActionStore;
-
             width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
             height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
         }
@@ -1891,13 +1946,6 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
             sa.storeAction = store(stencil->storeOp);
             sa.clearStencil = stencil->clearValue.depthStencil.stencil;
             clears |= (la == MTLLoadActionClear);
-
-            auto* sa2 = again.stencilAttachment;
-            sa2.texture = texture;
-            sa2.level = at.level;
-            sa2.slice = at.slice;
-            sa2.loadAction = MTLLoadActionLoad;
-            sa2.storeAction = MTLStoreActionStore;
         }
     }
     o.pass_color_count = std::max(o.pass_color_count, info->colorAttachmentCount);
@@ -1908,14 +1956,10 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         rp.renderTargetWidth = w;
         rp.renderTargetHeight = h;
         rp.defaultRasterSampleCount = 1;
-        again.renderTargetWidth = w;
-        again.renderTargetHeight = h;
-        again.defaultRasterSampleCount = 1;
     }
     o.pass_custom_layers = info->layerCount > 1;
     if (info->layerCount > 1) {
         rp.renderTargetArrayLength = info->layerCount;
-        again.renderTargetArrayLength = info->layerCount;
     }
     o.target_width = width;
     o.target_height = height;
@@ -1927,7 +1971,9 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     o.pass_first = rp;
     o.pass_opened = false;
     o.pass_clears = clears;
-    o.pass = again;
+    // Point o.pass at rp until a reopen actually occurs (RenderEncoder populates o.pass_storage
+    // lazily when o.pass_opened && o.pass != o.pass_storage).
+    o.pass = rp;
 }
 
 void EndRendering(Owned& o) {
@@ -1941,6 +1987,13 @@ void EndRendering(Owned& o) {
         }
         [o.render endEncoding];
         o.render = nil;
+    }
+    if (o.pass == o.pass_storage && o.pass_storage) {
+        for (u32 i = 0; i < o.pass_color_count; ++i) {
+            o.pass_storage.colorAttachments[i].texture = nil;
+        }
+        o.pass_storage.depthAttachment.texture = nil;
+        o.pass_storage.stencilAttachment.texture = nil;
     }
     o.rendering = false;
     o.pass = nil;

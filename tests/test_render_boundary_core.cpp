@@ -2110,6 +2110,77 @@ int main() {
         assert(!FillFromCompact(dplan, bad, 0, ud, flat, true));
     }
 
+    // ---- DirectStateCache::FindPtr & DirectShadowState::MatchesVertexBuffersMasked ----
+    {
+        using BbRenderBoundaryCore::DirectShadowState;
+        using BbRenderBoundaryCore::DirectStateCache;
+
+        struct SampleVal {
+            std::uint64_t a = 0;
+            std::uint32_t b = 0;
+        };
+        DirectStateCache<SampleVal, 16> cache;
+        assert(cache.FindPtr(0) == nullptr);
+        assert(cache.FindPtr(0x1234ull) == nullptr);
+
+        // Insert colliding keys to verify linear-probe lookup.
+        const std::size_t target = decltype(cache)::SlotIndex(100);
+        std::vector<std::uint64_t> keys;
+        for (std::uint64_t k = 1; keys.size() < 4 && k < 10000; ++k) {
+            if (decltype(cache)::SlotIndex(k) == target) {
+                keys.push_back(k);
+            }
+        }
+        assert(keys.size() == 4);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            assert(cache.Store(keys[i], SampleVal{0x1000ull + i, std::uint32_t(i + 7)}));
+        }
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const SampleVal* ptr = cache.FindPtr(keys[i]);
+            assert(ptr != nullptr);
+            assert(ptr->a == 0x1000ull + i && ptr->b == std::uint32_t(i + 7));
+        }
+        assert(cache.FindPtr(0xdeadbeefull) == nullptr);
+        cache.Clear();
+        assert(cache.FindPtr(keys[0]) == nullptr);
+
+        DirectShadowState shadow{};
+        std::uint64_t p0[32] = {}, a0[32] = {};
+        std::uint32_t s0[32] = {}, st0[32] = {}, o0[32] = {};
+        p0[1] = 0x1111; a0[1] = 0x2000; s0[1] = 64; st0[1] = 16; o0[1] = 0;
+        p0[5] = 0x2222; a0[5] = 0x3000; s0[5] = 128; st0[5] = 32; o0[5] = 8;
+        p0[31] = 0x3333; a0[31] = 0x4000; s0[31] = 256; st0[31] = 64; o0[31] = 16;
+
+        const std::uint32_t mask = (1u << 1) | (1u << 5);
+        shadow.SaveVertexBuffersMasked(mask, p0, a0, s0, st0, o0);
+        assert(shadow.MatchesVertexBuffersMasked(0u, p0, a0, s0, st0, o0));
+        assert(shadow.MatchesVertexBuffersMasked(mask, p0, a0, s0, st0, o0));
+
+        // Mutating an unmasked slot must not affect masked match.
+        std::uint64_t p1[32], a1[32];
+        std::uint32_t s1[32], st1[32], o1[32];
+        std::memcpy(p1, p0, sizeof(p0));
+        std::memcpy(a1, a0, sizeof(a0));
+        std::memcpy(s1, s0, sizeof(s0));
+        std::memcpy(st1, st0, sizeof(st0));
+        std::memcpy(o1, o0, sizeof(o0));
+        p1[31] = 0x9999;
+        assert(shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+        assert(!shadow.MatchesVertexBuffersMasked(1u << 31, p1, a1, s1, st1, o1));
+
+        // Mutating each field of a masked slot must be detected.
+        p1[5] ^= 1u;
+        assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+        p1[5] = p0[5]; a1[5] ^= 16u;
+        assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+        a1[5] = a0[5]; s1[1] += 4u;
+        assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+        s1[1] = s0[1]; st1[1] += 4u;
+        assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+        st1[1] = st0[1]; o1[5] += 4u;
+        assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

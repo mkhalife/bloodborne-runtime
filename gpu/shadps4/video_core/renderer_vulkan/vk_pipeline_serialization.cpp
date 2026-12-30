@@ -518,7 +518,11 @@ bool Info::Deserialize(Serialization::Archive& ar) {
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
 
-    return srt_info.Deserialize(ar);
+    const bool ok = srt_info.Deserialize(ar);
+    if (ok) {
+        UpdateSharpContiguous();
+    }
+    return ok;
 }
 
 void Gcn::FetchShaderData::Serialize(Serialization::Archive& ar) const {

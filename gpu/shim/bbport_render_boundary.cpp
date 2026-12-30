@@ -311,13 +311,9 @@ struct Pending {
     u64 saved_ps_dirty[4];
     DirectLearnMeta learn_meta;
 };
-thread_local Pending pending;
-thread_local DirectShadowState tl_direct_shadow;
-thread_local TlKeyRange tl_direct_key_range;
 thread_local TlKeyRange tl_direct_disp_key_range;
 thread_local u64 tl_direct_disp_ctx = 0;
 thread_local u64 tl_direct_disp_cs_code = 0;
-thread_local bool tl_in_direct_fallback = false;
 thread_local u64 tl_last_binder = 0;
 thread_local u64 tl_last_binder_vs = 0;
 thread_local u64 tl_last_binder_layout = 0;
@@ -398,78 +394,88 @@ struct TlDirectStats {
     u32 rtdt_reject_fc = 0;
     u32 rtdt_rollover_hit = 0;
 };
-thread_local TlDirectStats tl_direct_stats;
-inline void FlushTlDirectStats() {
-    if (tl_direct_stats.guest_draws) {
-        direct_mode_tally.guest_draws.fetch_add(tl_direct_stats.guest_draws, std::memory_order_relaxed);
-        tl_direct_stats.guest_draws = 0;
+struct DirectTls {
+    Pending pending{};
+    DirectShadowState shadow{};
+    TlKeyRange key_range{};
+    TlDirectStats stats{};
+    std::shared_ptr<const CaptureTable> capture_table{};
+    u64 capture_gen = 0;
+    bool in_fallback = false;
+};
+thread_local DirectTls tl_direct;
+inline void FlushTlDirectStats(DirectTls& tls) {
+    TlDirectStats& st = tls.stats;
+    if (st.guest_draws) {
+        direct_mode_tally.guest_draws.fetch_add(st.guest_draws, std::memory_order_relaxed);
+        st.guest_draws = 0;
     }
-    if (tl_direct_stats.fallback_draws) {
-        direct_mode_tally.fallback_draws.fetch_add(tl_direct_stats.fallback_draws, std::memory_order_relaxed);
-        tl_direct_stats.fallback_draws = 0;
+    if (st.fallback_draws) {
+        direct_mode_tally.fallback_draws.fetch_add(st.fallback_draws, std::memory_order_relaxed);
+        st.fallback_draws = 0;
     }
     for (std::size_t i = 0; i < DirectRejectCount; ++i) {
-        if (tl_direct_stats.reject[i]) {
-            direct_mode_tally.reject[i].fetch_add(tl_direct_stats.reject[i], std::memory_order_relaxed);
-            tl_direct_stats.reject[i] = 0;
+        if (st.reject[i]) {
+            direct_mode_tally.reject[i].fetch_add(st.reject[i], std::memory_order_relaxed);
+            st.reject[i] = 0;
         }
     }
     for (std::size_t i = 0; i < DirectPlanRejectCount; ++i) {
-        if (tl_direct_stats.plan_reject[i]) {
-            direct_mode_tally.plan_reject[i].fetch_add(tl_direct_stats.plan_reject[i], std::memory_order_relaxed);
-            tl_direct_stats.plan_reject[i] = 0;
+        if (st.plan_reject[i]) {
+            direct_mode_tally.plan_reject[i].fetch_add(st.plan_reject[i], std::memory_order_relaxed);
+            st.plan_reject[i] = 0;
         }
     }
     for (std::size_t i = 0; i < DirectRtDtRejectCount; ++i) {
-        if (tl_direct_stats.rt_dt_reject[i]) {
-            direct_mode_tally.rt_dt_reject[i].fetch_add(tl_direct_stats.rt_dt_reject[i], std::memory_order_relaxed);
-            tl_direct_stats.rt_dt_reject[i] = 0;
+        if (st.rt_dt_reject[i]) {
+            direct_mode_tally.rt_dt_reject[i].fetch_add(st.rt_dt_reject[i], std::memory_order_relaxed);
+            st.rt_dt_reject[i] = 0;
         }
     }
     for (std::size_t i = 0; i < static_cast<std::size_t>(StageNotReadyReason::Count); ++i) {
-        if (tl_direct_stats.vs_not_ready[i]) {
-            direct_mode_tally.vs_not_ready[i].fetch_add(tl_direct_stats.vs_not_ready[i], std::memory_order_relaxed);
-            tl_direct_stats.vs_not_ready[i] = 0;
+        if (st.vs_not_ready[i]) {
+            direct_mode_tally.vs_not_ready[i].fetch_add(st.vs_not_ready[i], std::memory_order_relaxed);
+            st.vs_not_ready[i] = 0;
         }
-        if (tl_direct_stats.ps_not_ready[i]) {
-            direct_mode_tally.ps_not_ready[i].fetch_add(tl_direct_stats.ps_not_ready[i], std::memory_order_relaxed);
-            tl_direct_stats.ps_not_ready[i] = 0;
+        if (st.ps_not_ready[i]) {
+            direct_mode_tally.ps_not_ready[i].fetch_add(st.ps_not_ready[i], std::memory_order_relaxed);
+            st.ps_not_ready[i] = 0;
         }
     }
-    if (tl_direct_stats.rtdt_cache_hit) {
-        direct_mode_tally.rtdt_cache_hit.fetch_add(tl_direct_stats.rtdt_cache_hit, std::memory_order_relaxed);
-        tl_direct_stats.rtdt_cache_hit = 0;
+    if (st.rtdt_cache_hit) {
+        direct_mode_tally.rtdt_cache_hit.fetch_add(st.rtdt_cache_hit, std::memory_order_relaxed);
+        st.rtdt_cache_hit = 0;
     }
-    if (tl_direct_stats.rtdt_cache_miss) {
-        direct_mode_tally.rtdt_cache_miss.fetch_add(tl_direct_stats.rtdt_cache_miss, std::memory_order_relaxed);
-        tl_direct_stats.rtdt_cache_miss = 0;
+    if (st.rtdt_cache_miss) {
+        direct_mode_tally.rtdt_cache_miss.fetch_add(st.rtdt_cache_miss, std::memory_order_relaxed);
+        st.rtdt_cache_miss = 0;
     }
-    if (tl_direct_stats.rtdt_reject_fc) {
-        direct_mode_tally.rtdt_reject_fc.fetch_add(tl_direct_stats.rtdt_reject_fc, std::memory_order_relaxed);
-        tl_direct_stats.rtdt_reject_fc = 0;
+    if (st.rtdt_reject_fc) {
+        direct_mode_tally.rtdt_reject_fc.fetch_add(st.rtdt_reject_fc, std::memory_order_relaxed);
+        st.rtdt_reject_fc = 0;
     }
-    if (tl_direct_stats.rtdt_rollover_hit) {
-        direct_mode_tally.rtdt_rollover_hit.fetch_add(tl_direct_stats.rtdt_rollover_hit, std::memory_order_relaxed);
-        tl_direct_stats.rtdt_rollover_hit = 0;
+    if (st.rtdt_rollover_hit) {
+        direct_mode_tally.rtdt_rollover_hit.fetch_add(st.rtdt_rollover_hit, std::memory_order_relaxed);
+        st.rtdt_rollover_hit = 0;
     }
 }
 bool report_stats = false;
 bool track_stats = false; // report_stats || !IsFlatFill() (keeps flat-check/observe identical)
-inline void CountDirectReject(DirectRejectReason r) {
+inline void CountDirectReject(DirectTls& tls, DirectRejectReason r) {
     if (track_stats) {
-        ++tl_direct_stats.reject[static_cast<std::size_t>(r)];
+        ++tls.stats.reject[static_cast<std::size_t>(r)];
     }
 }
-inline void CountDirectPlanReject(DirectPlanRejectSub s) {
+inline void CountDirectPlanReject(DirectTls& tls, DirectPlanRejectSub s) {
     if (track_stats) {
-        ++tl_direct_stats.reject[static_cast<std::size_t>(DirectRejectReason::NoPlan)];
-        ++tl_direct_stats.plan_reject[static_cast<std::size_t>(s)];
+        ++tls.stats.reject[static_cast<std::size_t>(DirectRejectReason::NoPlan)];
+        ++tls.stats.plan_reject[static_cast<std::size_t>(s)];
     }
 }
-inline void CountDirectRtDtReject(DirectRtDtRejectSub s) {
+inline void CountDirectRtDtReject(DirectTls& tls, DirectRtDtRejectSub s) {
     if (track_stats) {
-        ++tl_direct_stats.reject[static_cast<std::size_t>(DirectRejectReason::RtDtChanged)];
-        ++tl_direct_stats.rt_dt_reject[static_cast<std::size_t>(s)];
+        ++tls.stats.reject[static_cast<std::size_t>(DirectRejectReason::RtDtChanged)];
+        ++tls.stats.rt_dt_reject[static_cast<std::size_t>(s)];
     }
 }
 bool take_mesh_draws = false; // BB_RENDER_BOUNDARY=mesh
@@ -481,6 +487,7 @@ FlatMode flat_mode = FlatOff;
 inline bool IsFlatFill() { return flat_mode == FlatFill || flat_mode == FlatBypass; }
 inline bool IsBypassMode() { return flat_mode == FlatBypass; }
 const CompiledPlan* WorkerPlan(const void* program); // a program's published plan (N2.3, below)
+void SyncCaptureTable(DirectTls& tls);
 void SyncCaptureTable();
 u64 image_base = 0;
 std::atomic<u64> method_calls[Methods], filed{0}, gnm_without_method{0}, gnm_nested{0}, no_room{0};
@@ -569,8 +576,6 @@ Record gpu_compute_record;
 bool gpu_compute_has_record = false;
 CompactFlatSnapshot gpu_compute_compact;
 bool gpu_compute_has_compact = false;
-thread_local std::shared_ptr<const CaptureTable> tl_capture_table;
-thread_local u64 tl_capture_gen = 0;
 struct ComputeTally {
     u64 packets = 0, found = 0, stages = 0, filled = 0, no_plan = 0, failed = 0, sharps = 0, differed = 0;
     // Dispatch stages without a record (the surface operations'): whose program walks resource
@@ -728,7 +733,7 @@ void ReadStage(u64 stage, int s, Record& d) {
     if (!Read<u64>(stage + StageShader)) {
         r.textures = 0;
         if (IsFlatFill()) {
-            std::memset(pending.constant_buffer[s], 0, sizeof(pending.constant_buffer[s]));
+            std::memset(tl_direct.pending.constant_buffer[s], 0, sizeof(tl_direct.pending.constant_buffer[s]));
         }
         return;
     }
@@ -741,7 +746,7 @@ void ReadStage(u64 stage, int s, Record& d) {
     std::memcpy(r.sampler, reinterpret_cast<const void*>(stage + StageSamplers), sizeof(r.sampler));
     for (u32 i = 0; i < 14; ++i) {
         const u64 buffer = Read<u64>(stage + StageConstantBuffers + 8 * i);
-        pending.constant_buffer[s][i] = buffer;
+        tl_direct.pending.constant_buffer[s][i] = buffer;
         r.constant_buffer_size[i] = buffer ? Read<u32>(buffer + ConstantBufferSize) : 0;
     }
 }
@@ -752,14 +757,14 @@ void ReadResources(u64 state, Record& d) {
     }
     d.input_layout = Read<u64>(state);
     for (u32 i = 0; i < 32; ++i) {
-        pending.managed_vertex[i] = 0;
+        tl_direct.pending.managed_vertex[i] = 0;
         if (const u64 buffer = Read<u64>(state + VertexBuffers + 8 * i)) {
             d.vertex_stride[i] = Read<u32>(state + VertexStrides + 4 * i);
             d.vertex_address[i] = Read<u32>(state + VertexOffsets + 4 * i);
             if (!Read<u8>(buffer + BufferManaged)) {
                 d.vertex_address[i] += Read<u64>(buffer + BufferAddress);
             } else {
-                pending.managed_vertex[i] = buffer; // the offset now, the address at libGnm's draw
+                tl_direct.pending.managed_vertex[i] = buffer; // the offset now, the address at libGnm's draw
             }
         }
     }
@@ -768,14 +773,14 @@ void ReadResources(u64 state, Record& d) {
 // A new pending record: empty, and nothing left of the last one's buffers (a stage without a
 // shader keeps no constant buffers, whose addresses libGnm's draw would otherwise look up).
 void StartRecord() {
-    Record& d = pending.record;
+    Record& d = tl_direct.pending.record;
     for (int s = 0; s < StageCount; ++s) {
         d.stage[s].textures = 0;
     }
     ForEachPart(d, [&](std::size_t at, std::size_t size) { std::memset(reinterpret_cast<char*>(&d) + at, 0, size); });
-    std::memset(pending.constant_buffer, 0, sizeof(pending.constant_buffer));
-    std::memset(pending.managed_vertex, 0, sizeof(pending.managed_vertex));
-    pending.managed_index = 0;
+    std::memset(tl_direct.pending.constant_buffer, 0, sizeof(tl_direct.pending.constant_buffer));
+    std::memset(tl_direct.pending.managed_vertex, 0, sizeof(tl_direct.pending.managed_vertex));
+    tl_direct.pending.managed_index = 0;
 }
 
 bool FindCompactOrFull(u64 key, CompactFlatSnapshot& compact_out, Record& full_out, bool& is_compact) {
@@ -796,7 +801,8 @@ bool FindCompactOrFull(u64 key, CompactFlatSnapshot& compact_out, Record& full_o
 }
 
 void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
-                         CompactFlatSnapshot& snap, u8& val_cursor, u8& cb_cursor) {
+                         CompactFlatSnapshot& snap, u8& val_cursor, u8& cb_cursor,
+                         Pending& p) {
     snap.plan_id[stage_idx] = plan.capture_id;
     snap.tex_base[stage_idx] = val_cursor;
     snap.tex_count[stage_idx] = plan.cap_tex_count;
@@ -814,12 +820,17 @@ void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
     for (u32 i = 0; i < plan.cap_cb_count; ++i) {
         const u64 buffer = Read<u64>(stage + StageConstantBuffers + 8u * plan.cap_cb_slots[i]);
         const u8 vpos = val_cursor++;
-        pending.compact_cb_ptrs[cb_cursor] = buffer;
-        pending.compact_cb_pos[cb_cursor] = vpos;
+        p.compact_cb_ptrs[cb_cursor] = buffer;
+        p.compact_cb_pos[cb_cursor] = vpos;
         snap.cb_sizes[cb_cursor] = buffer ? Read<u32>(buffer + ConstantBufferSize) : 0u;
         snap.values[vpos] = 0;
         ++cb_cursor;
     }
+}
+
+inline void CaptureCompactStage(u64 stage, int stage_idx, const CompiledPlan& plan,
+                                CompactFlatSnapshot& snap, u8& val_cursor, u8& cb_cursor) {
+    CaptureCompactStage(stage, stage_idx, plan, snap, val_cursor, cb_cursor, tl_direct.pending);
 }
 
 inline void RestoreBypassDirty(Pending& p) {
@@ -844,7 +855,7 @@ inline void RestoreBypassDirty(Pending& p) {
 }
 
 inline void RestoreBypassDirty() {
-    RestoreBypassDirty(pending);
+    RestoreBypassDirty(tl_direct.pending);
 }
 
 inline u64 MixSig(u64 h, u64 v) {
@@ -958,20 +969,20 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
     tl_last_binder_vs = binder_vs;
     tl_last_binder_layout = binder_layout;
 
-    if (!pending.valid || !pending.compact || pending.context != context || pending.compact_state != state) {
+    if (!tl_direct.pending.valid || !tl_direct.pending.compact || tl_direct.pending.context != context || tl_direct.pending.compact_state != state) {
         return;
     }
-    const CompiledPlan* vs_plan = pending.compact_plan[0];
-    const CompiledPlan* ps_plan = pending.compact_plan[1];
-    const bool vs_candidate = vs_plan && pending.compact_vs_shader && vs_plan->safe_to_bypass;
-    const bool ps_candidate = ps_plan && pending.compact_ps_shader && ps_plan->safe_to_bypass;
+    const CompiledPlan* vs_plan = tl_direct.pending.compact_plan[0];
+    const CompiledPlan* ps_plan = tl_direct.pending.compact_plan[1];
+    const bool vs_candidate = vs_plan && tl_direct.pending.compact_vs_shader && vs_plan->safe_to_bypass;
+    const bool ps_candidate = ps_plan && tl_direct.pending.compact_ps_shader && ps_plan->safe_to_bypass;
 
     // Resolve CB addresses now only when at least one stage can actually be bypassed.
     if (vs_candidate || ps_candidate) {
         const u64 manager = context + ContextBufferManager;
-        for (u32 i = 0; i < pending.compact_cb_total; ++i) {
-            const u64 cb = pending.compact_cb_ptrs[i];
-            pending.compact_snap.values[pending.compact_cb_pos[i]] =
+        for (u32 i = 0; i < tl_direct.pending.compact_cb_total; ++i) {
+            const u64 cb = tl_direct.pending.compact_cb_ptrs[i];
+            tl_direct.pending.compact_snap.values[tl_direct.pending.compact_cb_pos[i]] =
                 cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle) : 0;
         }
     }
@@ -987,34 +998,34 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
     // than raw per-material CgShader code_address so identical VS binaries share one PS signature.
     const u64 paired_vs_sig =
         vs_plan ? (vs_plan->capture_id ^ 0x5653494400000000ull)
-                : (pending.compact_vs_shader ? Read<u64>(pending.compact_vs_shader + ShaderCode) : 0);
+                : (tl_direct.pending.compact_vs_shader ? Read<u64>(tl_direct.pending.compact_vs_shader + ShaderCode) : 0);
 
-    if (vs_plan && pending.compact_vs_shader) {
+    if (vs_plan && tl_direct.pending.compact_vs_shader) {
         if (track_stats) {
             ++tl_stats.vs_total;
         }
         if (!vs_plan->safe_to_bypass) {
             if (direct_mode && vs_plan->safe_for_direct) {
-                pending.compact_snap.spec_sig[0] =
-                    ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
+                tl_direct.pending.compact_snap.spec_sig[0] =
+                    ComputeStageSpecSig(state, *vs_plan, tl_direct.pending.compact_snap, 0, ps_plan, 0);
             }
             if (track_stats) {
                 bypass_tally.vs_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
                     1, std::memory_order_relaxed);
             }
         } else {
-            const u64 sig = ComputeStageSpecSig(state, *vs_plan, pending.compact_snap, 0, ps_plan, 0);
-            const bool embedded_cb = Read<u8>(pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
+            const u64 sig = ComputeStageSpecSig(state, *vs_plan, tl_direct.pending.compact_snap, 0, ps_plan, 0);
+            const bool embedded_cb = Read<u8>(tl_direct.pending.compact_vs_shader + ShaderHasEmbeddedCb) != 0 &&
                                      (Read<u64>(binder + BinderVsUsedSampCb) & 0x80000000ull) != 0;
             if (embedded_cb) {
-                pending.compact_snap.spec_sig[0] = sig;
+                tl_direct.pending.compact_snap.spec_sig[0] = sig;
                 if (track_stats) {
                     bypass_tally.vs_embedded_cb.fetch_add(1, std::memory_order_relaxed);
                 }
             } else {
                 StageNotReadyReason ready_reason = StageNotReadyReason::Ready;
                 const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
-                    vs_plan, pending.compact_snap, 0, sig, cur_next, cur_consumed, cmd_room,
+                    vs_plan, tl_direct.pending.compact_snap, 0, sig, cur_next, cur_consumed, cmd_room,
                     track_stats ? &ready_reason : nullptr);
                 if (why == BypassRejectReason::Eligible) {
                     u64 d0 = Read<u64>(binder + BinderVsDirtyBase);
@@ -1022,10 +1033,10 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
                     u64 d2 = Read<u64>(binder + BinderVsDirtyBase + 16u);
                     u64 d3 = Read<u64>(binder + BinderVsDirtyBase + 24u);
                     if (d0 | d1 | d2 | d3) {
-                        pending.saved_vs_dirty[0] = d0;
-                        pending.saved_vs_dirty[1] = d1;
-                        pending.saved_vs_dirty[2] = d2;
-                        pending.saved_vs_dirty[3] = d3;
+                        tl_direct.pending.saved_vs_dirty[0] = d0;
+                        tl_direct.pending.saved_vs_dirty[1] = d1;
+                        tl_direct.pending.saved_vs_dirty[2] = d2;
+                        tl_direct.pending.saved_vs_dirty[3] = d3;
                         const u64 zero = 0;
                         std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase), &zero, sizeof(zero));
                         std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 8u), &zero, sizeof(zero));
@@ -1033,20 +1044,20 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
                         const u64 kept_ud =
                             vs_or_layout_changed ? (d3 & Read<u64>(binder + BinderVsEudMask)) : 0ull;
                         std::memcpy(reinterpret_cast<void*>(binder + BinderVsDirtyBase + 24u), &kept_ud, sizeof(kept_ud));
-                        pending.saved_binder = binder;
-                        pending.saved_vs_valid = true;
+                        tl_direct.pending.saved_binder = binder;
+                        tl_direct.pending.saved_vs_valid = true;
                         if (track_stats && kept_ud) {
                             ++tl_stats.vs_eud_kept;
                         }
                     }
                     // Bypassed stages are never learned on the GPU thread; keep spec_sig[0] == 0
                     // so WriteCompactSlot/ReadCompactSlot can skip cache line 7.
-                    pending.compact_snap.flags |= CompactFlagBypassedVs;
+                    tl_direct.pending.compact_snap.flags |= CompactFlagBypassedVs;
                     if (track_stats) {
                         ++tl_stats.vs_bypassed;
                     }
                 } else {
-                    pending.compact_snap.spec_sig[0] = sig;
+                    tl_direct.pending.compact_snap.spec_sig[0] = sig;
                     if (track_stats) {
                         bypass_tally.vs_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
                         if (why == BypassRejectReason::StageNotReady) {
@@ -1059,32 +1070,32 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
         }
     }
 
-    if (ps_plan && pending.compact_ps_shader) {
+    if (ps_plan && tl_direct.pending.compact_ps_shader) {
         if (track_stats) {
             ++tl_stats.ps_total;
         }
         if (!ps_plan->safe_to_bypass) {
             if (direct_mode && ps_plan->safe_for_direct) {
-                pending.compact_snap.spec_sig[1] =
-                    ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, paired_vs_sig);
+                tl_direct.pending.compact_snap.spec_sig[1] =
+                    ComputeStageSpecSig(state, *ps_plan, tl_direct.pending.compact_snap, 1, nullptr, paired_vs_sig);
             }
             if (track_stats) {
                 bypass_tally.ps_reject[static_cast<std::size_t>(BypassRejectReason::UnsafePlan)].fetch_add(
                     1, std::memory_order_relaxed);
             }
         } else {
-            const u64 sig = ComputeStageSpecSig(state, *ps_plan, pending.compact_snap, 1, nullptr, paired_vs_sig);
-            const bool embedded_cb = Read<u8>(pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
+            const u64 sig = ComputeStageSpecSig(state, *ps_plan, tl_direct.pending.compact_snap, 1, nullptr, paired_vs_sig);
+            const bool embedded_cb = Read<u8>(tl_direct.pending.compact_ps_shader + ShaderHasEmbeddedCb) != 0 &&
                                      (Read<u64>(binder + BinderPsUsedSampCb) & 0x80000000ull) != 0;
             if (embedded_cb) {
-                pending.compact_snap.spec_sig[1] = sig;
+                tl_direct.pending.compact_snap.spec_sig[1] = sig;
                 if (track_stats) {
                     bypass_tally.ps_embedded_cb.fetch_add(1, std::memory_order_relaxed);
                 }
             } else {
                 StageNotReadyReason ready_reason = StageNotReadyReason::Ready;
                 const BypassRejectReason why = BbRenderBoundaryCore::CheckStageBypass(
-                    ps_plan, pending.compact_snap, 1, sig, cur_next, cur_consumed, cmd_room,
+                    ps_plan, tl_direct.pending.compact_snap, 1, sig, cur_next, cur_consumed, cmd_room,
                     track_stats ? &ready_reason : nullptr);
                 if (why == BypassRejectReason::Eligible) {
                     u64 d0 = Read<u64>(binder + BinderPsDirtyBase);
@@ -1092,26 +1103,26 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
                     u64 d2 = Read<u64>(binder + BinderPsDirtyBase + 16u);
                     u64 d3 = Read<u64>(binder + BinderPsDirtyBase + 24u);
                     if (d0 | d1 | d2 | d3) {
-                        pending.saved_ps_dirty[0] = d0;
-                        pending.saved_ps_dirty[1] = d1;
-                        pending.saved_ps_dirty[2] = d2;
-                        pending.saved_ps_dirty[3] = d3;
+                        tl_direct.pending.saved_ps_dirty[0] = d0;
+                        tl_direct.pending.saved_ps_dirty[1] = d1;
+                        tl_direct.pending.saved_ps_dirty[2] = d2;
+                        tl_direct.pending.saved_ps_dirty[3] = d3;
                         const u64 zero = 0;
                         std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase), &zero, sizeof(zero));
                         std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 8u), &zero, sizeof(zero));
                         std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 16u), &zero, sizeof(zero));
                         std::memcpy(reinterpret_cast<void*>(binder + BinderPsDirtyBase + 24u), &zero, sizeof(zero));
-                        pending.saved_binder = binder;
-                        pending.saved_ps_valid = true;
+                        tl_direct.pending.saved_binder = binder;
+                        tl_direct.pending.saved_ps_valid = true;
                     }
                     // Bypassed stages are never learned on the GPU thread; keep spec_sig[1] == 0
                     // so WriteCompactSlot/ReadCompactSlot can skip cache line 7.
-                    pending.compact_snap.flags |= CompactFlagBypassedPs;
+                    tl_direct.pending.compact_snap.flags |= CompactFlagBypassedPs;
                     if (track_stats) {
                         ++tl_stats.ps_bypassed;
                     }
                 } else {
-                    pending.compact_snap.spec_sig[1] = sig;
+                    tl_direct.pending.compact_snap.spec_sig[1] = sig;
                     if (track_stats) {
                         bypass_tally.ps_reject[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
                         if (why == BypassRejectReason::StageNotReady) {
@@ -1128,9 +1139,9 @@ void __attribute__((sysv_abi)) OnCommitVertexBuffers(u64, const Core::GuestRegis
     // ran its normal binding loop (e.g. a CB address was not yet registered in BufferManager).
     const bool all_bypassed =
         (vs_candidate || ps_candidate) &&
-        (!vs_plan || (pending.compact_snap.flags & CompactFlagBypassedVs) != 0) &&
-        (!ps_plan || (pending.compact_snap.flags & CompactFlagBypassedPs) != 0);
-    pending.compact_cbs_resolved = all_bypassed;
+        (!vs_plan || (tl_direct.pending.compact_snap.flags & CompactFlagBypassedVs) != 0) &&
+        (!ps_plan || (tl_direct.pending.compact_snap.flags & CompactFlagBypassedPs) != 0);
+    tl_direct.pending.compact_cbs_resolved = all_bypassed;
 }
 
 void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapshot* r) {
@@ -1143,15 +1154,15 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     }
     const u64 state = r->rsi;
     if (direct_check) {
-        DirectDrawState& ds = pending.direct_state;
+        DirectDrawState& ds = tl_direct.pending.direct_state;
         ds = DirectDrawState{};
         ds.method = u8(tag);
-        pending.context = r->rdi;
-        pending.direct = true;
-        pending.direct_is_compute = false;
-        pending.compact = false;
-        pending.managed_index = 0;
-        pending.managed_index_offset = 0;
+        tl_direct.pending.context = r->rdi;
+        tl_direct.pending.direct = true;
+        tl_direct.pending.direct_is_compute = false;
+        tl_direct.pending.compact = false;
+        tl_direct.pending.managed_index = 0;
+        tl_direct.pending.managed_index_offset = 0;
         const u32 a = u32(r->rdx), b = u32(r->rcx), c = u32(r->r8);
         u32 first_index = 0;
         switch (tag) {
@@ -1201,8 +1212,8 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
                 ds.index_base =
                     Read<u64>(buffer + BufferAddress) + ds.index_offset + u64(first_index) * elem_size;
             } else if (buffer) {
-                pending.managed_index = buffer;
-                pending.managed_index_offset = ds.index_offset + u64(first_index) * elem_size;
+                tl_direct.pending.managed_index = buffer;
+                tl_direct.pending.managed_index_offset = ds.index_offset + u64(first_index) * elem_size;
             }
         }
         const u64 vs_stage = state + Stages + Vertex * StageSize;
@@ -1253,33 +1264,33 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
             ds.db_extent = Read<u32>(dt + GnmTarget + DepthTargetExtent);
         }
         // Snapshot full CB/DB register blocks for direct-check equivalence verification.
-        pending.direct_rt_dt = DirectRtDtSnapshot{};
-        pending.direct_rt_dt.rt_valid_mask = ds.rt_valid_mask;
-        pending.direct_rt_dt.dt_valid = ds.dt_valid;
+        tl_direct.pending.direct_rt_dt = DirectRtDtSnapshot{};
+        tl_direct.pending.direct_rt_dt.rt_valid_mask = ds.rt_valid_mask;
+        tl_direct.pending.direct_rt_dt.dt_valid = ds.dt_valid;
         for (int i = 0; i < 8; ++i) {
             if (const u64 rt = Read<u64>(state + RenderTargets + 8u * u64(i))) {
-                std::memcpy(pending.direct_rt_dt.cb_regs[i],
+                std::memcpy(tl_direct.pending.direct_rt_dt.cb_regs[i],
                             reinterpret_cast<const void*>(rt + GnmTarget),
                             DirectCbWords * sizeof(u32));
-                pending.direct_rt_dt.cb_extent[i] = ds.cb_extent[i];
+                tl_direct.pending.direct_rt_dt.cb_extent[i] = ds.cb_extent[i];
             }
         }
         if (const u64 dt = Read<u64>(state + DepthTarget)) {
-            std::memcpy(pending.direct_rt_dt.db_regs,
+            std::memcpy(tl_direct.pending.direct_rt_dt.db_regs,
                         reinterpret_cast<const void*>(dt + GnmTarget),
                         DirectDbWords * sizeof(u32));
-            pending.direct_rt_dt.db_view = Read<u32>(dt + GnmTarget + 0x20u);
-            pending.direct_rt_dt.db_htile_base = Read<u32>(dt + GnmTarget + 0x24u);
-            pending.direct_rt_dt.db_htile_surface = Read<u32>(dt + GnmTarget + 0x28u);
-            pending.direct_rt_dt.db_depth_info = Read<u32>(dt + GnmTarget + 0x2cu);
-            pending.direct_rt_dt.db_extent = ds.db_extent;
+            tl_direct.pending.direct_rt_dt.db_view = Read<u32>(dt + GnmTarget + 0x20u);
+            tl_direct.pending.direct_rt_dt.db_htile_base = Read<u32>(dt + GnmTarget + 0x24u);
+            tl_direct.pending.direct_rt_dt.db_htile_surface = Read<u32>(dt + GnmTarget + 0x28u);
+            tl_direct.pending.direct_rt_dt.db_depth_info = Read<u32>(dt + GnmTarget + 0x2cu);
+            tl_direct.pending.direct_rt_dt.db_extent = ds.db_extent;
         }
-        pending.direct_rt_dt.aa_samples =
-            BbRenderBoundaryCore::ComputeDirectRtDtSamples(pending.direct_rt_dt);
+        tl_direct.pending.direct_rt_dt.aa_samples =
+            BbRenderBoundaryCore::ComputeDirectRtDtSamples(tl_direct.pending.direct_rt_dt);
         SyncCaptureTable();
-        if (tl_capture_table && ds.vs_code) {
-            const CompiledPlan* vs_cp = tl_capture_table->Find(ds.vs_code);
-            const CompiledPlan* ps_cp = ds.ps_code ? tl_capture_table->Find(ds.ps_code) : nullptr;
+        if (tl_direct.capture_table && ds.vs_code) {
+            const CompiledPlan* vs_cp = tl_direct.capture_table->Find(ds.vs_code);
+            const CompiledPlan* ps_cp = ds.ps_code ? tl_direct.capture_table->Find(ds.ps_code) : nullptr;
             if (vs_cp && ((ds.ps_code == 0 && vs_cp->fits_compact) ||
                           (ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)))) {
                 u8 val_cursor = 0;
@@ -1293,18 +1304,18 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
                 }
                 ds.flat.values_total = val_cursor;
                 ds.flat.cb_size_total = cb_cursor;
-                pending.compact_cb_total = cb_cursor;
+                tl_direct.pending.compact_cb_total = cb_cursor;
                 ds.flags |= DirectDrawFlagHasCompact;
             }
         }
-        pending.valid = true;
+        tl_direct.pending.valid = true;
         return;
     }
     if (IsFlatFill()) {
         if (Read<u64>(state + Stages + Hull * StageSize + StageShader) ||
             Read<u64>(state + Stages + Domain * StageSize + StageShader) ||
             Read<u64>(state + Stages + Geometry * StageSize + StageShader)) {
-            pending.valid = false;
+            tl_direct.pending.valid = false;
             return;
         }
         const u64 vs_stage = state + Stages + Vertex * StageSize;
@@ -1314,61 +1325,61 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
         const u64 vs_code = vs_shader ? Read<u64>(vs_shader + ShaderCode) : 0;
         const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
         SyncCaptureTable();
-        if (tl_capture_table && vs_code) {
-            const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
-            const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
+        if (tl_direct.capture_table && vs_code) {
+            const CompiledPlan* vs_cp = tl_direct.capture_table->Find(vs_code);
+            const CompiledPlan* ps_cp = ps_code ? tl_direct.capture_table->Find(ps_code) : nullptr;
             if (vs_cp && ((ps_code == 0 && vs_cp->fits_compact) ||
                           (ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)))) {
                 u8 val_cursor = 0;
                 u8 cb_cursor = 0;
-                pending.compact_snap.flags = 0;
-                pending.compact_snap.spec_sig[0] = 0;
-                pending.compact_snap.spec_sig[1] = 0;
-                CaptureCompactStage(vs_stage, 0, *vs_cp, pending.compact_snap, val_cursor, cb_cursor);
+                tl_direct.pending.compact_snap.flags = 0;
+                tl_direct.pending.compact_snap.spec_sig[0] = 0;
+                tl_direct.pending.compact_snap.spec_sig[1] = 0;
+                CaptureCompactStage(vs_stage, 0, *vs_cp, tl_direct.pending.compact_snap, val_cursor, cb_cursor);
                 if (ps_cp) {
-                    CaptureCompactStage(ps_stage, 1, *ps_cp, pending.compact_snap, val_cursor, cb_cursor);
+                    CaptureCompactStage(ps_stage, 1, *ps_cp, tl_direct.pending.compact_snap, val_cursor, cb_cursor);
                 } else {
-                    pending.compact_snap.plan_id[1] = 0;
-                    pending.compact_snap.tex_count[1] = 0;
-                    pending.compact_snap.samp_count[1] = 0;
-                    pending.compact_snap.cb_count[1] = 0;
-                    pending.compact_snap.tex_base[1] = val_cursor;
-                    pending.compact_snap.samp_base[1] = val_cursor;
-                    pending.compact_snap.cb_base[1] = val_cursor;
-                    pending.compact_snap.cb_size_base[1] = cb_cursor;
+                    tl_direct.pending.compact_snap.plan_id[1] = 0;
+                    tl_direct.pending.compact_snap.tex_count[1] = 0;
+                    tl_direct.pending.compact_snap.samp_count[1] = 0;
+                    tl_direct.pending.compact_snap.cb_count[1] = 0;
+                    tl_direct.pending.compact_snap.tex_base[1] = val_cursor;
+                    tl_direct.pending.compact_snap.samp_base[1] = val_cursor;
+                    tl_direct.pending.compact_snap.cb_base[1] = val_cursor;
+                    tl_direct.pending.compact_snap.cb_size_base[1] = cb_cursor;
                 }
-                pending.compact_snap.values_total = val_cursor;
-                pending.compact_snap.cb_size_total = cb_cursor;
-                pending.compact_cb_total = cb_cursor;
-                pending.compact_plan[0] = vs_cp;
-                pending.compact_plan[1] = ps_cp;
-                pending.compact_state = state;
-                pending.compact_vs_shader = vs_shader;
-                pending.compact_ps_shader = ps_shader;
-                pending.compact_cbs_resolved = false;
-                pending.context = r->rdi;
-                pending.compact = true;
-                pending.valid = true;
+                tl_direct.pending.compact_snap.values_total = val_cursor;
+                tl_direct.pending.compact_snap.cb_size_total = cb_cursor;
+                tl_direct.pending.compact_cb_total = cb_cursor;
+                tl_direct.pending.compact_plan[0] = vs_cp;
+                tl_direct.pending.compact_plan[1] = ps_cp;
+                tl_direct.pending.compact_state = state;
+                tl_direct.pending.compact_vs_shader = vs_shader;
+                tl_direct.pending.compact_ps_shader = ps_shader;
+                tl_direct.pending.compact_cbs_resolved = false;
+                tl_direct.pending.context = r->rdi;
+                tl_direct.pending.compact = true;
+                tl_direct.pending.valid = true;
                 return;
             }
         }
-        pending.compact = false;
-        Record& d = pending.record;
+        tl_direct.pending.compact = false;
+        Record& d = tl_direct.pending.record;
         d.method = u32(tag);
         d.compute = false;
         d.shader[Vertex] = vs_code;
         d.shader[Pixel] = ps_code;
-        pending.context = r->rdi;
+        tl_direct.pending.context = r->rdi;
         ReadStage(vs_stage, Vertex, d);
         ReadStage(ps_stage, Pixel, d);
-        pending.valid = true;
+        tl_direct.pending.valid = true;
         return;
     }
-    pending.compact = false;
+    tl_direct.pending.compact = false;
     StartRecord();
-    Record& d = pending.record;
+    Record& d = tl_direct.pending.record;
     d.method = u32(tag);
-    pending.context = r->rdi;
+    tl_direct.pending.context = r->rdi;
     // Called from the mesh draw: its return address is in CG::MeshRenderer::drawMesh. From the
     // recompiled library the hooked method runs in the translator, whose frame address stands in
     // that slot instead: bbcpu_guest_return gives the caller's back.
@@ -1387,12 +1398,12 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     if (tag == DrawIndexed || tag == DrawIndexedInstanced) {
         const u64 buffer = Read<u64>(state + IndexBuffer);
         const u64 size = d.index_format == 0x2a ? 4 : 2;
-        pending.managed_index = 0;
+        tl_direct.pending.managed_index = 0;
         if (buffer && !Read<u8>(buffer + BufferManaged)) {
             d.index_start = Read<u64>(buffer + BufferAddress) + Read<u32>(state + IndexOffset) + first_index * size;
         } else if (buffer) {
-            pending.managed_index = buffer; // its address is asked for at libGnm's draw
-            pending.managed_index_offset = Read<u32>(state + IndexOffset) + first_index * size;
+            tl_direct.pending.managed_index = buffer; // its address is asked for at libGnm's draw
+            tl_direct.pending.managed_index_offset = Read<u32>(state + IndexOffset) + first_index * size;
         }
     }
     for (int s = 0; s < StageCount; ++s) {
@@ -1428,7 +1439,7 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
     const u64 depth = Read<u64>(state + DepthTarget);
     d.depth_target = depth ? u64(Read<u32>(depth + GnmTarget + DepthReadBase)) << 8 : 0;
     ReadResources(state, d);
-    pending.valid = true;
+    tl_direct.pending.valid = true;
 }
 
 bool FileAndTagCmdbuf(Pending& p, u64 buffer);
@@ -1464,7 +1475,7 @@ bool FileDirectAndTagCmdbuf(Pending& p, u64 buffer) {
     const u64 number = BbRenderBoundaryCore::AllocateKey(next_number, p.key_range);
     ds.key = number;
     ds.flat.key = number;
-    ds.dirty = tl_direct_shadow.ComputeDirty(ds);
+    ds.dirty = tl_direct.shadow.ComputeDirty(ds);
     if (!direct_draw_ring.Publish(ds)) {
         if (track_stats) {
             no_room.fetch_add(1, std::memory_order_relaxed);
@@ -1484,7 +1495,7 @@ bool FileDirectAndTagCmdbuf(Pending& p, u64 buffer) {
             rs.sequence.store(s + 2u, std::memory_order_release);
         }
     }
-    tl_direct_shadow.Commit(ds, ds.dirty);
+    tl_direct.shadow.Commit(ds, ds.dirty);
     at[0] = NopTwoDwords;
     at[1] = TagDirectDraw;
     at[2] = u32(number);
@@ -1494,12 +1505,12 @@ bool FileDirectAndTagCmdbuf(Pending& p, u64 buffer) {
 }
 
 void HandleGnmDraw(u64 buffer, u64 ret_addr) {
-    Pending& p = pending;
+    Pending& p = tl_direct.pending;
     if (!p.valid || (p.direct ? p.direct_is_compute : (!p.compact && p.record.compute))) {
-        if (direct_mode && !tl_in_direct_fallback) {
+        if (direct_mode && !tl_direct.in_fallback) {
             // An unhooked Gnm::draw* (e.g. SurfaceOps clear/resolve) can overwrite GPU registers
             // between two direct draws; force the next direct draw to re-sync via fallback.
-            tl_direct_shadow.OnModeSwitch();
+            tl_direct.shadow.OnModeSwitch();
         }
         if (track_stats) {
             gnm_without_method.fetch_add(1, std::memory_order_relaxed);
@@ -1510,7 +1521,7 @@ void HandleGnmDraw(u64 buffer, u64 ret_addr) {
     if (p.direct) {
         const u64 method = p.direct_state.method;
         if (back - method_offsets[method] >= method_sizes[method]) {
-            tl_direct_shadow.MarkDirty(All);
+            tl_direct.shadow.MarkDirty(All);
             if (track_stats) {
                 gnm_nested.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1521,7 +1532,7 @@ void HandleGnmDraw(u64 buffer, u64 ret_addr) {
         }
         return;
     }
-    if (direct_mode && tl_in_direct_fallback) {
+    if (direct_mode && tl_direct.in_fallback) {
         // Native C fallback invokes libGnm from host code (no guest method return address).
     } else if (!p.compact) {
         // Only the method's own draw takes the record: a draw the method makes through something else
@@ -1722,30 +1733,30 @@ void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot*
         compute_calls.fetch_add(1, std::memory_order_relaxed);
     }
     if (direct_check) {
-        tl_direct_shadow.OnModeSwitch();
-        DirectDispatchState& dd = pending.direct_dispatch;
+        tl_direct.shadow.OnModeSwitch();
+        DirectDispatchState& dd = tl_direct.pending.direct_dispatch;
         dd = DirectDispatchState{};
-        pending.direct = true;
-        pending.direct_is_compute = true;
-        pending.compact = false;
-        pending.context = r->rsi;
+        tl_direct.pending.direct = true;
+        tl_direct.pending.direct_is_compute = true;
+        tl_direct.pending.compact = false;
+        tl_direct.pending.context = r->rsi;
         const u64 stage = r->rdx + ComputeStage;
         const u64 shader = Read<u64>(stage + StageShader);
         dd.cs_code = shader ? Read<u64>(shader + ShaderCode) : 0;
         for (u32 i = 0; i < WritableSlots; ++i) {
             dd.writable[i] = Read<u64>(r->rdx + ComputeWritable + 8u * u64(i));
         }
-        pending.valid = true;
+        tl_direct.pending.valid = true;
         return;
     }
     if (!IsFlatFill()) {
         StartRecord();
     }
-    pending.direct = false;
-    pending.compact = false;
-    Record& d = pending.record;
+    tl_direct.pending.direct = false;
+    tl_direct.pending.compact = false;
+    Record& d = tl_direct.pending.record;
     d.compute = true;
-    pending.context = r->rsi;
+    tl_direct.pending.context = r->rsi;
     const u64 stage = r->rdx + ComputeStage;
     const u64 shader = Read<u64>(stage + StageShader);
     d.shader[0] = shader ? Read<u64>(shader + ShaderCode) : 0;
@@ -1753,13 +1764,13 @@ void __attribute__((sysv_abi)) OnCompute(u64, const Core::GuestRegisterSnapshot*
     for (u32 i = 0; i < WritableSlots; ++i) {
         d.stage[0].writable[i] = Read<u64>(r->rdx + ComputeWritable + 8 * i);
     }
-    pending.valid = true;
+    tl_direct.pending.valid = true;
 }
 
 // libGnm's dispatch after commitCompute: the dispatch takes the compute record (a draw method's
 // record is left for its own draw).
 void __attribute__((sysv_abi)) OnGnmDispatch(u64, const Core::GuestRegisterSnapshot* r) {
-    Pending& p = pending;
+    Pending& p = tl_direct.pending;
     if (direct_check) {
         if (!p.valid || !p.direct || !p.direct_is_compute) {
             if (track_stats) {
@@ -2936,13 +2947,17 @@ void SyncWorkerPlans(u64 generation) {
     }
 }
 
-void SyncCaptureTable() {
+void SyncCaptureTable(DirectTls& tls) {
     const u64 generation = plans_generation.load(std::memory_order_acquire);
-    if (generation != tl_capture_gen) {
+    if (generation != tls.capture_gen) {
         std::scoped_lock lock{plans_mutex};
-        tl_capture_table = published_capture_table;
-        tl_capture_gen = generation;
+        tls.capture_table = published_capture_table;
+        tls.capture_gen = generation;
     }
+}
+
+void SyncCaptureTable() {
+    SyncCaptureTable(tl_direct);
 }
 
 const CompiledPlan* WorkerPlan(const void* program) {
@@ -3520,6 +3535,37 @@ inline void ReadDirectDrawStateFromGuest(u64 state, Method method, u32 count, u3
     }
 }
 
+inline void ReadVertexBuffersFromStateMasked(u64 ctx, u64 state, u32 mask, u64 ptrs[32],
+                                             u64 addrs[32], u32 sizes[32], u32 strides[32],
+                                             u32 offsets[32]) {
+    const u64 geom_mgr = ctx + ContextGeometryManager;
+    while (mask) {
+        const u32 i = static_cast<u32>(__builtin_ctz(mask));
+        mask &= mask - 1u;
+        const u64 p = Read<u64>(state + VertexBuffers + 8u * u64(i));
+        ptrs[i] = p;
+        strides[i] = Read<u32>(state + VertexStrides + 4u * u64(i));
+        offsets[i] = Read<u32>(state + VertexOffsets + 4u * u64(i));
+        if (!p) {
+            addrs[i] = 0ull;
+            sizes[i] = 0u;
+            continue;
+        }
+        sizes[i] = Read<u32>(p + BufferSize);
+        if (Read<u8>(p + BufferManaged) != 0) {
+            if (geom_inline_ok) {
+                const u64 resolved =
+                    BbRenderBoundaryCore::LookupGeometryBufferAddress(geom_mgr, p + BufferHandle);
+                addrs[i] = resolved ? resolved : UINT64_MAX;
+            } else {
+                addrs[i] = UINT64_MAX;
+            }
+        } else {
+            addrs[i] = Read<u64>(p + BufferAddress);
+        }
+    }
+}
+
 inline void ReadVertexBuffersFromState(u64 ctx, u64 state, u64 ptrs[32], u64 addrs[32],
                                        u32 sizes[32], u32 strides[32], u32 offsets[32]) {
     std::memcpy(ptrs, reinterpret_cast<const void*>(state + VertexBuffers), 32 * sizeof(u64));
@@ -4015,10 +4061,10 @@ inline void PrepareFallbackPendingCompact(u64 ctx, u64 state, Method method) {
             FlushTlGameStats();
         }
     }
-    pending.learn_meta.valid = 0;
+    tl_direct.pending.learn_meta.valid = 0;
     if (HasTessOrGs(state)) {
-        pending.valid = false;
-        pending.compact = false;
+        tl_direct.pending.valid = false;
+        tl_direct.pending.compact = false;
         return;
     }
     const u64 vs_stage = state + Stages + Vertex * StageSize;
@@ -4029,74 +4075,75 @@ inline void PrepareFallbackPendingCompact(u64 ctx, u64 state, Method method) {
     const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
     if (direct_mode && vs_code && Read<u64>(state + StateMultiVpPtr) == 0) {
         ComputeDirectStateKeys(state, vs_code, ps_code,
-                               pending.learn_meta.prog_key, pending.learn_meta.rast_key,
-                               pending.learn_meta.blend_key, pending.learn_meta.ds_key);
-        pending.learn_meta.valid = 1u;
+                               tl_direct.pending.learn_meta.prog_key, tl_direct.pending.learn_meta.rast_key,
+                               tl_direct.pending.learn_meta.blend_key, tl_direct.pending.learn_meta.ds_key);
+        tl_direct.pending.learn_meta.valid = 1u;
     }
     SyncCaptureTable();
-    if (tl_capture_table && vs_code) {
-        const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
-        const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
+    if (tl_direct.capture_table && vs_code) {
+        const CompiledPlan* vs_cp = tl_direct.capture_table->Find(vs_code);
+        const CompiledPlan* ps_cp = ps_code ? tl_direct.capture_table->Find(ps_code) : nullptr;
         if (vs_cp && ((ps_code == 0 && vs_cp->fits_compact) ||
                       (ps_cp && BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp)))) {
             u8 val_cursor = 0;
             u8 cb_cursor = 0;
-            pending.compact_snap.flags = 0;
-            pending.compact_snap.spec_sig[0] = 0;
-            pending.compact_snap.spec_sig[1] = 0;
-            CaptureCompactStage(vs_stage, 0, *vs_cp, pending.compact_snap, val_cursor, cb_cursor);
+            tl_direct.pending.compact_snap.flags = 0;
+            tl_direct.pending.compact_snap.spec_sig[0] = 0;
+            tl_direct.pending.compact_snap.spec_sig[1] = 0;
+            CaptureCompactStage(vs_stage, 0, *vs_cp, tl_direct.pending.compact_snap, val_cursor, cb_cursor);
             if (ps_cp) {
-                CaptureCompactStage(ps_stage, 1, *ps_cp, pending.compact_snap, val_cursor, cb_cursor);
+                CaptureCompactStage(ps_stage, 1, *ps_cp, tl_direct.pending.compact_snap, val_cursor, cb_cursor);
             } else {
-                pending.compact_snap.plan_id[1] = 0;
-                pending.compact_snap.tex_count[1] = 0;
-                pending.compact_snap.samp_count[1] = 0;
-                pending.compact_snap.cb_count[1] = 0;
-                pending.compact_snap.tex_base[1] = val_cursor;
-                pending.compact_snap.samp_base[1] = val_cursor;
-                pending.compact_snap.cb_base[1] = val_cursor;
-                pending.compact_snap.cb_size_base[1] = cb_cursor;
+                tl_direct.pending.compact_snap.plan_id[1] = 0;
+                tl_direct.pending.compact_snap.tex_count[1] = 0;
+                tl_direct.pending.compact_snap.samp_count[1] = 0;
+                tl_direct.pending.compact_snap.cb_count[1] = 0;
+                tl_direct.pending.compact_snap.tex_base[1] = val_cursor;
+                tl_direct.pending.compact_snap.samp_base[1] = val_cursor;
+                tl_direct.pending.compact_snap.cb_base[1] = val_cursor;
+                tl_direct.pending.compact_snap.cb_size_base[1] = cb_cursor;
             }
-            pending.compact_snap.values_total = val_cursor;
-            pending.compact_snap.cb_size_total = cb_cursor;
-            pending.compact_cb_total = cb_cursor;
-            pending.compact_plan[0] = vs_cp;
-            pending.compact_plan[1] = ps_cp;
-            pending.compact_state = state;
-            pending.compact_vs_shader = vs_shader;
-            pending.compact_ps_shader = ps_shader;
-            pending.compact_cbs_resolved = false;
-            pending.context = ctx;
-            pending.compact = true;
-            pending.direct = false;
-            pending.valid = true;
+            tl_direct.pending.compact_snap.values_total = val_cursor;
+            tl_direct.pending.compact_snap.cb_size_total = cb_cursor;
+            tl_direct.pending.compact_cb_total = cb_cursor;
+            tl_direct.pending.compact_plan[0] = vs_cp;
+            tl_direct.pending.compact_plan[1] = ps_cp;
+            tl_direct.pending.compact_state = state;
+            tl_direct.pending.compact_vs_shader = vs_shader;
+            tl_direct.pending.compact_ps_shader = ps_shader;
+            tl_direct.pending.compact_cbs_resolved = false;
+            tl_direct.pending.context = ctx;
+            tl_direct.pending.compact = true;
+            tl_direct.pending.direct = false;
+            tl_direct.pending.valid = true;
             return;
         }
     }
-    pending.compact = false;
-    pending.direct = false;
-    Record& d = pending.record;
+    tl_direct.pending.compact = false;
+    tl_direct.pending.direct = false;
+    Record& d = tl_direct.pending.record;
     d.method = u32(method);
     d.compute = false;
     d.shader[Vertex] = vs_code;
     d.shader[Pixel] = ps_code;
-    pending.context = ctx;
+    tl_direct.pending.context = ctx;
     ReadStage(vs_stage, Vertex, d);
     ReadStage(ps_stage, Pixel, d);
-    pending.valid = true;
+    tl_direct.pending.valid = true;
 }
 
-inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 instances,
-                              u32 first_index, u32 base_vertex, u64 args_buf, u32 data_offset) {
+inline bool TryEmitDirectDraw(DirectTls& tls, u64 ctx, u64 state, Method method, u32 count,
+                              u32 instances, u32 first_index, u32 base_vertex, u64 args_buf,
+                              u32 data_offset) {
     // Reject DrawIndexedIndirect (index buffer is not updated on the direct fast path).
     if (method == DrawIndexedIndirect) {
         return false;
     }
     if (HasTessOrGs(state) || Read<u64>(state + StateMultiVpPtr) != 0) {
-        CountDirectReject(DirectRejectReason::TessOrGs);
+        CountDirectReject(tls, DirectRejectReason::TessOrGs);
         return false;
     }
-    if (!tl_direct_shadow.CanTrackContext(ctx)) {
+    if (!tls.shadow.CanTrackContext(ctx)) {
         return false;
     }
     const u64 vs_stage = state + Stages + Vertex * StageSize;
@@ -4104,13 +4151,13 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     const u64 vs_shader = Read<u64>(vs_stage + StageShader);
     const u64 ps_shader = Read<u64>(ps_stage + StageShader);
     if (!vs_shader) {
-        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::MissingPlan);
         return false;
     }
     const u64 vs_code = Read<u64>(vs_shader + ShaderCode);
     const u64 ps_code = ps_shader ? Read<u64>(ps_shader + ShaderCode) : 0;
     if (!vs_code) {
-        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::MissingPlan);
         return false;
     }
     const u64 binder = ctx + CtxBinder;
@@ -4138,31 +4185,31 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     const u64 cur_cmd_begin = Read<u64>(cmdbuf_chk + CommandBegin);
     const u64 cur_cmd_ptr = Read<u64>(cmdbuf_chk + CommandPointer);
     const DirectRtDtRejectSub rt_dt_why =
-        tl_direct_shadow.ClassifyDirectRtDt(ctx, ds, cur_cmd_begin, cur_cmd_ptr, rt_ptrs, dt_ptr);
+        tls.shadow.ClassifyDirectRtDt(ctx, ds, cur_cmd_begin, cur_cmd_ptr, rt_ptrs, dt_ptr);
     u32 force_rtdt_dirty = 0u;
     bool rtdt_cache_hit = false;
     if (rt_dt_why == DirectRtDtRejectSub::Match) {
-        ds.rt_dt_key = tl_direct_shadow.rt_dt_key;
+        ds.rt_dt_key = tls.shadow.rt_dt_key;
     } else if (!direct_rtdt_enabled || rt_dt_why == DirectRtDtRejectSub::NotSynced) {
-        CountDirectRtDtReject(rt_dt_why);
+        CountDirectRtDtReject(tls, rt_dt_why);
         return false;
     } else {
         DirectRtDtSnapshot rts{};
         ReadDirectRtDtSnapshotFromGuest(state, rts);
         const bool pending_resolve = HasPendingOmResolve(
-            ctx, tl_direct_shadow.rt_ptr, tl_direct_shadow.dt_ptr, rt_ptrs, dt_ptr);
+            ctx, tls.shadow.rt_ptr, tls.shadow.dt_ptr, rt_ptrs, dt_ptr);
         const u64 rtdt_key = BbRenderBoundaryCore::HashDirectRtDt(rts);
         const bool cache_hit = !pending_resolve && direct_rt_dt_cache.Has(rtdt_key);
-        if (!tl_direct_shadow.CanUseDirectRtDtCache(rt_dt_why, direct_rtdt_enabled, cache_hit,
-                                                    pending_resolve, rts.aa_samples)) {
+        if (!tls.shadow.CanUseDirectRtDtCache(rt_dt_why, direct_rtdt_enabled, cache_hit,
+                                              pending_resolve, rts.aa_samples)) {
             if (track_stats) {
                 if (pending_resolve) {
-                    ++tl_direct_stats.rtdt_reject_fc;
+                    ++tls.stats.rtdt_reject_fc;
                 } else if (!cache_hit) {
-                    ++tl_direct_stats.rtdt_cache_miss;
+                    ++tls.stats.rtdt_cache_miss;
                 }
             }
-            CountDirectRtDtReject(rt_dt_why);
+            CountDirectRtDtReject(tls, rt_dt_why);
             return false;
         }
         ds.rt_dt_key = rtdt_key;
@@ -4171,87 +4218,90 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
                                ? All
                                : BbRenderBoundaryCore::DirectDirty::RtDt;
         if (track_stats) {
-            ++tl_direct_stats.rtdt_cache_hit;
+            ++tls.stats.rtdt_cache_hit;
             if (rt_dt_why == DirectRtDtRejectSub::CmdbufReset) {
-                ++tl_direct_stats.rtdt_rollover_hit;
+                ++tls.stats.rtdt_rollover_hit;
             }
         }
     }
 
     ComputeDirectStateKeys(state, vs_code, ps_code,
                            ds.prog_key, ds.rast_key, ds.blend_key, ds.ds_key);
-    DirectProgVbMap vb_map{};
-    if (!direct_prog_cache.Has(ds.prog_key) || !direct_vb_map_cache.Load(ds.prog_key, vb_map)) {
-        CountDirectReject(DirectRejectReason::VsPsCache);
+    const DirectProgVbMap* vb_map = direct_vb_map_cache.FindPtr(ds.prog_key);
+    if (!direct_prog_cache.Has(ds.prog_key) || !vb_map) {
+        CountDirectReject(tls, DirectRejectReason::VsPsCache);
         return false;
     }
-    if (vb_map.vs_has_emb_cb || vb_map.ps_has_emb_cb) {
-        CountDirectReject(DirectRejectReason::EmbeddedCb);
+    if (vb_map->vs_has_emb_cb || vb_map->ps_has_emb_cb) {
+        CountDirectReject(tls, DirectRejectReason::EmbeddedCb);
         return false;
     }
     if (!direct_rast_cache.Has(ds.rast_key)) {
-        CountDirectReject(DirectRejectReason::RastCache);
+        CountDirectReject(tls, DirectRejectReason::RastCache);
         return false;
     }
     if (!direct_blend_cache.Has(ds.blend_key)) {
-        CountDirectReject(DirectRejectReason::BlendCache);
+        CountDirectReject(tls, DirectRejectReason::BlendCache);
         return false;
     }
     if (!direct_ds_cache.Has(ds.ds_key)) {
-        CountDirectReject(DirectRejectReason::DsCache);
+        CountDirectReject(tls, DirectRejectReason::DsCache);
         return false;
     }
 
-    SyncCaptureTable();
-    if (!tl_capture_table) {
-        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
+    SyncCaptureTable(tls);
+    if (!tls.capture_table) {
+        CountDirectPlanReject(tls, DirectPlanRejectSub::MissingPlan);
         return false;
     }
-    const CompiledPlan* vs_cp = tl_capture_table->Find(vs_code);
-    const CompiledPlan* ps_cp = ps_code ? tl_capture_table->Find(ps_code) : nullptr;
+    const CompiledPlan* vs_cp = tls.capture_table->Find(vs_code);
+    const CompiledPlan* ps_cp = ps_code ? tls.capture_table->Find(ps_code) : nullptr;
     if (!vs_cp || (ps_code && !ps_cp)) {
-        CountDirectPlanReject(DirectPlanRejectSub::MissingPlan);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::MissingPlan);
         return false;
     }
     if (!vs_cp->safe_for_direct || (ps_cp && !ps_cp->safe_for_direct)) {
-        CountDirectPlanReject(DirectPlanRejectSub::UnsafeDirect);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::UnsafeDirect);
         return false;
     }
     if (ps_code ? !BbRenderBoundaryCore::CanPackTwoStages(*vs_cp, *ps_cp) : !vs_cp->fits_compact) {
-        CountDirectPlanReject(DirectPlanRejectSub::PackOverflow);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::PackOverflow);
         return false;
     }
 
+    const u32 active_vb_mask = vb_map->direct_mask | vb_map->table_mask;
     u64 vb_ptr[32];
     u64 vb_addr[32];
     u32 vb_size[32];
     u32 vb_stride[32];
     u32 vb_offset[32];
-    ReadVertexBuffersFromState(ctx, state, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+    ReadVertexBuffersFromStateMasked(ctx, state, active_vb_mask, vb_ptr, vb_addr, vb_size,
+                                     vb_stride, vb_offset);
     // Reject unresolved managed vertex buffers BEFORE checking dirty state so a relocated buffer
     // at the same CgBuffer pointer can never reuse a stale V#.
-    u32 used_vb_mask = vb_map.direct_mask | vb_map.table_mask;
-    while (used_vb_mask) {
-        const u32 slot = u32(__builtin_ctz(used_vb_mask));
-        used_vb_mask &= used_vb_mask - 1u;
+    u32 check_vb_mask = active_vb_mask;
+    while (check_vb_mask) {
+        const u32 slot = u32(__builtin_ctz(check_vb_mask));
+        check_vb_mask &= check_vb_mask - 1u;
         if (vb_addr[slot] == UINT64_MAX) {
-            CountDirectReject(DirectRejectReason::ManagedVb);
+            CountDirectReject(tls, DirectRejectReason::ManagedVb);
             return false;
         }
     }
-    u32 dirty = tl_direct_shadow.ComputeDirty(ds) | force_rtdt_dirty;
+    u32 dirty = tls.shadow.ComputeDirty(ds) | force_rtdt_dirty;
     if (direct_force_full_sync.exchange(false, std::memory_order_acq_rel)) {
         dirty = All;
     }
-    const bool vb_changed =
-        !tl_direct_shadow.MatchesVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+    const bool vb_changed = !tls.shadow.MatchesVertexBuffersMasked(
+        active_vb_mask, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     if (vb_changed) {
         dirty |= BbRenderBoundaryCore::DirectDirty::Vb;
     }
     if (dirty & (BbRenderBoundaryCore::DirectDirty::Prog | BbRenderBoundaryCore::DirectDirty::Vb)) {
         bool managed_vb = false;
-        if (!BuildDirectVbData(state, vb_map, vb_addr, vb_size, ds, managed_vb)) {
-            CountDirectReject(managed_vb ? DirectRejectReason::ManagedVb : DirectRejectReason::Vb);
+        if (!BuildDirectVbData(state, *vb_map, vb_addr, vb_size, ds, managed_vb)) {
+            CountDirectReject(tls, managed_vb ? DirectRejectReason::ManagedVb
+                                              : DirectRejectReason::Vb);
             return false;
         }
     }
@@ -4259,7 +4309,7 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     const u64 cur_next = direct_next_number.load(std::memory_order_relaxed);
     const u64 cur_consumed = direct_gpu_consumed_key.load(std::memory_order_acquire);
     if (!HasDirectRingHeadroom(cur_next, cur_consumed, DirectDrawSlots, DirectDrawMinFree)) {
-        CountDirectReject(DirectRejectReason::RingFull);
+        CountDirectReject(tls, DirectRejectReason::RingFull);
         return false;
     }
 
@@ -4269,9 +4319,9 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     ds.flat.flags = ps_cp ? (CompactFlagBypassedVs | CompactFlagBypassedPs) : CompactFlagBypassedVs;
     ds.flat.spec_sig[0] = 0;
     ds.flat.spec_sig[1] = 0;
-    CaptureCompactStage(vs_stage, 0, *vs_cp, ds.flat, val_cursor, cb_cursor);
+    CaptureCompactStage(vs_stage, 0, *vs_cp, ds.flat, val_cursor, cb_cursor, tls.pending);
     if (ps_cp) {
-        CaptureCompactStage(ps_stage, 1, *ps_cp, ds.flat, val_cursor, cb_cursor);
+        CaptureCompactStage(ps_stage, 1, *ps_cp, ds.flat, val_cursor, cb_cursor, tls.pending);
     } else {
         ds.flat.plan_id[1] = 0;
         ds.flat.tex_count[1] = 0;
@@ -4286,8 +4336,8 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     ds.flat.cb_size_total = cb_cursor;
     const u64 manager = ctx + ContextBufferManager;
     for (u32 i = 0; i < cb_cursor; ++i) {
-        const u64 cb = pending.compact_cb_ptrs[i];
-        ds.flat.values[pending.compact_cb_pos[i]] =
+        const u64 cb = tls.pending.compact_cb_ptrs[i];
+        ds.flat.values[tls.pending.compact_cb_pos[i]] =
             cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager, cb + ConstantBufferHandle)
                : 0;
     }
@@ -4295,9 +4345,9 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     if (!BbRenderBoundaryCore::CompactStageReady(*vs_cp, ds.flat, 0,
                                                  track_stats ? &vs_ready_why : nullptr)) {
         if (track_stats) {
-            ++tl_direct_stats.vs_not_ready[static_cast<std::size_t>(vs_ready_why)];
+            ++tls.stats.vs_not_ready[static_cast<std::size_t>(vs_ready_why)];
         }
-        CountDirectPlanReject(DirectPlanRejectSub::NotReady);
+        CountDirectPlanReject(tls, DirectPlanRejectSub::NotReady);
         return false;
     }
     if (ps_cp) {
@@ -4305,22 +4355,22 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
         if (!BbRenderBoundaryCore::CompactStageReady(*ps_cp, ds.flat, 1,
                                                      track_stats ? &ps_ready_why : nullptr)) {
             if (track_stats) {
-                ++tl_direct_stats.ps_not_ready[static_cast<std::size_t>(ps_ready_why)];
+                ++tls.stats.ps_not_ready[static_cast<std::size_t>(ps_ready_why)];
             }
-            CountDirectPlanReject(DirectPlanRejectSub::NotReady);
+            CountDirectPlanReject(tls, DirectPlanRejectSub::NotReady);
             return false;
         }
     }
     const u64 vs_sig = ComputeStageSpecSig(state, *vs_cp, ds.flat, 0, ps_cp, 0);
     if (!vs_sig || !vs_cp->HasKnownSig(vs_sig)) {
-        CountDirectReject(DirectRejectReason::UnseenSig);
+        CountDirectReject(tls, DirectRejectReason::UnseenSig);
         return false;
     }
     if (ps_cp) {
         const u64 paired_vs_sig = vs_cp->capture_id ^ 0x5653494400000000ull;
         const u64 ps_sig = ComputeStageSpecSig(state, *ps_cp, ds.flat, 1, nullptr, paired_vs_sig);
         if (!ps_sig || !ps_cp->HasKnownSig(ps_sig)) {
-            CountDirectReject(DirectRejectReason::UnseenSig);
+            CountDirectReject(tls, DirectRejectReason::UnseenSig);
             return false;
         }
     }
@@ -4328,43 +4378,43 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
         const u64 resolved = geom_inline_ok
                                  ? BbRenderBoundaryCore::LookupGeometryBufferAddress(
                                        ctx + ContextGeometryManager, managed_index + BufferHandle)
-                                 : BbGuest::Call<u64>(image_base + GeometryManagerAddressOf,
-                                                      ctx + ContextGeometryManager,
-                                                      managed_index + BufferHandle);
+                                 : BbGuest::CallAbi<u64>(image_base + GeometryManagerAddressOf,
+                                                         ctx + ContextGeometryManager,
+                                                         managed_index + BufferHandle);
         if (!resolved) {
-            CountDirectReject(DirectRejectReason::ManagedIdx);
+            CountDirectReject(tls, DirectRejectReason::ManagedIdx);
             return false;
         }
         ds.index_base = resolved + managed_index_offset;
         // ReadDirectDrawStateFromGuest left ds.index_base == 0 before ComputeDirty ran, so after a
         // non-indexed direct draw (which stores shadow.index_base = 0 without writing the GPU
         // register) ComputeDirty compared 0 == 0 and kept Index clean.
-        if (ds.index_base != tl_direct_shadow.index_base || tl_direct_shadow.index_base == 0) {
+        if (ds.index_base != tls.shadow.index_base || tls.shadow.index_base == 0) {
             dirty |= BbRenderBoundaryCore::DirectDirty::Index;
         }
     }
     // Check cmdbuf space before running barrier check; re-check after barrier.
     const u64 cmdbuf = ctx + CtxCmdbuf;
     if (Read<u64>(cmdbuf + CommandEnd) < Read<u64>(cmdbuf + CommandPointer) + 12u) {
-        CountDirectReject(DirectRejectReason::NoCmdRoom);
+        CountDirectReject(tls, DirectRejectReason::NoCmdRoom);
         return false;
     }
     if (Read<u8>(ctx + CtxBarrier + 0x24u) == 0) {
-        BbGuest::Call<void>(image_base + BarrierFlush, ctx + CtxBarrier, cmdbuf);
+        BbGuest::CallAbi<void>(image_base + BarrierFlush, ctx + CtxBarrier, cmdbuf);
     }
     u32* at = reinterpret_cast<u32*>(Read<u64>(cmdbuf + CommandPointer));
     const u64 end = Read<u64>(cmdbuf + CommandEnd);
     if (end < reinterpret_cast<u64>(at + 3)) {
-        CountDirectReject(DirectRejectReason::NoCmdRoom);
+        CountDirectReject(tls, DirectRejectReason::NoCmdRoom);
         return false;
     }
-    const u64 key = BbRenderBoundaryCore::AllocateKey(direct_next_number, tl_direct_key_range);
+    const u64 key = BbRenderBoundaryCore::AllocateKey(direct_next_number, tls.key_range);
     ds.key = key;
     ds.flat.key = key;
     ds.flags |= DirectDrawFlagHasCompact;
     ds.dirty = dirty;
     if (!direct_draw_ring.Publish(ds)) {
-        CountDirectReject(DirectRejectReason::RingFull);
+        CountDirectReject(tls, DirectRejectReason::RingFull);
         return false;
     }
     const u32 pred = Read<u32>(cmdbuf + CmdbufFlags) & 1u;
@@ -4372,34 +4422,36 @@ inline bool TryEmitDirectDraw(u64 ctx, u64 state, Method method, u32 count, u32 
     at[1] = TagDirectDraw;
     at[2] = u32(key);
     WriteU64(cmdbuf + CommandPointer, reinterpret_cast<u64>(at + 3));
-    tl_direct_shadow.Commit(ds, ds.dirty);
+    tls.shadow.Commit(ds, ds.dirty);
     if (rtdt_cache_hit) {
-        tl_direct_shadow.NoteTargets(rt_ptrs, dt_ptr);
-        tl_direct_shadow.rt_dt_key = ds.rt_dt_key;
+        tls.shadow.NoteTargets(rt_ptrs, dt_ptr);
+        tls.shadow.rt_dt_key = ds.rt_dt_key;
     }
     if (vb_changed) {
-        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+        tls.shadow.SaveVertexBuffersMasked(active_vb_mask, vb_ptr, vb_addr, vb_size, vb_stride,
+                                           vb_offset);
     }
-    tl_direct_shadow.MarkContextDirty(ctx, ds.dirty);
+    tls.shadow.MarkContextDirty(ctx, ds.dirty);
 
     if (Read<u32>(binder + 0xb368u) != 0 || Read<u32>(binder + 0x08u) != 0xffu ||
         Read<u64>(binder + 0x10u) != 0) {
-        BbGuest::Call<void>(image_base + BinderAfterDraw, binder, ctx);
+        BbGuest::CallAbi<void>(image_base + BinderAfterDraw, binder, ctx);
     }
     WriteU64(ctx + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
     if (Read<u64>(ctx + CtxRollover) != 0) {
-        BbGuest::Call<void>(image_base + GnmCtxFlush, cmdbuf);
+        BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
     }
-    tl_direct_shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin), Read<u64>(cmdbuf + CommandPointer));
-    ++tl_direct_stats.guest_draws;
-    if ((++tl_direct_stats.tick & 511u) == 0) {
-        FlushTlDirectStats();
+    tls.shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin), Read<u64>(cmdbuf + CommandPointer));
+    ++tls.stats.guest_draws;
+    if ((++tls.stats.tick & 511u) == 0) {
+        FlushTlDirectStats(tls);
     }
     return true;
 }
 
-inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, u32 instances,
-                                  u32 first_index, u32 base_vertex, u64 args_buf, u32 data_offset) {
+inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method method, u32 count,
+                                  u32 instances, u32 first_index, u32 base_vertex, u64 args_buf,
+                                  u32 data_offset) {
     const u64 cmdbuf = ctx + CtxCmdbuf;
     const u64 binder = ctx + CtxBinder;
     const bool is_indexed = (method == DrawIndexed || method == DrawIndexedInstanced ||
@@ -4407,39 +4459,41 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
     const bool is_indirect = (method == DrawIndirect || method == DrawIndexedIndirect);
     const bool is_instanced = (method == DrawInstanced || method == DrawIndexedInstanced);
 
-    InvalidateGuestCachesIfNeeded(ctx, state, tl_direct_shadow);
+    InvalidateGuestCachesIfNeeded(ctx, state, tls.shadow);
     PrepareFallbackPendingCompact(ctx, state, method);
 
-    BbGuest::Call<void>(image_base + OutputMergerApply, ctx + CtxOmState, ctx, state);
-    BbGuest::Call<void>(image_base + InputAssemblyApply, ctx + CtxIaState, ctx, state,
-                        is_indexed ? 1u : 0u);
-    BbGuest::Call<void>(image_base + RasterizerApply, ctx + CtxRastState, ctx, state);
-    BbGuest::Call<void>(image_base + GnmCtxFlush, cmdbuf);
-    BbGuest::Call<void>(image_base + BinderBeforeDraw, binder, ctx, state);
+    BbGuest::CallAbi<void>(image_base + OutputMergerApply, ctx + CtxOmState, ctx, state);
+    BbGuest::CallAbi<void>(image_base + InputAssemblyApply, ctx + CtxIaState, ctx, state,
+                           is_indexed ? 1u : 0u);
+    BbGuest::CallAbi<void>(image_base + RasterizerApply, ctx + CtxRastState, ctx, state);
+    BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
+    BbGuest::CallAbi<void>(image_base + BinderBeforeDraw, binder, ctx, state);
 
-    tl_in_direct_fallback = true;
+    tls.in_fallback = true;
     if (is_indirect) {
-        BbGuest::Call<void>(image_base + GnmSetBaseIndirectArgs, cmdbuf, Read<u64>(args_buf + 0x20u));
+        BbGuest::CallAbi<void>(image_base + GnmSetBaseIndirectArgs, cmdbuf,
+                               Read<u64>(args_buf + 0x20u));
         const u32 base_vtx_loc = DirectIndirectBaseVtxLoc(Read<u32>(binder));
         const u64 draw_fn = image_base + (is_indexed ? GnmDrawIndexIndirect : GnmDrawIndirect);
-        BbGuest::Call<void>(draw_fn, cmdbuf, data_offset, base_vtx_loc, 0u, 0u);
+        BbGuest::CallAbi<void>(draw_fn, cmdbuf, data_offset, base_vtx_loc, 0u, 0u);
     } else {
-        BbGuest::Call<void>(image_base + GnmSetIndexOffset, cmdbuf, base_vertex);
-        BbGuest::Call<void>(image_base + GnmSetNumInstances, cmdbuf, is_instanced ? instances : 1u);
+        BbGuest::CallAbi<void>(image_base + GnmSetIndexOffset, cmdbuf, base_vertex);
+        BbGuest::CallAbi<void>(image_base + GnmSetNumInstances, cmdbuf,
+                               is_instanced ? instances : 1u);
         if (is_indexed) {
-            BbGuest::Call<void>(image_base + GnmDrawIndexOffset, cmdbuf, first_index, count);
+            BbGuest::CallAbi<void>(image_base + GnmDrawIndexOffset, cmdbuf, first_index, count);
         } else {
-            BbGuest::Call<void>(image_base + GnmDrawIndexAuto, cmdbuf, count);
+            BbGuest::CallAbi<void>(image_base + GnmDrawIndexAuto, cmdbuf, count);
         }
     }
-    tl_in_direct_fallback = false;
-    RestoreBypassDirty();
+    tls.in_fallback = false;
+    RestoreBypassDirty(tls.pending);
 
-    BbGuest::Call<void>(image_base + BinderAfterDraw, binder, ctx);
-    BbGuest::Call<void>(image_base + GnmCtxFlush, cmdbuf);
+    BbGuest::CallAbi<void>(image_base + BinderAfterDraw, binder, ctx);
+    BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
 
     if (HasTessOrGs(state) || Read<u64>(state + StateMultiVpPtr) != 0) {
-        tl_direct_shadow.OnModeSwitch();
+        tls.shadow.OnModeSwitch();
     } else {
         DirectDrawState ds{};
         u64 managed_index = 0, managed_index_offset = 0;
@@ -4465,23 +4519,23 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
         }
         // Always mark Index dirty after a fallback draw: the shadow stores index_base with
         // first_index * elem_size added while the fallback GPU register holds only the buffer base.
-        tl_direct_shadow.Commit(ds, All & ~BbRenderBoundaryCore::DirectDirty::Index);
-        tl_direct_shadow.MarkDirty(BbRenderBoundaryCore::DirectDirty::Index);
-        tl_direct_shadow.context = ctx;
-        tl_direct_shadow.ClearContextDirty(ctx);
-        tl_direct_shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin),
-                                    Read<u64>(cmdbuf + CommandPointer));
+        tls.shadow.Commit(ds, All & ~BbRenderBoundaryCore::DirectDirty::Index);
+        tls.shadow.MarkDirty(BbRenderBoundaryCore::DirectDirty::Index);
+        tls.shadow.context = ctx;
+        tls.shadow.ClearContextDirty(ctx);
+        tls.shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin),
+                              Read<u64>(cmdbuf + CommandPointer));
         u64 fb_rt_ptrs[8];
         std::memcpy(fb_rt_ptrs, reinterpret_cast<const void*>(state + RenderTargets),
                     sizeof(fb_rt_ptrs));
         const u64 fb_dt_ptr = Read<u64>(state + DepthTarget);
-        tl_direct_shadow.NoteTargets(fb_rt_ptrs, fb_dt_ptr);
+        tls.shadow.NoteTargets(fb_rt_ptrs, fb_dt_ptr);
         if (direct_rtdt_enabled) {
             DirectRtDtSnapshot rts{};
             ReadDirectRtDtSnapshotFromGuest(state, rts);
             const u64 rtdt_key = BbRenderBoundaryCore::HashDirectRtDt(rts);
-            tl_direct_shadow.rt_dt_key = rtdt_key;
-            tl_direct_shadow.aa_samples = rts.aa_samples;
+            tls.shadow.rt_dt_key = rtdt_key;
+            tls.shadow.aa_samples = rts.aa_samples;
             if (!direct_rt_dt_cache.Has(rtdt_key)) {
                 std::scoped_lock lock{direct_vb_map_mutex};
                 direct_rt_dt_cache.Store(rtdt_key, rts);
@@ -4493,24 +4547,25 @@ inline void RunDirectDrawFallback(u64 ctx, u64 state, Method method, u32 count, 
         u32 vb_stride[32];
         u32 vb_offset[32];
         ReadVertexBuffersFromState(ctx, state, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
-        tl_direct_shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
-        tl_direct_shadow.synced_from_fallback = true;
+        tls.shadow.SaveVertexBuffers(vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
+        tls.shadow.synced_from_fallback = true;
     }
-    ++tl_direct_stats.fallback_draws;
-    if ((++tl_direct_stats.tick & 511u) == 0) {
-        FlushTlDirectStats();
+    ++tls.stats.fallback_draws;
+    if ((++tls.stats.tick & 511u) == 0) {
+        FlushTlDirectStats(tls);
     }
 }
 
 inline void HandleDirectDrawMethod(u64 ctx, u64 state, Method method, u32 count, u32 instances,
                                    u32 first_index, u32 base_vertex, u64 args_buf,
                                    u32 data_offset) {
-    if (direct_mode && TryEmitDirectDraw(ctx, state, method, count, instances, first_index,
+    DirectTls& tls = tl_direct;
+    if (direct_mode && TryEmitDirectDraw(tls, ctx, state, method, count, instances, first_index,
                                          base_vertex, args_buf, data_offset)) {
         return;
     }
-    RunDirectDrawFallback(ctx, state, method, count, instances, first_index, base_vertex, args_buf,
-                          data_offset);
+    RunDirectDrawFallback(tls, ctx, state, method, count, instances, first_index, base_vertex,
+                          args_buf, data_offset);
 }
 
 void __attribute__((sysv_abi)) NativeDraw(u64 ctx, u64 state, u32 count, u32 base_vertex) {

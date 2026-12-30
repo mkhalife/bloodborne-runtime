@@ -179,7 +179,25 @@ public:
     using Result = std::tuple<const Shader::Info*, VideoCore::Backend::ShaderHandle,
                               std::optional<Shader::Gcn::FetchShaderData>, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
-                      const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
+                      const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
+                      Shader::StageSharpCache* out_sharps = nullptr);
+
+    [[nodiscard]] const Shader::StageSharpCache* FindStageSharpCache(
+        const Shader::Info& stage) const noexcept {
+        for (const auto& cache : stage_sharp_caches) {
+            if (cache.stage == &stage) {
+                return &cache;
+            }
+        }
+        return nullptr;
+    }
+
+    void ResetStageSharpCaches() noexcept {
+        for (auto& cache : stage_sharp_caches) {
+            cache.stage = nullptr;
+            cache.image_hashes_valid = false;
+        }
+    }
 
     std::optional<VideoCore::Backend::ShaderHandle> ReplaceShader(
         VideoCore::Backend::ShaderHandle module, std::span<const u32> spv_code);
@@ -257,6 +275,7 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
+    std::array<Shader::StageSharpCache, MaxShaderStages> stage_sharp_caches{}; ///< GPU thread only
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
 

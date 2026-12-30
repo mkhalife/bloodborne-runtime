@@ -73,6 +73,21 @@ struct SamplerSpecialization {
     bool operator==(const SamplerSpecialization&) const = default;
 };
 
+/// Single-threaded scratch cache populated during StageSpecialization::Matches on the winning
+/// permutation so BindResources can reuse already-fetched descriptors without calling GetSharp
+/// a second time. Never touched by draw-preparation workers or stage B recording threads.
+struct StageSharpCache {
+    const Info* stage = nullptr;
+    u32 num_buffers = 0;
+    u32 num_images = 0;
+    u32 num_samplers = 0;
+    std::array<AmdGpu::Buffer, NUM_BUFFERS> buffer_sharps{};
+    std::array<AmdGpu::Image, NUM_IMAGES> image_sharps{};
+    std::array<AmdGpu::Sampler, NUM_SAMPLERS> sampler_sharps{};
+    mutable std::array<u64, NUM_IMAGES> image_hashes{};
+    mutable bool image_hashes_valid = false;
+};
+
 /**
  * Alongside runtime information, this structure also checks bound resources
  * for compatibility. Can be used as a key for storing shader permutations.
@@ -177,6 +192,7 @@ struct StageSpecialization {
 
     static ImageSpecialization MakeImageSpec(const ImageResource& desc, AmdGpu::Image sharp,
                                                const Info& info_) {
+        (void)info_;
         ImageSpecialization spec{};
         spec.type = sharp.GetViewType(desc.is_array);
         spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
@@ -188,7 +204,7 @@ struct StageSpecialization {
             spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
         }
         spec.num_conversion = sharp.GetNumberConversion();
-        spec.num_bindings = desc.NumBindings(info_);
+        spec.num_bindings = desc.NumBindings(sharp);
         return spec;
     }
 
@@ -205,7 +221,12 @@ struct StageSpecialization {
 
     [[nodiscard]] bool Matches(const Info& info_, RuntimeInfo runtime_info_,
                                const Profile& profile_, const Backend::Bindings& start_,
-                               const std::optional<Gcn::FetchShaderData>& fetch_) const {
+                               const std::optional<Gcn::FetchShaderData>& fetch_,
+                               StageSharpCache* out_sharps = nullptr) const {
+        if (out_sharps) {
+            out_sharps->stage = nullptr;
+            out_sharps->image_hashes_valid = false;
+        }
         if (!Valid()) {
             return false;
         }
@@ -257,9 +278,15 @@ struct StageSpecialization {
             samplers.size() != info_.samplers.size()) {
             return false;
         }
+        const bool cache_sharps = out_sharps && info_.buffers.size() <= NUM_BUFFERS &&
+                                  info_.images.size() <= NUM_IMAGES &&
+                                  info_.samplers.size() <= NUM_SAMPLERS;
         for (size_t i = 0; i < info_.buffers.size(); ++i) {
             const auto& desc = info_.buffers[i];
             const auto sharp = desc.GetSharp(info_);
+            if (cache_sharps) {
+                out_sharps->buffer_sharps[i] = sharp;
+            }
             if (sharp) {
                 any_bound = true;
                 if (buffers[i] != MakeBufferSpec(desc, sharp, profile_)) {
@@ -270,6 +297,9 @@ struct StageSpecialization {
         for (size_t i = 0; i < info_.images.size(); ++i) {
             const auto& desc = info_.images[i];
             const auto sharp = desc.GetSharp(info_);
+            if (cache_sharps) {
+                out_sharps->image_sharps[i] = sharp;
+            }
             if (sharp) {
                 any_bound = true;
                 if (images[i] != MakeImageSpec(desc, sharp, info_)) {
@@ -278,6 +308,13 @@ struct StageSpecialization {
             }
         }
         if (!any_bound && bitset.none()) {
+            if (cache_sharps && info_.samplers.empty()) {
+                out_sharps->num_buffers = static_cast<u32>(info_.buffers.size());
+                out_sharps->num_images = static_cast<u32>(info_.images.size());
+                out_sharps->num_samplers = 0u;
+                out_sharps->image_hashes_valid = false;
+                out_sharps->stage = &info_;
+            }
             return true;
         }
         if (start != start_) {
@@ -285,11 +322,21 @@ struct StageSpecialization {
         }
         for (size_t i = 0; i < samplers.size(); ++i) {
             const auto sharp = info_.samplers[i].GetSharp(info_);
+            if (cache_sharps) {
+                out_sharps->sampler_sharps[i] = sharp;
+            }
             const SamplerSpecialization spec = sharp ? MakeSamplerSpec(sharp)
                                                      : SamplerSpecialization{};
             if (samplers[i] != spec) {
                 return false;
             }
+        }
+        if (cache_sharps) {
+            out_sharps->num_buffers = static_cast<u32>(info_.buffers.size());
+            out_sharps->num_images = static_cast<u32>(info_.images.size());
+            out_sharps->num_samplers = static_cast<u32>(info_.samplers.size());
+            out_sharps->image_hashes_valid = false;
+            out_sharps->stage = &info_;
         }
         return true;
     }

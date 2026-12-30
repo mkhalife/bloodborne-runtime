@@ -901,10 +901,99 @@ static _Atomic(uint64_t) *write_watch;
  * in-place post-write watchers do not trigger pre-write invalidations. A guest mprotect may
  * leave bits set until the next invalidation, which costs at most one extra hook call. */
 static _Atomic(uint64_t) *gpu_write_watch;
+/* 2 MiB coarse L1 summary bitmap covering [WATCH_BASE, WATCH_LIMIT): 1 bit per 2 MiB chunk
+ * (64 KiB on macOS, 352 B on iOS). Set with memory_order_release under trap_mutex before any
+ * fine trap/watch bit or mprotect takes effect; cleared only under trap_mutex after verifying
+ * every 4 KiB subpage in the chunk is 0 in both trap_reasons and gpu_write_watch. */
+#define COARSE_SHIFT 21u
+#define COARSE_BASE (WATCH_BASE & ~((UINT64_C(1) << COARSE_SHIFT) - 1u))
+#define COARSE_LIMIT ((WATCH_LIMIT + ((UINT64_C(1) << COARSE_SHIFT) - 1u)) & ~((UINT64_C(1) << COARSE_SHIFT) - 1u))
+#define COARSE_CHUNKS ((COARSE_LIMIT - COARSE_BASE) >> COARSE_SHIFT)
+#define COARSE_WORDS ((COARSE_CHUNKS + 63u) >> 6)
+static _Atomic(uint64_t) prepare_coarse[COARSE_WORDS];
+static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reserved, not committed) */
+static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
+static size_t cached_hpage;
+static size_t host_page_size(void) {
+    size_t p=__atomic_load_n(&cached_hpage,__ATOMIC_RELAXED);
+    if (!p) {
+        long v=sysconf(_SC_PAGESIZE);
+        p=(v>=4096 && (v & (v-1))==0) ? (size_t)v : 4096u;
+        __atomic_store_n(&cached_hpage,p,__ATOMIC_RELAXED);
+    }
+    return p;
+}
+static void prepare_coarse_set_range(uintptr_t start, uintptr_t end) {
+    if (end<=start || start>=WATCH_LIMIT || end<=WATCH_BASE) return;
+    if (start<WATCH_BASE) start=WATCH_BASE;
+    if (end>WATCH_LIMIT) end=WATCH_LIMIT;
+    const uint64_t first=(start-COARSE_BASE)>>COARSE_SHIFT;
+    const uint64_t last=(end-1-COARSE_BASE)>>COARSE_SHIFT;
+    for (uint64_t cw=first>>6; cw<=last>>6; ++cw) {
+        const uint64_t lo=cw==(first>>6) ? (first&63u) : 0u;
+        const uint64_t hi=cw==(last>>6) ? (last&63u) : 63u;
+        const uint64_t mask=(hi==63u ? ~UINT64_C(0) : (UINT64_C(2)<<hi)-1u) & ~((UINT64_C(1)<<lo)-1u);
+        atomic_fetch_or_explicit(&prepare_coarse[cw],mask,memory_order_release);
+    }
+}
+/* Checks whether any 4 KiB subpage in 2 MiB chunk `chunk` has trap_reasons or gpu_write_watch set
+ * (caller must hold trap_mutex). */
+static int prepare_coarse_chunk_has_any(uint64_t chunk) {
+    const uintptr_t c_start=COARSE_BASE+(chunk<<COARSE_SHIFT);
+    const uintptr_t c_end=c_start+(UINT64_C(1)<<COARSE_SHIFT);
+    const uintptr_t lo=c_start<WATCH_BASE ? WATCH_BASE : c_start;
+    const uintptr_t hi=c_end>WATCH_LIMIT ? WATCH_LIMIT : c_end;
+    if (lo>=hi) return 0;
+    const uint8_t *tr=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
+    if (tr) {
+        const uint64_t last=(hi-1)>>12;
+        uint64_t p=lo>>12;
+        while (p<=last) {
+            const uint64_t rem=last-p;
+            if (rem>=7 && (((uintptr_t)&tr[p]) & 7u)==0) {
+                uint64_t w;
+                memcpy(&w,&tr[p],sizeof(w));
+                if (w) return 1;
+                p+=8;
+            } else {
+                if (__atomic_load_n(&tr[p],__ATOMIC_ACQUIRE)) return 1;
+                ++p;
+            }
+        }
+    }
+    const _Atomic(uint64_t) *gw=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
+    if (gw) {
+        const uint64_t first=lo>>12, last=(hi-1)>>12;
+        for (uint64_t word=first>>6; word<=last>>6; ++word) {
+            const uint64_t bit_lo=word==(first>>6) ? (first&63u) : 0u;
+            const uint64_t bit_hi=word==(last>>6) ? (last&63u) : 63u;
+            const uint64_t mask=(bit_hi==63u ? ~UINT64_C(0) : (UINT64_C(2)<<bit_hi)-1u) & ~((UINT64_C(1)<<bit_lo)-1u);
+            if (atomic_load_explicit(&gw[word],memory_order_acquire) & mask) return 1;
+        }
+    }
+    return 0;
+}
+/* Clears coarse bits for any 2 MiB chunk intersecting [start, end) that has no remaining fine
+ * entries in either trap_reasons or gpu_write_watch (caller must hold trap_mutex). */
+static void prepare_coarse_maybe_clear_range(uintptr_t start, uintptr_t end) {
+    if (end<=start || start>=WATCH_LIMIT || end<=WATCH_BASE) return;
+    if (start<WATCH_BASE) start=WATCH_BASE;
+    if (end>WATCH_LIMIT) end=WATCH_LIMIT;
+    const uint64_t first=(start-COARSE_BASE)>>COARSE_SHIFT;
+    const uint64_t last=(end-1-COARSE_BASE)>>COARSE_SHIFT;
+    for (uint64_t c=first; c<=last; ++c) {
+        const uint64_t cw=c>>6, bit=UINT64_C(1)<<(c&63u);
+        if (!(atomic_load_explicit(&prepare_coarse[cw],memory_order_relaxed) & bit)) continue;
+        if (!prepare_coarse_chunk_has_any(c)) {
+            atomic_fetch_and_explicit(&prepare_coarse[cw],~bit,memory_order_release);
+        }
+    }
+}
 static GpuRange hook_cpu_write;
 static _Atomic(uint64_t) *gpu_write_watch_ensure(void) {
     _Atomic(uint64_t) *table=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
     if (table) return table;
+    (void)host_page_size();
     void *bits=mmap(NULL,(WATCH_LIMIT-WATCH_BASE)>>15,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
     if (bits==MAP_FAILED) { perror("bbport: gpu write watch bitmap"); return NULL; }
     _Atomic(uint64_t) *mapped=(_Atomic(uint64_t) *)bits-(WATCH_BASE>>18);
@@ -915,10 +1004,11 @@ static _Atomic(uint64_t) *gpu_write_watch_ensure(void) {
     }
     return mapped;
 }
-static void gpu_write_watch_set(uintptr_t address, uint64_t size, int watch) {
+static void gpu_write_watch_set_locked(uintptr_t address, uint64_t size, int watch) {
     _Atomic(uint64_t) *table=__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE);
     if (!table || !size || address<WATCH_BASE || address>=WATCH_LIMIT) return;
     const uintptr_t end=size>WATCH_LIMIT-address ? WATCH_LIMIT : address+size;
+    if (watch) prepare_coarse_set_range(address,end);
     const uint64_t first=address>>12, last=(end-1)>>12;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
@@ -926,6 +1016,14 @@ static void gpu_write_watch_set(uintptr_t address, uint64_t size, int watch) {
         if (watch) atomic_fetch_or_explicit(&table[word],mask,memory_order_release);
         else atomic_fetch_and_explicit(&table[word],~mask,memory_order_release);
     }
+    if (!watch) prepare_coarse_maybe_clear_range(address,end);
+}
+static void gpu_write_watch_set(uintptr_t address, uint64_t size, int watch) {
+    if (!size || address<WATCH_BASE || address>=WATCH_LIMIT) return;
+    if (!__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&trap_mutex);
+    gpu_write_watch_set_locked(address,size,watch);
+    pthread_mutex_unlock(&trap_mutex);
 }
 void runtime_memory_set_cpu_write_hook(GpuRange hook) {
     if (!write_watch) {
@@ -974,18 +1072,8 @@ void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
 #define TRAP_LIMIT (1ull<<40)
 #endif
 #define TRAP_NO_ACCESS 0xf0u
-static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reserved, not committed) */
-static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
 /* A page's trap level: 0 none, 1 read-only, 2 no access. */
 static int trap_level(uint8_t reasons) { return !reasons ? 0 : (reasons & TRAP_NO_ACCESS) ? 2 : 1; }
-static size_t host_page_size(void) {
-    static size_t cached;
-    if (!cached) {
-        long p=sysconf(_SC_PAGESIZE);
-        cached=(p>=4096 && (p & (p-1))==0) ? (size_t)p : 4096u;
-    }
-    return cached;
-}
 /* Effective trap level for one host page [hp_start, hp_end) (trap_mutex held). */
 static int trap_host_page_level(uintptr_t hp_start, uintptr_t hp_end) {
     const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;
@@ -1011,11 +1099,18 @@ static void trap_apply(uintptr_t a, uintptr_t b, int level) {
 /* No traps or GPU write-watch bits in [start, end) any more: a mapping replaced or gone
  * (runtime lock held). */
 static void trap_forget(uintptr_t start, uintptr_t end) {
-    if (end>start) gpu_write_watch_set(start,end-start,0);
-    if (!trap_reasons || start<TRAP_BASE || start>=TRAP_LIMIT) return;
-    if (end>TRAP_LIMIT) end=TRAP_LIMIT;
+    if (end<=start) return;
+    if (!__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&trap_mutex);
-    memset(trap_reasons+(start>>12),0,((end+4095)>>12)-(start>>12));
+    if (__atomic_load_n(&gpu_write_watch,__ATOMIC_ACQUIRE)) {
+        gpu_write_watch_set_locked(start,end-start,0);
+    }
+    if (trap_reasons && start>=TRAP_BASE && start<TRAP_LIMIT) {
+        const uintptr_t clamped_end=end>TRAP_LIMIT ? TRAP_LIMIT : end;
+        memset(trap_reasons+(start>>12),0,((clamped_end+4095)>>12)-(start>>12));
+        prepare_coarse_maybe_clear_range(start,clamped_end);
+    }
     pthread_mutex_unlock(&trap_mutex);
 }
 /* Pages with traps in [start, end) read-only (or no access) again after the game changed their
@@ -1055,6 +1150,7 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
     const uintptr_t first=address>>12, last=(end-1)>>12;
     read_lock();
     pthread_mutex_lock(&trap_mutex);
+    if (on) prepare_coarse_set_range(hp_first,hp_end);
     /* Update 4 KiB reason bytes and coalesce host-page runs whose effective level changes. */
     uintptr_t run=0; int run_level=0;
     for (uintptr_t hp=hp_first; hp<hp_end; hp+=hpage) {
@@ -1072,6 +1168,7 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
         if (change && !run) { run=hp; run_level=new_level; }
     }
     if (run) trap_apply(run,hp_end,run_level);
+    if (!on) prepare_coarse_maybe_clear_range(hp_first,hp_end);
     pthread_mutex_unlock(&trap_mutex);
     read_unlock();
 }
@@ -1087,6 +1184,19 @@ void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
     const uintptr_t hp_start=address & ~(hpage-1);
     const uintptr_t raw_end=address+size;
     const uintptr_t hp_end=raw_end>WATCH_LIMIT-(hpage-1) ? WATCH_LIMIT : ((raw_end+hpage-1) & ~(hpage-1));
+    const uint64_t c_first=(hp_start-COARSE_BASE)>>COARSE_SHIFT;
+    const uint64_t c_last=(hp_end-1-COARSE_BASE)>>COARSE_SHIFT;
+    int any_coarse=0;
+    for (uint64_t cw=c_first>>6; cw<=c_last>>6; ++cw) {
+        const uint64_t lo=cw==(c_first>>6) ? (c_first&63u) : 0u;
+        const uint64_t hi=cw==(c_last>>6) ? (c_last&63u) : 63u;
+        const uint64_t mask=(hi==63u ? ~UINT64_C(0) : (UINT64_C(2)<<hi)-1u) & ~((UINT64_C(1)<<lo)-1u);
+        if (atomic_load_explicit(&prepare_coarse[cw],memory_order_acquire) & mask) {
+            any_coarse=1;
+            break;
+        }
+    }
+    if (!any_coarse) return;
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
     if (table && hp_end>TRAP_BASE && hp_start<TRAP_LIMIT) {
         const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;

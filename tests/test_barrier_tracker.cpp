@@ -299,6 +299,54 @@ int main() {
         }
     }
 
+    // Dedicated overflow-vector binary-search edge cases (start==0, end==~0ULL, overlap, adjacency).
+    {
+        BarrierTracker tracker;
+        ReferenceTracker ref;
+        const u64 res = 77777;
+        const AddressRange seed[] = {
+            {res, 10, 12},
+            {res, 20, 22},
+            {res, 30, 32},
+            {res, 40, 42},
+            {res, 50, 52}, // spills inline array -> overflow vector
+            {res, ~u64{0} - 10, ~u64{0} - 8},
+            {res, ~u64{0} - 2, ~u64{0} - 2},
+            {res, ~u64{0}, ~u64{0}},
+        };
+        for (const auto& r : seed) {
+            tracker.InsertRange(r, Access::Read);
+            ref.InsertRange(r, Access::Read);
+        }
+        const AddressRange merges[] = {
+            {res, 0, 0},                        // start == 0 disjoint insert before first
+            {res, 1, 9},                        // bridges [0,0] and [10,12] via adjacency on both ends
+            {res, 13, 19},                      // exact adjacency bridge between [0,12] and [20,22]
+            {res, 25, 27},                      // non-overlapping insert in the middle
+            {res, 28, 45},                      // overlaps & bridges [25,27], [30,32], [40,42]
+            {res, ~u64{0} - 1, ~u64{0} - 1},    // exact adjacency bridge at 64-bit max
+            {res, ~u64{0} - 7, ~u64{0}},        // end == ~0ULL overlap/adjacency merge
+        };
+        for (const auto& m : merges) {
+            tracker.InsertRange(m, Access::Read);
+            ref.InsertRange(m, Access::Read);
+        }
+        for (u64 x = 0; x <= 60; ++x) {
+            failures += CheckOp(tracker, ref, {res, x, x}, Access::Read, "overflow-edge-low");
+            failures += CheckOp(tracker, ref, {res, x, x}, Access::Write, "overflow-edge-iso");
+        }
+        for (u64 d = 0; d <= 16; ++d) {
+            const u64 pt = ~u64{0} - d;
+            failures += CheckOp(tracker, ref, {res, pt, pt}, Access::Read, "overflow-edge-high");
+        }
+        // Also test direct insert of [0, ~0ULL] on an overflowed vector.
+        tracker.InsertRange({res, 0, ~u64{0}}, Access::Read);
+        ref.InsertRange({res, 0, ~u64{0}}, Access::Read);
+        failures += CheckOp(tracker, ref, {res, 55, 55}, Access::Read, "overflow-full-span");
+        failures += CheckOp(tracker, ref, {res, ~u64{0} - 12, ~u64{0} - 12}, Access::Read,
+                            "overflow-full-span-high");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d BarrierTracker mismatches\n", failures);
         return 1;

@@ -599,6 +599,64 @@ static void gpu_protect_prepare_cpu_write(void) {
     gpu_prep_unprotect_base=0; gpu_prep_unprotect_len=0;
     runtime_memory_set_cpu_write_hook(NULL);
     assert(release(a,length)==0);
+
+    /* Coarse 2 MiB summary bitmap invariants: multiple subpages in the same 2 MiB chunk. */
+    {
+        const uint64_t unit=host_page<16384 ? 16384 : host_page;
+        const uint64_t clen=unit*2;
+        int64_t ca=-1;
+        void *cx=NULL;
+        assert(alloc(0,pool,clen,2097152,0,&ca)==0 && map(&cx,clen,3,0,ca,2097152)==0);
+        const uintptr_t cp0=(uintptr_t)cx, cp1=cp0+unit;
+        gpu_prep_calls=0;
+        gpu_prep_unprotect_base=0; gpu_prep_unprotect_len=0;
+        gpu_prep_untrap_addr=0; gpu_prep_untrap_reason=0;
+        runtime_memory_set_cpu_write_hook(gpu_prep_hook);
+
+        /* Two trapped pages in same 2 MiB chunk: clearing cp0 keeps coarse bit set for cp1. */
+        runtime_memory_trap(cp0,unit,1,1);
+        runtime_memory_trap(cp1,unit,1,1);
+        runtime_memory_trap(cp0,unit,1,0);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp0,64);
+        assert(gpu_prep_calls==0);
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==1);
+        runtime_memory_trap(cp1,unit,1,0);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp0,64);
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==0);
+
+        /* Mixed trap (cp0) + gpu_protect (cp1) in same 2 MiB chunk. */
+        runtime_memory_trap(cp0,unit,2,1);
+        runtime_memory_gpu_protect(cp1,unit,1,0);
+        runtime_memory_trap(cp0,unit,2,0);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==1);
+        runtime_memory_gpu_protect(cp1,unit,1,1);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp0,64);
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==0);
+
+        /* Unmapping cp0 while cp1 stays watched must keep coarse bit set for cp1. */
+        runtime_memory_gpu_protect(cp0,unit,1,0);
+        runtime_memory_trap(cp1,unit,1,1);
+        assert(unmap((void *)cp0,unit)==0);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==1);
+        runtime_memory_trap(cp1,unit,1,0);
+        gpu_prep_calls=0;
+        runtime_memory_prepare_cpu_write(cp1,64);
+        assert(gpu_prep_calls==0);
+        assert(unmap((void *)cp1,unit)==0);
+
+        runtime_memory_set_cpu_write_hook(NULL);
+        assert(release(ca,clen)==0);
+    }
     puts("PASS: gpu_protect watch bitmap triggers hook before host libc copies");
 }
 static void memory_primitives(void) {
