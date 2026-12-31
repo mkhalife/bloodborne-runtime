@@ -1706,21 +1706,21 @@ int main() {
         assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 1u, 1u << 5)); // dt_5c != 0
         assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 0u, 0u));      // tile_surface_en == 0
 
-        // DirectRtDtHasPendingResolve: OM::reset flags (om[0x147]=0x1c, om[0x188]=0xffc) must NOT
-        // reject; only real fast-clear-elim, HTILE decompress, and override bits 0..1 reject.
+        // DirectRtDtHasPendingResolve: active color/depth clear bits, override bits 0..1, and
+        // override mismatch in bits 2..4 must force OM::apply fallback. Inactive RT bits and
+        // matching override bits 2..4 do not.
         assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0xfe0u, 0u, 0u));
         assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 0xff0u, 0u, 0u));
-        assert(!DirectRtDtHasPendingResolve(false, false, 0xffu, 0xffcu, 0x00u, 0x1cu));
-        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 1u << 4, 0u, 0u));
-        assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 2, 0u, 0u));
-        assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 3, 0u, 0u));
-        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0u));
         assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0x04u));
         assert(DirectRtDtHasPendingResolve(true, false, 0x01u, 0u, 0u, 0u));
         assert(DirectRtDtHasPendingResolve(false, true, 0x01u, 0u, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 1u << 4, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 2, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 3, 0u, 0u));
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0u));
         assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x01u, 0u)); // override 0xff bit 0
         assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0u, 0x02u)); // override 0x147 bit 1
-        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0xffcu, 0x02u, 0x1cu));
+        assert(DirectRtDtHasPendingResolve(false, false, 0xffu, 0xffcu, 0x00u, 0x1cu));
 
         DirectStateCache<DirectRtDtSnapshot, 16> rtdt_cache;
         const std::uint64_t rtdt_key = HashDirectRtDt(rts);

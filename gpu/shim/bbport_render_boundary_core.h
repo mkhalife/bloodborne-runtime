@@ -1539,20 +1539,18 @@ inline bool DepthTargetNeedsHtileDecompress(std::uint8_t meta_3b, std::uint8_t m
 /// Fast-clear / resolve check derived from CG::OutputMergerState::apply (0x26d2230):
 /// - any changed old ColorTarget needing fast-clear eliminate (0x26b5a70)
 /// - changed old DepthTarget needing HTILE decompress (0x26b6810)
-/// - OM+0xff / OM+0x147 override bits 0..1.
-/// OM+0x188 pending clear-word bits (consumed by OM::apply 0x26d1f80/0x26d2bba) and OM+0xff/0x147
-/// bits 2..4 are intentionally excluded: real resolves are guarded by any_rt_fast_clear_elim and
-/// dt_htile_decompress, while depth_clear/stencil_clear propagate via DirectDrawState.
+/// - OM+0x188 pending clear-word bits for active color/depth targets
+/// - OM+0xff / OM+0x147 override bits 0..1 or mismatch in bits 2..4.
 inline bool DirectRtDtHasPendingResolve(bool any_rt_fast_clear_elim,
                                         bool dt_htile_decompress,
                                         std::uint8_t active_rt_mask,
                                         std::uint32_t om_flags_188 = 0u,
                                         std::uint8_t om_override_ff = 0u,
                                         std::uint8_t om_override_147 = 0u) {
-    (void)active_rt_mask;
-    (void)om_flags_188;
+    const std::uint32_t clear_mask = (static_cast<std::uint32_t>(active_rt_mask) << 4) | 0x0cu;
     return any_rt_fast_clear_elim || dt_htile_decompress ||
-           ((om_override_ff | om_override_147) & 0x03u) != 0u;
+           (om_flags_188 & clear_mask) != 0u || (om_override_ff & 0x03u) != 0u ||
+           (om_override_147 & 0x03u) != 0u || ((om_override_ff ^ om_override_147) & 0x1cu) != 0u;
 }
 
 inline std::uint8_t ComputeDirectRtDtSamples(const DirectRtDtSnapshot& s) {

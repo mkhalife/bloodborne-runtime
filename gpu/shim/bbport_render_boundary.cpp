@@ -4554,9 +4554,7 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
     BbGuest::CallAbi<void>(image_base + BinderAfterDraw, binder, ctx);
     BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
 
-    const bool multi_vp = Read<u64>(state + StateMultiVpPtr) != 0;
-    const bool tess_or_gs = HasTessOrGs(state);
-    if (multi_vp) {
+    if (HasTessOrGs(state) || Read<u64>(state + StateMultiVpPtr) != 0) {
         tls.shadow.OnModeSwitch();
     } else {
         DirectDrawState ds{};
@@ -4566,7 +4564,7 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
         ReadDirectDrawStateFromGuest(state, method, count, instances, first_index, base_vertex,
                                      ind_addr, data_offset, ind_loc, ds, managed_index,
                                      managed_index_offset);
-        if (!tess_or_gs && ds.vs_code) {
+        if (ds.vs_code) {
             ComputeDirectStateKeys(state, ds.vs_code, ds.ps_code,
                                    ds.prog_key, ds.rast_key, ds.blend_key, ds.ds_key);
             if (!direct_vb_map_cache.Has(ds.prog_key)) {
@@ -4587,9 +4585,6 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
         ds.flags |= DirectDrawFlagHasClear;
         tls.shadow.Commit(ds, All & ~BbRenderBoundaryCore::DirectDirty::Index);
         tls.shadow.MarkDirty(BbRenderBoundaryCore::DirectDirty::Index);
-        if (tess_or_gs) {
-            tls.shadow.MarkDirty(All);
-        }
         tls.shadow.context = ctx;
         tls.shadow.ClearContextDirty(ctx);
         tls.shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin),
