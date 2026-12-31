@@ -23,8 +23,14 @@
  *   0x071ac50 (0x10e B,  270 B): "TtSolve Stretch Links" (NEON distance constraint solver)
  *   0x0446a00 (0x02f B,   47 B): hkString::memClear16 (16-byte truncated memset zero)
  *   0x24c5c40 (0x0d8 B,  216 B): hkStringMap::getWithDefault (signed-byte *31 hash + linear probe)
+ *   0x11ff110 (0x062 B,   98 B): Havok 16-bit quantized AABB midpoint min/max reduction (NEON)
+ *   0x11ff0c0 (0x043 B,   67 B): Havok 16-bit quantized AABB min/max reduction (NEON)
+ *   0x2b84930 (0x118 B,  280 B): hk1AxisSweep::collide (self-list SAP, pure integer)
+ *   0x2b840e0 (0x223 B,  547 B): hk1AxisSweep::collide (two-list SAP, pure integer)
+ *   0x24c7fe0 (0x047 B,   71 B): hk::PointerMap::find (Fibonacci linear-probe hash)
+ *   0x0448e80 (0x162 B,  354 B): hk::Quaternion::setAxisAngle (exact minimax polynomial, NEON)
  *
- * All twenty-three are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * All twenty-nine are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
  * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
  * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
  * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
@@ -136,6 +142,24 @@ enum {
     STRING_MAP_GET_OFFSET = 0x24c5c40u,
     STRING_MAP_GET_SIZE = 0x0d8u,
 
+    AABB_U16_MID_OFFSET = 0x11ff110u,
+    AABB_U16_MID_SIZE = 0x062u,
+
+    AABB_S16_MINMAX_OFFSET = 0x11ff0c0u,
+    AABB_S16_MINMAX_SIZE = 0x043u,
+
+    AXIS_SWEEP_SELF_OFFSET = 0x2b84930u,
+    AXIS_SWEEP_SELF_SIZE = 0x118u,
+
+    AXIS_SWEEP_TWO_OFFSET = 0x2b840e0u,
+    AXIS_SWEEP_TWO_SIZE = 0x223u,
+
+    POINTER_MAP_FIND_OFFSET = 0x24c7fe0u,
+    POINTER_MAP_FIND_SIZE = 0x047u,
+
+    QUAT_SET_AXIS_ANGLE_OFFSET = 0x0448e80u,
+    QUAT_SET_AXIS_ANGLE_SIZE = 0x162u,
+
     /* BSS clamp upper bound for normal distance in 0x0772ea0. */
     SOLVE_TRI_MAX_DIST_SLOT = 0x54435b0u,
 
@@ -201,6 +225,12 @@ static const uint64_t SOLVE_STRETCH_LINKS_FNV1A_RAW = 0xdb864b129bf508c9ull;
 static const uint64_t SOLVE_STRETCH_LINKS_FNV1A_PATCHED = 0x7848347f81ea4ddeull;
 static const uint64_t MEM_CLEAR16_FNV1A = 0x7f90502495bcf28cull;
 static const uint64_t STRING_MAP_GET_FNV1A = 0x6a731c621ff2e5a2ull;
+static const uint64_t AABB_U16_MID_FNV1A = 0x7f62ae83dab3a836ull;
+static const uint64_t AABB_S16_MINMAX_FNV1A = 0xca3d8bf5ae4bac17ull;
+static const uint64_t AXIS_SWEEP_SELF_FNV1A = 0xf334e2154b6fa58bull;
+static const uint64_t AXIS_SWEEP_TWO_FNV1A = 0x88afab97af34421aull;
+static const uint64_t POINTER_MAP_FIND_FNV1A = 0xc7a57151f3d08329ull;
+static const uint64_t QUAT_SET_AXIS_ANGLE_FNV1A = 0x4c5e6a7cfa9a8d5dull;
 
 static uint64_t g_image_base = 0;
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
@@ -2717,6 +2747,425 @@ static void native_string_map_get_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+/* 0x11ff110: Havok 16-bit quantized AABB midpoint min/max reduction.
+ * Uses unsigned saturating add + logical shift right 1 for midpoints, then signed 16-bit
+ * min/max (matching vpaddusw + vpsrlw + vpminsw/vpmaxsw). Preserves count < 2 path. */
+static void aabb_u16_mid_minmax_core(uint8_t *out, const uint8_t *aabbs, int32_t count) {
+#if BB_HAVOK_NEON
+    uint16x4_t lo, hi;
+    memcpy(&lo, aabbs, sizeof(lo));
+    memcpy(&hi, aabbs + 8, sizeof(hi));
+    const uint16x4_t mid0 = vshr_n_u16(vqadd_u16(lo, hi), 1);
+    int16x4_t mn = vreinterpret_s16_u16(mid0);
+    int16x4_t mx = mn;
+    if (count >= 2) {
+        for (int32_t i = 1; i < count; ++i) {
+            const uint8_t *p = aabbs + (size_t)i * 16u;
+            uint16x4_t a, b;
+            memcpy(&a, p, sizeof(a));
+            memcpy(&b, p + 8, sizeof(b));
+            const uint16x4_t m = vshr_n_u16(vqadd_u16(a, b), 1);
+            const int16x4_t ms = vreinterpret_s16_u16(m);
+            mn = vmin_s16(mn, ms);
+            mx = vmax_s16(mx, ms);
+        }
+    }
+    memcpy(out, &mn, sizeof(mn));
+    memcpy(out + 8, &mx, sizeof(mx));
+#else
+    int16_t mn[4], mx[4];
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t s = (uint32_t)load_u16(aabbs + k * 2) + (uint32_t)load_u16(aabbs + 8 + k * 2);
+        const int16_t m = (int16_t)((uint16_t)((s > 0xffffu ? 0xffffu : s) >> 1));
+        mn[k] = m;
+        mx[k] = m;
+    }
+    if (count >= 2) {
+        for (int32_t i = 1; i < count; ++i) {
+            const uint8_t *p = aabbs + (size_t)i * 16u;
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t s = (uint32_t)load_u16(p + k * 2) + (uint32_t)load_u16(p + 8 + k * 2);
+                const int16_t m = (int16_t)((uint16_t)((s > 0xffffu ? 0xffffu : s) >> 1));
+                if (m < mn[k]) mn[k] = m;
+                if (m > mx[k]) mx[k] = m;
+            }
+        }
+    }
+    memcpy(out, mn, sizeof(mn));
+    memcpy(out + 8, mx, sizeof(mx));
+#endif
+}
+
+static ABI void native_aabb_u16_mid_minmax(void *out, const void *aabbs, int32_t count) {
+    aabb_u16_mid_minmax_core((uint8_t *)out, (const uint8_t *)aabbs, count);
+}
+
+static void native_aabb_u16_mid_minmax_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    aabb_u16_mid_minmax_core((uint8_t *)(uintptr_t)regs->r[7],
+                             (const uint8_t *)(uintptr_t)regs->r[6],
+                             (int32_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x11ff0c0: Havok 16-bit quantized AABB min/max reduction.
+ * Stores mx[0..7] to out[0..15] then overwrites out[0..7] with mn[0..3]
+ * (matching vmovdqa [rdi], xmm0; vmovq [rdi], xmm1). Preserves count < 2 path. */
+static void aabb_s16_minmax_core(uint8_t *out, const uint8_t *aabbs, int32_t count) {
+#if BB_HAVOK_NEON
+    int16x8_t v0;
+    memcpy(&v0, aabbs, sizeof(v0));
+    int16x8_t mn = v0;
+    int16x8_t mx = v0;
+    if (count >= 2) {
+        for (int32_t i = 1; i < count; ++i) {
+            int16x8_t v;
+            memcpy(&v, aabbs + (size_t)i * 16u, sizeof(v));
+            mn = vminq_s16(mn, v);
+            mx = vmaxq_s16(mx, v);
+        }
+    }
+    memcpy(out, &mx, sizeof(mx));
+    memcpy(out, &mn, 8);
+#else
+    int16_t mn[8], mx[8];
+    for (int k = 0; k < 8; ++k) {
+        mn[k] = mx[k] = load_i16(aabbs + k * 2);
+    }
+    if (count >= 2) {
+        for (int32_t i = 1; i < count; ++i) {
+            const uint8_t *p = aabbs + (size_t)i * 16u;
+            for (int k = 0; k < 8; ++k) {
+                const int16_t v = load_i16(p + k * 2);
+                if (v < mn[k]) mn[k] = v;
+                if (v > mx[k]) mx[k] = v;
+            }
+        }
+    }
+    memcpy(out, mn, 8);
+    memcpy(out + 8, mx + 4, 8);
+#endif
+}
+
+static ABI void native_aabb_s16_minmax(void *out, const void *aabbs, int32_t count) {
+    aabb_s16_minmax_core((uint8_t *)out, (const uint8_t *)aabbs, count);
+}
+
+static void native_aabb_s16_minmax_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    aabb_s16_minmax_core((uint8_t *)(uintptr_t)regs->r[7],
+                         (const uint8_t *)(uintptr_t)regs->r[6],
+                         (int32_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static inline uint32_t hk_sap_pack_key(const uint8_t *elem) {
+    return (uint32_t)load_u16(elem + 0x06u) | ((uint32_t)load_u16(elem + 0x0eu) << 16);
+}
+
+/* 0x2b84930: hk1AxisSweep::collide (self-list SAP, pure 32-bit integer borrow-bit test). */
+static uint64_t axis_sweep_self_core(const uint8_t *elems, int32_t count,
+                                     uint8_t *pairs_out, int32_t max_pairs,
+                                     uint32_t *overflow_out) {
+    uint8_t *out = pairs_out;
+    uint8_t *const end = pairs_out + ((int64_t)max_pairs * 8);
+    *overflow_out = 0u;
+
+    const uint8_t *cur = elems;
+    while (--count > 0) {
+        const uint16_t max_x = load_u16(cur + 0x08u);
+        const uint8_t *a0 = cur;
+        cur += 0x10u;
+        if (load_u16(cur + 0x00u) > max_x) continue;
+
+        const uint32_t a_min_yz = load_u32(a0 + 0x02u);
+        const uint32_t a_max_yz = load_u32(a0 + 0x0au);
+        const uint8_t *j = cur;
+        for (;;) {
+            const uint8_t *j0 = j;
+            const uint8_t *j1 = j + 0x10u;
+            const uint32_t m0 = (a_max_yz - load_u32(j0 + 0x02u)) |
+                                (load_u32(j0 + 0x0au) - a_min_yz);
+            const uint32_t m1 = ((a_max_yz - load_u32(j1 + 0x02u)) |
+                                 (load_u32(j1 + 0x0au) - a_min_yz)) & 0x80008000u;
+            if ((m0 & m1) == 0u) {
+                if ((m0 & 0x80008000u) == 0u) {
+                    if (out < end) {
+                        store_u32(out + 0x00u, hk_sap_pack_key(a0));
+                        store_u32(out + 0x04u, hk_sap_pack_key(j0));
+                        out += 8;
+                    } else {
+                        ++(*overflow_out);
+                    }
+                }
+                if (m1 == 0u && load_u16(j1 + 0x00u) <= max_x) {
+                    if (out < end) {
+                        store_u32(out + 0x00u, hk_sap_pack_key(a0));
+                        store_u32(out + 0x04u, hk_sap_pack_key(j1));
+                        out += 8;
+                    } else {
+                        ++(*overflow_out);
+                    }
+                }
+            }
+            j += 0x20u;
+            if (load_u16(j + 0x00u) > max_x) break;
+        }
+    }
+    return (uint64_t)(out - pairs_out) >> 3;
+}
+
+static ABI uint64_t native_axis_sweep_self(const void *elems, int32_t count,
+                                           void *pairs_out, int32_t max_pairs,
+                                           uint32_t *overflow_out) {
+    return axis_sweep_self_core((const uint8_t *)elems, count, (uint8_t *)pairs_out,
+                                max_pairs, overflow_out);
+}
+
+static void native_axis_sweep_self_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = axis_sweep_self_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                      (int32_t)regs->r[6],
+                                      (uint8_t *)(uintptr_t)regs->r[2],
+                                      (int32_t)regs->r[1],
+                                      (uint32_t *)(uintptr_t)regs->r[8]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x2b840e0: hk1AxisSweep::collide (two-list SAP, pure 32-bit integer borrow-bit test). */
+static uint64_t axis_sweep_two_core(const uint8_t *list_a, int32_t count_a,
+                                    const uint8_t *list_b, int32_t count_b,
+                                    uint8_t *pairs_out, int32_t max_pairs,
+                                    uint32_t *overflow_out) {
+    uint8_t *out = pairs_out;
+    uint8_t *const end = pairs_out + ((int64_t)max_pairs * 8);
+    *overflow_out = 0u;
+
+    for (;;) {
+        const uint16_t b_min_x = load_u16(list_b + 0x00u);
+        const uint16_t a_min_x = load_u16(list_a + 0x00u);
+        if (b_min_x >= a_min_x) {
+            const uint16_t max_x = load_u16(list_a + 0x08u);
+            if (b_min_x <= max_x) {
+                const uint32_t a_min_yz = load_u32(list_a + 0x02u);
+                const uint32_t a_max_yz = load_u32(list_a + 0x0au);
+                const uint8_t *j = list_b;
+                for (;;) {
+                    const uint8_t *j0 = j;
+                    const uint8_t *j1 = j + 0x10u;
+                    const uint32_t m0 = (a_max_yz - load_u32(j0 + 0x02u)) |
+                                        (load_u32(j0 + 0x0au) - a_min_yz);
+                    const uint32_t m1 = ((a_max_yz - load_u32(j1 + 0x02u)) |
+                                         (load_u32(j1 + 0x0au) - a_min_yz)) & 0x80008000u;
+                    if ((m0 & m1) == 0u) {
+                        if ((m0 & 0x80008000u) == 0u) {
+                            if (out < end) {
+                                store_u32(out + 0x00u, hk_sap_pack_key(list_a));
+                                store_u32(out + 0x04u, hk_sap_pack_key(j0));
+                                out += 8;
+                            } else {
+                                ++(*overflow_out);
+                            }
+                        }
+                        if (m1 == 0u && load_u16(j1 + 0x00u) <= max_x) {
+                            if (out < end) {
+                                store_u32(out + 0x00u, hk_sap_pack_key(list_a));
+                                store_u32(out + 0x04u, hk_sap_pack_key(j1));
+                                out += 8;
+                            } else {
+                                ++(*overflow_out);
+                            }
+                        }
+                    }
+                    j += 0x20u;
+                    if (load_u16(j + 0x00u) > max_x) break;
+                }
+            }
+            list_a += 0x10u;
+            if (count_a <= 1) break;
+            --count_a;
+        } else {
+            const uint16_t max_x = load_u16(list_b + 0x08u);
+            if (a_min_x <= max_x) {
+                const uint32_t b_min_yz = load_u32(list_b + 0x02u);
+                const uint32_t b_max_yz = load_u32(list_b + 0x0au);
+                const uint8_t *j = list_a;
+                for (;;) {
+                    const uint8_t *j0 = j;
+                    const uint8_t *j1 = j + 0x10u;
+                    const uint32_t m0 = (b_max_yz - load_u32(j0 + 0x02u)) |
+                                        (load_u32(j0 + 0x0au) - b_min_yz);
+                    const uint32_t m1 = ((b_max_yz - load_u32(j1 + 0x02u)) |
+                                         (load_u32(j1 + 0x0au) - b_min_yz)) & 0x80008000u;
+                    if ((m0 & m1) == 0u) {
+                        if ((m0 & 0x80008000u) == 0u) {
+                            if (out < end) {
+                                store_u32(out + 0x00u, hk_sap_pack_key(j0));
+                                store_u32(out + 0x04u, hk_sap_pack_key(list_b));
+                                out += 8;
+                            } else {
+                                ++(*overflow_out);
+                            }
+                        }
+                        if (m1 == 0u && load_u16(j1 + 0x00u) <= max_x) {
+                            if (out < end) {
+                                store_u32(out + 0x00u, hk_sap_pack_key(j1));
+                                store_u32(out + 0x04u, hk_sap_pack_key(list_b));
+                                out += 8;
+                            } else {
+                                ++(*overflow_out);
+                            }
+                        }
+                    }
+                    j += 0x20u;
+                    if (load_u16(j + 0x00u) > max_x) break;
+                }
+            }
+            list_b += 0x10u;
+            if (count_b < 2) break;
+            --count_b;
+        }
+    }
+    return (uint64_t)(out - pairs_out) >> 3;
+}
+
+static ABI uint64_t native_axis_sweep_two(const void *list_a, int32_t count_a,
+                                          const void *list_b, int32_t count_b,
+                                          void *pairs_out, int32_t max_pairs,
+                                          uint32_t *overflow_out) {
+    return axis_sweep_two_core((const uint8_t *)list_a, count_a,
+                               (const uint8_t *)list_b, count_b,
+                               (uint8_t *)pairs_out, max_pairs, overflow_out);
+}
+
+static void native_axis_sweep_two_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    /* Read 7th stack argument BEFORE popping return address. */
+    uint32_t *overflow_out = (uint32_t *)(uintptr_t)load_u64(
+        (const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
+    regs->r[0] = axis_sweep_two_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                     (int32_t)regs->r[6],
+                                     (const uint8_t *)(uintptr_t)regs->r[2],
+                                     (int32_t)regs->r[1],
+                                     (uint8_t *)(uintptr_t)regs->r[8],
+                                     (int32_t)regs->r[9],
+                                     overflow_out);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x24c7fe0: hk::PointerMap::find (Fibonacci linear-probe hash table). */
+static uint64_t pointer_map_find_core(const uint8_t *self, uint64_t key, uint64_t default_val) {
+    const int32_t mask_s = load_i32(self + 0x0cu);
+    if (mask_s <= 0) return default_val;
+    const uint32_t mask = (uint32_t)mask_s;
+    const uint8_t *table = (const uint8_t *)(uintptr_t)load_u64(self + 0x00u);
+    uint32_t idx = ((uint32_t)(key >> 4) * 0x9e3779b1u) & mask;
+    for (;;) {
+        const uint8_t *slot = table + ((uint64_t)idx << 4);
+        const uint64_t k = load_u64(slot + 0x00u);
+        if (k == UINT64_MAX) return default_val;
+        if (k == key) return load_u64(slot + 0x08u);
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static ABI uint64_t native_pointer_map_find(const void *self, uint64_t key, uint64_t default_val) {
+    return pointer_map_find_core((const uint8_t *)self, key, default_val);
+}
+
+static void native_pointer_map_find_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = pointer_map_find_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                       regs->r[6], regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x0448e80: hk::Quaternion::setAxisAngle (exact Cody-Waite + minimax poly constants from
+ * eboot .rodata 0x2bd5de0..0x2bd5f00 and 0x2bd5370 for 0-ULP determinism). */
+static void quat_set_axis_angle_core(uint8_t *out, const uint8_t *axis, float angle) {
+    const float half = angle * 0.5f;
+    const uint32_t half_bits = hk_f32_bits(half);
+    const uint32_t sign_sin0 = half_bits & 0x80000000u;
+    const float ax = hk_bits_f32(half_bits & 0x7fffffffu);
+
+    const float inv_pi4 = hk_bits_f32(0x3fa2f983u); /* 4 / pi */
+    const int32_t emm2 = hk_x86_cvttss2si32(ax * inv_pi4);
+    const uint32_t j_u = ((uint32_t)emm2 + 1u) & ~1u;
+    const float fj = (float)(int32_t)j_u;
+
+    const uint32_t cos_flip = ((~(j_u - 2u)) & 4u) << 29;
+    const uint32_t sin_flip = (j_u & 4u) << 29;
+    const uint32_t sign_sin = sign_sin0 ^ sin_flip;
+
+    const float dp1 = hk_bits_f32(0xbf490000u);
+    const float dp2 = hk_bits_f32(0xb97da000u);
+    const float dp3 = hk_bits_f32(0xb3222169u);
+    const float xr = ((ax + fj * dp1) + fj * dp2) + fj * dp3;
+    const float z = xr * xr;
+
+    const float c0 = hk_bits_f32(0x37ccf5ceu);
+    const float c1 = hk_bits_f32(0xbab6061au);
+    const float c2 = hk_bits_f32(0x3d2aaaa5u);
+    const float s0 = hk_bits_f32(0xb94ca1f9u);
+    const float s1 = hk_bits_f32(0x3c08839eu);
+    const float s2 = hk_bits_f32(0xbe2aaaa3u);
+
+    const float c_poly = (((z * c0) + c1) * z) + c2;
+    const float cos_val = 1.0f + (((z * z) * c_poly) - (z * 0.5f));
+    const float s_poly = (((z * s0) + s1) * z) + s2;
+    const float sin_val = xr + (xr * (z * s_poly));
+
+    const uint32_t pick_sin = ((j_u & 2u) == 0u) ? 0xffffffffu : 0u;
+    const uint32_t s_bits = hk_f32_bits(sin_val);
+    const uint32_t c_bits = hk_f32_bits(cos_val);
+
+    /* Exact match of 0x448fa8..0x448fbe:
+     *   xmm3 = sin - (pick ? sin : 0)
+     *   xmm4 = cos - (pick ? 0 : cos)
+     *   sin_sel = pick ? sin : cos
+     *   cos_sel = xmm4 + xmm3 */
+    const float t3 = sin_val - hk_bits_f32(pick_sin & s_bits);
+    const float t4 = cos_val - hk_bits_f32((~pick_sin) & c_bits);
+    const float sin_sel = pick_sin ? sin_val : cos_val;
+    const float cos_sel = t4 + t3;
+
+    /* SSE vminps(x, 1.0f): returns 1.0f on NaN or x >= 1.0f. */
+    const float sin_clamped = (sin_sel < 1.0f) ? sin_sel : 1.0f;
+    const float cos_clamped = (cos_sel < 1.0f) ? cos_sel : 1.0f;
+
+    const float s_signed = hk_bits_f32(hk_f32_bits(sin_clamped) ^ sign_sin);
+    const float c_signed = hk_bits_f32(hk_f32_bits(cos_clamped) ^ cos_flip);
+
+#if BB_HAVOK_NEON
+    const float32x4_t v_axis = load_f32x4(axis);
+    const float32x4_t v_xyz = vmulq_f32(vdupq_n_f32(s_signed), v_axis);
+    store_f32x4(out, vsetq_lane_f32(c_signed, v_xyz, 3));
+#else
+    store_f32(out + 0x00u, s_signed * load_f32(axis + 0x00u));
+    store_f32(out + 0x04u, s_signed * load_f32(axis + 0x04u));
+    store_f32(out + 0x08u, s_signed * load_f32(axis + 0x08u));
+    store_f32(out + 0x0cu, c_signed);
+#endif
+}
+
+static ABI void native_quat_set_axis_angle(void *out, const void *axis, float angle) {
+    quat_set_axis_angle_core((uint8_t *)out, (const uint8_t *)axis, angle);
+}
+
+static void native_quat_set_axis_angle_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    quat_set_axis_angle_core((uint8_t *)(uintptr_t)regs->r[7],
+                             (const uint8_t *)(uintptr_t)regs->r[6],
+                             cpu_read_xmm0_f32(cpu));
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -2841,6 +3290,30 @@ void runtime_havok_native_load(uint64_t image_base) {
                                STRING_MAP_GET_FNV1A, STRING_MAP_GET_FNV1A,
                                (const void *)native_string_map_get,
                                native_string_map_get_rc);
+    const int am = install_one(image_base, AABB_U16_MID_OFFSET, AABB_U16_MID_SIZE,
+                               AABB_U16_MID_FNV1A, AABB_U16_MID_FNV1A,
+                               (const void *)native_aabb_u16_mid_minmax,
+                               native_aabb_u16_mid_minmax_rc);
+    const int amm = install_one(image_base, AABB_S16_MINMAX_OFFSET, AABB_S16_MINMAX_SIZE,
+                                AABB_S16_MINMAX_FNV1A, AABB_S16_MINMAX_FNV1A,
+                                (const void *)native_aabb_s16_minmax,
+                                native_aabb_s16_minmax_rc);
+    const int ass = install_one(image_base, AXIS_SWEEP_SELF_OFFSET, AXIS_SWEEP_SELF_SIZE,
+                                AXIS_SWEEP_SELF_FNV1A, AXIS_SWEEP_SELF_FNV1A,
+                                (const void *)native_axis_sweep_self,
+                                native_axis_sweep_self_rc);
+    const int ast = install_one(image_base, AXIS_SWEEP_TWO_OFFSET, AXIS_SWEEP_TWO_SIZE,
+                                AXIS_SWEEP_TWO_FNV1A, AXIS_SWEEP_TWO_FNV1A,
+                                (const void *)native_axis_sweep_two,
+                                native_axis_sweep_two_rc);
+    const int pmf = install_one(image_base, POINTER_MAP_FIND_OFFSET, POINTER_MAP_FIND_SIZE,
+                                POINTER_MAP_FIND_FNV1A, POINTER_MAP_FIND_FNV1A,
+                                (const void *)native_pointer_map_find,
+                                native_pointer_map_find_rc);
+    const int qaa = install_one(image_base, QUAT_SET_AXIS_ANGLE_OFFSET, QUAT_SET_AXIS_ANGLE_SIZE,
+                                QUAT_SET_AXIS_ANGLE_FNV1A, QUAT_SET_AXIS_ANGLE_FNV1A,
+                                (const void *)native_quat_set_axis_angle,
+                                native_quat_set_axis_angle_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -2864,17 +3337,25 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!ssl) printf("Havok native: unexpected solveStretchLinks (0x71ac50), left to the game\n");
     if (!mc) printf("Havok native: unexpected memClear16 (0x446a00), left to the game\n");
     if (!sm) printf("Havok native: unexpected stringMapGet (0x24c5c40), left to the game\n");
+    if (!am) printf("Havok native: unexpected aabbU16MidMinMax (0x11ff110), left to the game\n");
+    if (!amm) printf("Havok native: unexpected aabbS16MinMax (0x11ff0c0), left to the game\n");
+    if (!ass) printf("Havok native: unexpected axisSweepSelf (0x2b84930), left to the game\n");
+    if (!ast) printf("Havok native: unexpected axisSweepTwo (0x2b840e0), left to the game\n");
+    if (!pmf) printf("Havok native: unexpected pointerMapFind (0x24c7fe0), left to the game\n");
+    if (!qaa) printf("Havok native: unexpected quatSetAxisAngle (0x448e80), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
-                      rq + m3 + m4 + oc + ic + ti + ssl + mc + sm;
+                      rq + m3 + m4 + oc + ic + ti + ssl + mc + sm +
+                      am + amm + ass + ast + pmf + qaa;
     if (total > 0) {
-        printf("Havok native: %d of 23 kernels enabled "
+        printf("Havok native: %d of 29 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
                "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d, "
-               "stretchLinks=%d, memClear16=%d, strMapGet=%d)\n",
+               "stretchLinks=%d, memClear16=%d, strMapGet=%d, aabbMid=%d, aabbMinMax=%d, "
+               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
-               rq, m3, m4, oc, ic, ti, ssl, mc, sm);
+               rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa);
     }
 }
 
@@ -2883,7 +3364,7 @@ void runtime_havok_native_set_test_solver_max_dist(const float *ptr) {
     g_test_solver_max_dist_ptr = ptr;
 }
 
-/* Test-only accessors for the 18 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the 24 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -2893,7 +3374,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[18] = {
+    const struct Entry entries[24] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -2930,8 +3411,20 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_mem_clear16, native_mem_clear16_rc},
         {STRING_MAP_GET_OFFSET, STRING_MAP_GET_SIZE,
          (const void *)native_string_map_get, native_string_map_get_rc},
+        {AABB_U16_MID_OFFSET, AABB_U16_MID_SIZE,
+         (const void *)native_aabb_u16_mid_minmax, native_aabb_u16_mid_minmax_rc},
+        {AABB_S16_MINMAX_OFFSET, AABB_S16_MINMAX_SIZE,
+         (const void *)native_aabb_s16_minmax, native_aabb_s16_minmax_rc},
+        {AXIS_SWEEP_SELF_OFFSET, AXIS_SWEEP_SELF_SIZE,
+         (const void *)native_axis_sweep_self, native_axis_sweep_self_rc},
+        {AXIS_SWEEP_TWO_OFFSET, AXIS_SWEEP_TWO_SIZE,
+         (const void *)native_axis_sweep_two, native_axis_sweep_two_rc},
+        {POINTER_MAP_FIND_OFFSET, POINTER_MAP_FIND_SIZE,
+         (const void *)native_pointer_map_find, native_pointer_map_find_rc},
+        {QUAT_SET_AXIS_ANGLE_OFFSET, QUAT_SET_AXIS_ANGLE_SIZE,
+         (const void *)native_quat_set_axis_angle, native_quat_set_axis_angle_rc},
     };
-    const int n = max_count < 18 ? max_count : 18;
+    const int n = max_count < 24 ? max_count : 24;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

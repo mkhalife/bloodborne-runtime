@@ -178,7 +178,23 @@ struct StreamBuffer : public Buffer {
     std::pair<u8*, u64> Map(u64 size, u64 alignment = 0, bool allow_wait = true);
 
     /// Ensures that reserved bytes of memory are available to the GPU.
-    void Commit();
+    /// Inlined fast path when memory is coherent and extending the current tick's watch.
+    void Commit() {
+        if (__builtin_expect(is_coherent, 1)) {
+            offset += mapped_size;
+            const u64 tick = ticks.CurrentTick();
+            last_tick = tick;
+            if (__builtin_expect(current_watch_cursor != 0 &&
+                                     current_watches[current_watch_cursor - 1].tick == tick,
+                                 1)) {
+                current_watches[current_watch_cursor - 1].upper_bound = offset;
+                return;
+            }
+            RecordNewWatch(tick);
+            return;
+        }
+        CommitSlow();
+    }
 
     /// Reserves and commits a region in one step.
     std::optional<u64> Reserve(u64 size, u64 alignment = 0, bool allow_wait = true);
@@ -215,8 +231,14 @@ private:
     /// region starts at offset.
     bool PrepareMap(u64 size, u64 alignment, bool allow_wait);
 
+    /// Non-coherent flush/invalidate path for Commit().
+    void CommitSlow();
+
     /// Advances offset past the mapped region and records the current tick for it.
     void AdvanceAndWatch();
+
+    /// Appends a new watch entry for `tick` (growing the vector if needed).
+    void RecordNewWatch(u64 tick);
 
     /// Increases the amount of watches available.
     void ReserveWatches(std::vector<Watch>& watches, std::size_t grow_size);

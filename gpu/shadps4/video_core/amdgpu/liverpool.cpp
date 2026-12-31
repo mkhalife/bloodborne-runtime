@@ -19,6 +19,7 @@
 #include "bbport_timeline.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
+#include "bbport_render_boundary.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -1755,8 +1756,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (nop->data_block[0] == BbRenderBoundary::TagDirectDispatch &&
                     BbRenderBoundary::DirectMode()) {
                     auto& cs_program = GetCsRegs();
-                    const auto info = BbRenderBoundary::ApplyDirectDispatch(
-                        header, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+                    const auto info = BbRenderBoundary::ApplyDirectDispatchProgram(
+                        header, &cs_program, cs_program.dim_x, cs_program.dim_y,
+                        cs_program.dim_z);
                     if (!info.valid || !rasterizer || (cs_program.dispatch_initiator & 1) == 0 ||
                         PredicationSkips(header)) {
                         BbRenderBoundary::ClearGpuCompute();
@@ -2172,7 +2174,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDispatch(header);
+                    BbRenderBoundary::ObserveDispatchProgram(header, &cs_program);
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(cmd_address),
@@ -2196,7 +2198,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 if (BbRenderBoundary::Observing()) {
-                    BbRenderBoundary::ObserveDispatch(header);
+                    BbRenderBoundary::ObserveDispatchProgram(header, &cs_program);
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(

@@ -54,9 +54,23 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include "bbport_render_boundary.h"
+
+namespace VideoCore {
+bool SetAllowUnifiedStreamMemo(bool allow) noexcept;
+} // namespace VideoCore
+
 namespace Vulkan {
 
 namespace {
+struct ScopedAllowUnifiedMemo {
+    bool prev;
+    explicit ScopedAllowUnifiedMemo(bool allow) noexcept
+        : prev(VideoCore::SetAllowUnifiedStreamMemo(allow)) {}
+    ~ScopedAllowUnifiedMemo() noexcept {
+        VideoCore::SetAllowUnifiedStreamMemo(prev);
+    }
+};
 /// Push constants as the adapter's recorder takes them.
 std::span<const u8> PushBytes(const Shader::PushData& push_data) {
     return {reinterpret_cast<const u8*>(&push_data), sizeof(push_data)};
@@ -2417,7 +2431,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     last_emitted_index.valid = false;
     last_prepared_targets = {};
     target_id_bloom = 0;
-    texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch", device.CurrentTick(),
@@ -2449,6 +2462,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         hle = ExecuteShaderHLE(cs, Regs(), cs_program, *this);
     }
     if (hle) {
+        texture_cache.BumpImageStateEpoch();
         return;
     }
     // bbport: the game's copy shader running as itself (BB_COPY_SHADER_NATIVE): its destinations stay in
@@ -2517,7 +2531,6 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     last_emitted_index.valid = false;
     last_prepared_targets = {};
     target_id_bloom = 0;
-    texture_cache.BumpImageStateEpoch();
     buffer_cache.NewPacket();
     if (FrameCapture::Active()) {
         FrameCapture::BeginCommand("dispatch_indirect", device.CurrentTick(),
@@ -3184,12 +3197,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
     }
 
-    // Map buffers for merged ranges
-    for (auto& range : ranges_merged) {
-        const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
-        std::tie(range.buffer, range.offset) =
-            buffer_cache.ObtainBuffer(range.base_address, size, false);
-        needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+    // Map buffers for merged ranges (allow small <= 16 KiB unified stream memo for VB reads).
+    {
+        ScopedAllowUnifiedMemo allow_memo{true};
+        for (auto& range : ranges_merged) {
+            const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+            std::tie(range.buffer, range.offset) =
+                buffer_cache.ObtainBuffer(range.base_address, size, false);
+            needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+        }
     }
 
     // Bind vertex buffers
@@ -3596,10 +3612,12 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const VAddr index_address =
         regs.index_base_address.Address<VAddr>() + index_offset * index_size;
 
-    // Bind index buffer.
+    // Bind index buffer (allow small <= 16 KiB unified stream memo for IB reads).
     const u32 index_buffer_size = regs.num_indices * index_size;
-    const auto [buffer, offset] =
-        buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
+    const auto [buffer, offset] = [&] {
+        ScopedAllowUnifiedMemo allow_memo{true};
+        return buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
+    }();
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     // ResetBindings tracks graphics reads after the draw. Without this, an upload into a
     // mirrored index range could overtake the previous draw's fixed-function index fetches.
@@ -4131,6 +4149,67 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     if (set_memo_eligible && !prepared) {
+        // Direct-draw pointer-keyed MRU fast path: when consecutive draws share identical
+        // (plan_id, tex_ptrs[0..n]) and live T# words at a valid ImageStateEpoch, bypass
+        // ImageDescHash and texture_sets lookup entirely.
+        const int stage_idx = stage.hw_stage == Shader::HwStage::Vertex     ? 0
+                              : stage.hw_stage == Shader::HwStage::Fragment ? 1
+                                                                            : -1;
+        u64 mru_plan_id = 0;
+        const u64* mru_ptrs = nullptr;
+        u32 mru_count = 0;
+        const bool have_mru_ptrs =
+            stage_idx >= 0 && !pipeline_has_storage_images && !prompts->Active() &&
+            BbRenderBoundary::GetGpuCompactTexPtrs(stage_idx, mru_plan_id, mru_ptrs, mru_count) &&
+            mru_count == num_images && mru_plan_id != 0;
+        if (have_mru_ptrs) {
+            DirectTexMru& mru = direct_tex_mru[stage_idx];
+            const u64 generation = texture_cache.RegistryGeneration();
+            const u64 scene_generation = scene_targets->Generation();
+            const u64 state_epoch = texture_cache.ImageStateEpoch();
+            const u64 upscaler_state = upscaler->Enabled() ? upscaler->RedirectState() : 0;
+            if (mru.valid && mru.stage == &stage && mru.plan_id == mru_plan_id &&
+                mru.count == num_images && mru.generation == generation &&
+                mru.scene_generation == scene_generation && mru.state_epoch == state_epoch &&
+                mru.upscaler_state == upscaler_state &&
+                (target_id_bloom & mru.id_bloom) == 0 &&
+                std::memcmp(mru.tex_ptrs.data(), mru_ptrs, num_images * sizeof(u64)) == 0) {
+                bool sharps_ok = true;
+                for (u32 i = 0; i < num_images; ++i) {
+                    const u64 ptr = mru_ptrs[i];
+                    if (!ptr ||
+                        std::memcmp(mru.sharp_words[i].data(),
+                                    reinterpret_cast<const void*>(ptr + 0x10u), 32u) != 0) {
+                        sharps_ok = false;
+                        break;
+                    }
+                }
+                if (sharps_ok) {
+                    ++texture_set_hits;
+                    runtime.BeforeImageAccess();
+                    const u64 current_tick = device.CurrentTick();
+                    if (mru.last_marked_tick != current_tick) {
+                        for (u32 i = 0; i < num_images; ++i) {
+                            texture_cache.MarkFound(mru.ids[i]);
+                        }
+                        mru.last_marked_tick = current_tick;
+                    }
+                    const u32 old_size = static_cast<u32>(image_infos.size());
+                    image_infos.resize(old_size + num_images);
+                    std::memcpy(image_infos.data() + old_size, mru.fast_bindings.data(),
+                                num_images * sizeof(VideoCore::Backend::ImageBinding));
+                    for (u32 i = 0; i < num_images; ++i) {
+                        set_writes[write_index++] = {
+                            .slot = binding.unified++,
+                            .count = 1,
+                            .kind = VideoCore::Backend::BindingKind::SampledImage,
+                            .images = &image_infos[first_image_idx + i]};
+                    }
+                    BindSamplers(stage, prepared, binding, write_index);
+                    return;
+                }
+            }
+        }
         if (use_sharp_cache) {
             if (!sharp_cache->image_hashes_valid) {
                 for (u32 i = 0; i < num_images; ++i) {
@@ -4151,6 +4230,52 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     if (set_memo_eligible && sharps &&
         BindTexturesFromSet(stage, sharps, hashes, first_image_idx, barrier, set_slot)) {
+        // Populate direct-draw pointer MRU if this set hit was all-sampled-ready without nulls.
+        if (!prepared && !pipeline_has_storage_images && !prompts->Active() && last_texture_set &&
+            last_texture_set->all_sampled_ready && !last_texture_set->has_null_entries &&
+            (target_id_bloom & last_texture_set->id_bloom) == 0) {
+            const int stage_idx = stage.hw_stage == Shader::HwStage::Vertex     ? 0
+                                  : stage.hw_stage == Shader::HwStage::Fragment ? 1
+                                                                                : -1;
+            u64 mru_plan_id = 0;
+            const u64* mru_ptrs = nullptr;
+            u32 mru_count = 0;
+            if (stage_idx >= 0 &&
+                BbRenderBoundary::GetGpuCompactTexPtrs(stage_idx, mru_plan_id, mru_ptrs,
+                                                       mru_count) &&
+                mru_count == num_images && mru_plan_id != 0) {
+                bool ptrs_ok = true;
+                for (u32 i = 0; i < num_images; ++i) {
+                    if (!mru_ptrs[i]) {
+                        ptrs_ok = false;
+                        break;
+                    }
+                }
+                if (ptrs_ok) {
+                    DirectTexMru& mru = direct_tex_mru[stage_idx];
+                    const size_t set_idx =
+                        static_cast<size_t>(last_texture_set - texture_sets.data());
+                    const auto& entries = texture_set_entries[set_idx];
+                    mru.stage = &stage;
+                    mru.plan_id = mru_plan_id;
+                    mru.generation = last_texture_set->generation;
+                    mru.scene_generation = last_texture_set->scene_generation;
+                    mru.state_epoch = last_texture_set->validated_epoch;
+                    mru.upscaler_state = last_texture_set->validated_upscaler_state;
+                    mru.id_bloom = last_texture_set->id_bloom;
+                    mru.last_marked_tick = last_texture_set->last_marked_tick;
+                    mru.count = num_images;
+                    std::memcpy(mru.tex_ptrs.data(), mru_ptrs, num_images * sizeof(u64));
+                    for (u32 i = 0; i < num_images; ++i) {
+                        std::memcpy(mru.sharp_words[i].data(),
+                                    reinterpret_cast<const void*>(mru_ptrs[i] + 0x10u), 32u);
+                        mru.ids[i] = entries[i].id;
+                        mru.fast_bindings[i] = last_texture_set->fast_bindings[i];
+                    }
+                    mru.valid = true;
+                }
+            }
+        }
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             set_writes[write_index++] = {.slot = binding.unified++,

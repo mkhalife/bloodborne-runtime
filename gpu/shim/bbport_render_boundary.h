@@ -10,6 +10,7 @@
 namespace AmdGpu {
 union Regs;
 struct RegDirty;
+struct ComputeProgram;
 }
 namespace Vulkan {
 struct PreparedDraw;
@@ -119,5 +120,23 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
 /// After the walker: the program's slot map learnt from the draw/dispatch (until it has a plan),
 /// and with flat-check the fill compared.
 void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stage);
+
+struct GpuDirectPipeKeys {
+    std::uint64_t prog_key = 0;
+    std::uint64_t rast_key = 0;
+    std::uint64_t blend_key = 0;
+    std::uint64_t ds_key = 0;
+    std::uint64_t rt_dt_key = 0;
+    std::uint64_t vs_sig = 0;
+    std::uint64_t ps_sig = 0;
+};
+bool GetGpuDirectPipeKeys(GpuDirectPipeKeys& out);
+bool GetGpuCompactTexPtrs(int stage_idx, std::uint64_t& out_plan_id, const std::uint64_t*& out_ptrs,
+                          std::uint32_t& out_count);
+DirectDispatchApplyInfo ApplyDirectDispatchProgram(const void* nop,
+                                                   AmdGpu::ComputeProgram* cs_program,
+                                                   std::uint32_t& dim_x, std::uint32_t& dim_y,
+                                                   std::uint32_t& dim_z);
+void ObserveDispatchProgram(const void* packet, const AmdGpu::ComputeProgram* cs_program);
 
 } // namespace BbRenderBoundary

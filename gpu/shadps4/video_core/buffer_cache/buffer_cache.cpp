@@ -621,6 +621,7 @@ void NoteReadTick(u64 address, u64 size, u64 tick) {
     ++memo.next;
 }
 std::atomic<u64> g_unified_stream_epoch{0};
+thread_local bool g_allow_unified_stream_memo = false;
 
 // Notifications can be before or after a host write; this measures unfinished GPU work,
 // not simultaneous stores. Unified memory still needs ordering even without a readback copy.
@@ -1662,9 +1663,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }();
         // Per-tick deduped renaming for dynamic read-only buffers up to unified_stream_max (default
         // 64 KiB) under UnifiedGuestMemory: prevents mid-flight CPU overwrites while copying each
-        // shared buffer at most once per submission tick.
-        if (!is_written && !is_texel_buffer && size > STREAM_THRESHOLD &&
-            size <= unified_stream_max && !IsRegionGpuModified(device_addr, size)) {
+        // shared buffer at most once per submission tick. Small <= 16 KiB buffers enter this memo
+        // only when allow_unified_memo is enabled (ResolveVertexBuffers & ResolveIndexBuffer; never
+        // BindBuffers, to prevent transient-CB aliasing).
+        const bool small_memo_ok = g_allow_unified_stream_memo && size > 0 && size <= STREAM_THRESHOLD;
+        const bool large_memo_ok = size > STREAM_THRESHOLD && size <= unified_stream_max;
+        if (!is_written && !is_texel_buffer && (small_memo_ok || large_memo_ok) &&
+            !IsRegionGpuModified(device_addr, size)) {
             struct UnifiedStreamMemoEntry {
                 u64 tick = ~0ULL;
                 u64 epoch = ~0ULL;
@@ -1673,13 +1678,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 u64 offset = 0;
                 u32 size = 0;
             };
-            static constexpr size_t kMemoSlots = 128;
+            static constexpr size_t kMemoSets = 512;
+            struct UnifiedStreamMemoSet {
+                UnifiedStreamMemoEntry ways[2]{};
+                u8 next_victim = 0;
+            };
             struct UnifiedStreamMemoState {
                 u64 tick = ~0ULL;
                 u64 epoch = ~0ULL;
                 u64 wrap = ~0ULL;
                 StreamRegionCache region_cache{};
-                std::array<UnifiedStreamMemoEntry, kMemoSlots> entries{};
+                std::array<UnifiedStreamMemoSet, kMemoSets> sets{};
             };
             thread_local UnifiedStreamMemoState state{};
             const u64 cur_tick = device.CurrentTick();
@@ -1689,17 +1698,26 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 state.tick = cur_tick;
                 state.epoch = cur_epoch;
                 state.wrap = cur_wrap;
-                for (auto& e : state.entries) {
-                    e.tick = ~0ULL;
-                    e.epoch = ~0ULL;
-                    e.wrap = ~0ULL;
+                for (auto& s : state.sets) {
+                    s.ways[0].tick = ~0ULL;
+                    s.ways[0].epoch = ~0ULL;
+                    s.ways[0].wrap = ~0ULL;
+                    s.ways[1].tick = ~0ULL;
+                    s.ways[1].epoch = ~0ULL;
+                    s.ways[1].wrap = ~0ULL;
+                    s.next_victim = 0;
                 }
             }
-            const size_t slot = ((device_addr >> 6) ^ (size >> 4)) & (kMemoSlots - 1);
-            auto& entry = state.entries[slot];
-            if (entry.tick == cur_tick && entry.epoch == cur_epoch && entry.wrap == cur_wrap &&
-                entry.addr == device_addr && entry.size == size) {
-                return {&stream_buffer, entry.offset};
+            const u64 mix = (device_addr >> 6) ^ ((u64(size) >> 4) * 0x9e3779b97f4a7c15ull);
+            const size_t set_idx = size_t(mix ^ (mix >> 17)) & (kMemoSets - 1);
+            auto& set = state.sets[set_idx];
+            for (int w = 0; w < 2; ++w) {
+                auto& entry = set.ways[w];
+                if (entry.tick == cur_tick && entry.epoch == cur_epoch && entry.wrap == cur_wrap &&
+                    entry.addr == device_addr && entry.size == size) {
+                    set.next_victim = u8(w ^ 1);
+                    return {&stream_buffer, entry.offset};
+                }
             }
             const u64 align = device.GetCapabilities().uniform_min_alignment;
             if (!stream_buffer.WouldWrapIntoCurrentTick(size, align)) {
@@ -1743,13 +1761,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     const u64 post_wrap = stream_buffer.WrapCount();
                     if (post_wrap != cur_wrap) {
                         state.wrap = post_wrap;
-                        for (auto& e : state.entries) {
-                            e.tick = ~0ULL;
-                            e.epoch = ~0ULL;
-                            e.wrap = ~0ULL;
+                        for (auto& s : state.sets) {
+                            s.ways[0].tick = ~0ULL;
+                            s.ways[0].epoch = ~0ULL;
+                            s.ways[0].wrap = ~0ULL;
+                            s.ways[1].tick = ~0ULL;
+                            s.ways[1].epoch = ~0ULL;
+                            s.ways[1].wrap = ~0ULL;
+                            s.next_victim = 0;
                         }
                     }
-                    state.entries[slot] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
+                    auto& dst_set = state.sets[set_idx];
+                    const u8 victim = dst_set.next_victim & 1u;
+                    dst_set.ways[victim] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
+                    dst_set.next_victim = u8(victim ^ 1u);
                     return {&stream_buffer, offset};
                 }
             }
@@ -2204,6 +2229,12 @@ bool BufferCache::IsUnifiedInPlace(VAddr addr, u64 size) {
 
 void BufferCache::BumpUnifiedStreamEpoch() noexcept {
     g_unified_stream_epoch.fetch_add(1, std::memory_order_release);
+}
+
+bool SetAllowUnifiedStreamMemo(bool allow) noexcept {
+    const bool prev = g_allow_unified_stream_memo;
+    g_allow_unified_stream_memo = allow;
+    return prev;
 }
 
 void BufferCache::ProcessFaultBuffer() {

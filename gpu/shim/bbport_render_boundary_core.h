@@ -528,6 +528,7 @@ struct CompiledPlan {
     std::uint8_t cap_tex_count = 0;
     std::uint8_t cap_samp_count = 0;
     std::uint8_t cap_cb_count = 0;
+    std::uint8_t cap_wb_count = 0;
     mutable std::atomic<std::uint64_t> known_sigs[MaxKnownSigs] = {};
     std::vector<PlanOp> ops;
     std::vector<std::uint8_t> candidates;    // guest slot index per candidate
@@ -535,6 +536,7 @@ struct CompiledPlan {
     std::vector<std::uint8_t> cap_tex_slots;
     std::vector<std::uint8_t> cap_samp_slots;
     std::vector<std::uint8_t> cap_cb_slots;
+    std::vector<std::uint8_t> cap_wb_slots;
 
     CompiledPlan() = default;
     CompiledPlan(const CompiledPlan& o)
@@ -553,12 +555,14 @@ struct CompiledPlan {
           cap_tex_count(o.cap_tex_count),
           cap_samp_count(o.cap_samp_count),
           cap_cb_count(o.cap_cb_count),
+          cap_wb_count(o.cap_wb_count),
           ops(o.ops),
           candidates(o.candidates),
           compact_cands(o.compact_cands),
           cap_tex_slots(o.cap_tex_slots),
           cap_samp_slots(o.cap_samp_slots),
-          cap_cb_slots(o.cap_cb_slots) {
+          cap_cb_slots(o.cap_cb_slots),
+          cap_wb_slots(o.cap_wb_slots) {
         ClearKnownSigs();
     }
     CompiledPlan& operator=(const CompiledPlan& o) {
@@ -578,12 +582,14 @@ struct CompiledPlan {
         cap_tex_count = o.cap_tex_count;
         cap_samp_count = o.cap_samp_count;
         cap_cb_count = o.cap_cb_count;
+        cap_wb_count = o.cap_wb_count;
         ops = o.ops;
         candidates = o.candidates;
         compact_cands = o.compact_cands;
         cap_tex_slots = o.cap_tex_slots;
         cap_samp_slots = o.cap_samp_slots;
         cap_cb_slots = o.cap_cb_slots;
+        cap_wb_slots = o.cap_wb_slots;
         ClearKnownSigs();
         return *this;
     }
@@ -791,6 +797,17 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         cb_size_base + plan.cap_cb_count > snap.cb_size_total) {
         return fail(StageNotReadyReason::PlanMismatch);
     }
+    const bool is_compute_snap = (snap.flags & CompactFlagCompute) != 0u;
+    const std::uint32_t wb_base = is_compute_snap ? snap.tex_base[1] : 0u;
+    const std::uint32_t wb_count = is_compute_snap ? snap.tex_count[1] : 0u;
+    if (is_compute_snap) {
+        if (stage_idx != 0 || wb_count != plan.cap_wb_count ||
+            wb_base + plan.cap_wb_count > snap.values_total) {
+            return fail(StageNotReadyReason::PlanMismatch);
+        }
+    } else if (plan.cap_wb_count != 0u) {
+        return fail(StageNotReadyReason::WritableBuf);
+    }
     if (plan.all_single_cand) {
         for (std::uint32_t i = 0; i < plan.cap_tex_count; ++i) {
             if (!snap.values[tex_base + i]) {
@@ -805,6 +822,13 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         for (std::uint32_t i = 0; i < plan.cap_cb_count; ++i) {
             if (!snap.values[cb_base + i]) {
                 return fail(StageNotReadyReason::CbZero);
+            }
+        }
+        if (is_compute_snap) {
+            for (std::uint32_t i = 0; i < plan.cap_wb_count; ++i) {
+                if (!snap.values[wb_base + i]) {
+                    return fail(StageNotReadyReason::CbZero);
+                }
             }
         }
         return true;
@@ -882,8 +906,32 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
             }
             break;
         }
-        case PlanOpKind::WritableBuf:
-            return fail(StageNotReadyReason::WritableBuf);
+        case PlanOpKind::WritableBuf: {
+            if (!is_compute_snap || op.cand_count == 0) {
+                return fail(StageNotReadyReason::WritableBuf);
+            }
+            const std::uint64_t first_obj =
+                snap.values[wb_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return fail(StageNotReadyReason::CbZero);
+            }
+            if (op.cand_count > 1) {
+                std::uint32_t dwords[4];
+                std::memcpy(dwords, reinterpret_cast<const void*>(first_obj + 0x10u), sizeof(dwords));
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[wb_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return fail(StageNotReadyReason::CbZero);
+                    }
+                    if (obj != first_obj &&
+                        !EqualU64x2(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
+                        return fail(StageNotReadyReason::CbDisagree);
+                    }
+                }
+            }
+            break;
+        }
         case PlanOpKind::ConstSampler:
             break;
         }
@@ -963,7 +1011,8 @@ inline bool CanPackTwoStages(const CompiledPlan& s0, const CompiledPlan& s1) {
     return values <= MaxCompactValues && cb_sizes <= MaxCompactCbSizes;
 }
 
-inline bool ComputeOpsCoverTail(const CompiledPlan& plan, std::uint32_t ud_size = 16u) {
+inline bool ComputeOpsCoverTail(const CompiledPlan& plan, std::uint32_t ud_size = 16u,
+                                bool allow_writable_buf = false) {
     const std::uint32_t total = plan.flat_bufsize_dw;
     if (total <= ud_size) {
         return true;
@@ -977,7 +1026,7 @@ inline bool ComputeOpsCoverTail(const CompiledPlan& plan, std::uint32_t ud_size 
     }
     std::uint32_t remaining = tail;
     for (const PlanOp& op : plan.ops) {
-        if (op.kind == PlanOpKind::WritableBuf) {
+        if (op.kind == PlanOpKind::WritableBuf && !allow_writable_buf) {
             return false;
         }
         const std::uint32_t mask = op.load_mask;
@@ -1092,10 +1141,21 @@ inline bool FillFromCompact(const CompiledPlan& plan,
     const std::uint32_t samp_base = snap.samp_base[stage_idx];
     const std::uint32_t cb_base = snap.cb_base[stage_idx];
     const std::uint32_t cb_size_base = snap.cb_size_base[stage_idx];
+    const bool is_compute_snap = (snap.flags & CompactFlagCompute) != 0u;
+    const std::uint32_t wb_base = is_compute_snap ? snap.tex_base[1] : 0u;
+    const std::uint32_t wb_count = is_compute_snap ? snap.tex_count[1] : 0u;
     if (tex_base + plan.cap_tex_count > snap.values_total ||
         samp_base + plan.cap_samp_count > snap.values_total ||
         cb_base + plan.cap_cb_count > snap.values_total ||
         cb_size_base + plan.cap_cb_count > snap.cb_size_total) {
+        return false;
+    }
+    if (is_compute_snap) {
+        if (stage_idx != 0 || wb_count != plan.cap_wb_count ||
+            wb_base + plan.cap_wb_count > snap.values_total) {
+            return false;
+        }
+    } else if (plan.cap_wb_count != 0u) {
         return false;
     }
     if (!PrepareFlatBuffer(flat, plan.flat_bufsize_dw, user_data,
@@ -1210,6 +1270,43 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             break;
         }
+        case PlanOpKind::WritableBuf: {
+            if (!is_compute_snap || op.cand_count == 0) {
+                return false;
+            }
+            const std::uint64_t first_obj =
+                snap.values[wb_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return false;
+            }
+            std::uint32_t dwords[4];
+            const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj + 0x10u);
+            if (!plan.all_single_cand && op.cand_count > 1u) {
+                std::memcpy(dwords, src, sizeof(dwords));
+                src = dwords;
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[wb_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return false;
+                    }
+                    if (obj != first_obj &&
+                        !EqualU64x2(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
+                        if (allow_first_on_disagree) {
+                            break;
+                        }
+                        return false;
+                    }
+                }
+            }
+            if (op.contiguous && op.dword_count <= 4u &&
+                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, std::size_t(op.dword_count) * 4u);
+            } else {
+                ScatterPlanDwords(op, src, flat);
+            }
+            break;
+        }
         case PlanOpKind::ConstSampler: {
             if (op.contiguous && op.dword_count <= 4u &&
                 std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
@@ -1219,8 +1316,6 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             break;
         }
-        case PlanOpKind::WritableBuf:
-            return false;
         }
     }
     return true;
@@ -1340,6 +1435,8 @@ constexpr std::uint32_t Vb = 1u << 12;
 constexpr std::uint32_t Index = 1u << 13;
 constexpr std::uint32_t Prog = 1u << 14;
 constexpr std::uint32_t All = (1u << 15) - 1u;
+/// Independent compute dirty bit (excluded from graphics `All` so graphics shadow stays isolated).
+constexpr std::uint32_t Cs = 1u << 15;
 } // namespace DirectDirty
 
 // ---- Stage 5C-Max: per-reason reject counters, learned state caches, and direct VB V# update ----
@@ -1883,6 +1980,7 @@ struct DirectDispatchState {
     std::uint32_t pad = 0;
     std::uint64_t key = 0;
     std::uint64_t cs_code = 0;
+    std::uint64_t cs_prog_key = 0;
     std::uint64_t indirect_args_addr = 0;
     std::uint32_t dim_x = 0;
     std::uint32_t dim_y = 0;
@@ -1891,6 +1989,148 @@ struct DirectDispatchState {
     std::uint64_t writable[MaxFlatWritable] = {};
     CompactFlatSnapshot flat{};
 };
+
+/// Learned AmdGpu::ComputeProgram register snapshot restored on every direct dispatch so
+/// intervening unhooked SurfaceOps dispatches can never leave stale cs_program fields behind.
+struct DirectCsProgSnapshot {
+    std::uint64_t code_addr = 0;
+    std::uint32_t dispatch_initiator = 0;
+    std::uint32_t start[3] = {};
+    std::uint32_t num_threads[3] = {};
+    std::uint32_t max_wave_id = 0;
+    std::uint32_t settings[2] = {};
+    std::uint32_t resource_limits = 0;
+    std::uint32_t user_data[16] = {};
+};
+
+/// Independent shadow state for direct compute dispatches (isolated from DirectShadowState).
+struct DirectCsShadowState {
+    bool initialized = false;
+    bool synced_from_fallback = false;
+    std::uint32_t dirty_cs = DirectDirty::Cs;
+    std::uint64_t context = 0;
+    std::uint64_t cmdbuf_begin = 0;
+    std::uint64_t last_cmdbuf_ptr = 0;
+    std::uint64_t cs_code = 0;
+    std::uint64_t cs_prog_key = 0;
+
+    bool CanDispatchDirect(std::uint64_t next_ctx, std::uint64_t next_begin,
+                           std::uint64_t next_ptr) const {
+        if (!initialized || !synced_from_fallback || context != next_ctx) {
+            return false;
+        }
+        if ((next_begin != 0 || cmdbuf_begin != 0) &&
+            (next_begin != cmdbuf_begin || next_ptr < last_cmdbuf_ptr)) {
+            return false;
+        }
+        return true;
+    }
+
+    void SyncFromFallback(std::uint64_t next_ctx, std::uint64_t next_begin,
+                          std::uint64_t next_ptr, std::uint64_t next_cs_code,
+                          std::uint64_t next_prog_key) {
+        initialized = true;
+        synced_from_fallback = true;
+        dirty_cs = 0u;
+        context = next_ctx;
+        cmdbuf_begin = next_begin;
+        last_cmdbuf_ptr = next_ptr;
+        cs_code = next_cs_code;
+        cs_prog_key = next_prog_key;
+    }
+
+    void Commit(std::uint64_t next_ptr, std::uint64_t next_cs_code,
+                std::uint64_t next_prog_key) {
+        last_cmdbuf_ptr = next_ptr;
+        cs_code = next_cs_code;
+        cs_prog_key = next_prog_key;
+        dirty_cs = 0u;
+        initialized = true;
+    }
+
+    void MarkDirty() {
+        dirty_cs |= DirectDirty::Cs;
+    }
+
+    void OnModeSwitch() {
+        initialized = false;
+        synced_from_fallback = false;
+        dirty_cs = DirectDirty::Cs;
+        context = 0;
+        cmdbuf_begin = 0;
+        last_cmdbuf_ptr = 0;
+        cs_code = 0;
+        cs_prog_key = 0;
+    }
+};
+
+/// Gate that must pass before allocating a direct dispatch ring key (headroom, cmdbuf room,
+/// and barrier-flushed room). Prevents key exhaustion on rejected dispatches.
+inline bool CanAllocateDirectDispatchKey(std::uint64_t next_key, std::uint64_t consumed_key,
+                                         std::uint64_t cmdbuf_room_before_barrier,
+                                         std::uint64_t cmdbuf_room_after_barrier,
+                                         std::uint64_t min_free = DirectDispatchMinFree,
+                                         std::uint64_t min_room = 12u) {
+    if (!HasDirectRingHeadroom(next_key, consumed_key, DirectDispatchSlots, min_free)) {
+        return false;
+    }
+    if (cmdbuf_room_before_barrier < min_room) {
+        return false;
+    }
+    if (cmdbuf_room_after_barrier < min_room) {
+        return false;
+    }
+    return true;
+}
+
+/// Specialization signature for direct compute dispatches (covering SRV/RW images, samplers,
+/// constant buffers, and writable buffers). Returns 0 if any descriptor is null or paged >= 64 MiB.
+inline std::uint64_t ComputeDirectCsSpecSig(const CompiledPlan& plan,
+                                            const CompactFlatSnapshot& snap,
+                                            const std::uint64_t* tex_spec_bits,
+                                            const std::uint64_t* samp_spec_bits,
+                                            const std::uint64_t* wb_spec_bits) {
+    if ((snap.flags & CompactFlagCompute) == 0u || !plan.capture_id) {
+        return 0;
+    }
+    auto mix = [](std::uint64_t h, std::uint64_t v) {
+        h ^= v;
+        h *= 0x100000001b3ull;
+        return h ^ (h >> 29);
+    };
+    std::uint64_t h = mix(0xcbf29ce484222325ull, plan.capture_id);
+    h = mix(h, std::uint64_t(plan.cap_tex_count) | (std::uint64_t(plan.cap_samp_count) << 8) |
+                   (std::uint64_t(plan.cap_cb_count) << 16) |
+                   (std::uint64_t(plan.cap_wb_count) << 24));
+    const std::uint32_t tex_base = snap.tex_base[0];
+    for (std::uint32_t i = 0; i < plan.cap_tex_count; ++i) {
+        if (!snap.values[tex_base + i]) {
+            return 0;
+        }
+        h = mix(h, tex_spec_bits ? tex_spec_bits[i] : 0ull);
+    }
+    const std::uint32_t samp_base = snap.samp_base[0];
+    for (std::uint32_t i = 0; i < plan.cap_samp_count; ++i) {
+        if (!snap.values[samp_base + i]) {
+            return 0;
+        }
+        h = mix(h, samp_spec_bits ? samp_spec_bits[i] : 0ull);
+    }
+    const std::uint32_t cb_size_base = snap.cb_size_base[0];
+    for (std::uint32_t i = 0; i < plan.cap_cb_count; ++i) {
+        if (snap.cb_sizes[cb_size_base + i] >= (64u << 20)) {
+            return 0;
+        }
+    }
+    const std::uint32_t wb_base = snap.tex_base[1];
+    for (std::uint32_t i = 0; i < plan.cap_wb_count; ++i) {
+        if (!snap.values[wb_base + i]) {
+            return 0;
+        }
+        h = mix(h, wb_spec_bits ? wb_spec_bits[i] : 0ull);
+    }
+    return h | 1ull;
+}
 
 struct alignas(64) DirectDispatchRecord {
     std::atomic<std::uint32_t> sequence{0}; // odd while writing

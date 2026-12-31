@@ -93,6 +93,7 @@ struct PipelineSelection {
     const AmdGpu::Regs* regs{};
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
+    std::array<Program*, MaxShaderStages> programs{};
     std::array<VideoCore::Backend::ShaderHandle, MaxShaderStages> modules{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
@@ -274,6 +275,39 @@ private:
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// bbport: 1,024-entry (512 sets x 2-way) direct-draw pipeline memo bypassing RefreshGraphicsKey.
+    struct DirectPipelineKey {
+        u64 prog_key{};
+        u64 rast_key{};
+        u64 blend_key{};
+        u64 ds_key{};
+        u64 rt_dt_key{};
+        u64 vs_sig{};
+        u64 ps_sig{};
+        u64 misc_bits{};
+        u64 cb_info_hash{};
+        u32 color_shader_mask{};
+        u32 color_export_format{};
+        u8 prim_type{};
+        u8 prim_restart_enable{};
+        u8 pad[6]{};
+
+        bool operator==(const DirectPipelineKey& other) const noexcept {
+            return std::memcmp(this, &other, sizeof(*this)) == 0;
+        }
+    };
+    struct DirectPipelineCacheEntry {
+        DirectPipelineKey key{};
+        const GraphicsPipeline* pipeline = nullptr;
+        Program* vs_prog = nullptr;
+        Program* ps_prog = nullptr;
+        bool valid = false;
+    };
+    struct DirectPipelineCacheSet {
+        DirectPipelineCacheEntry ways[2]{};
+        u8 next_victim = 0;
+    };
+    std::array<DirectPipelineCacheSet, 512> direct_pipeline_cache{};
     PipelineSelection sel{}; ///< GPU thread selection state
     std::array<Shader::StageSharpCache, MaxShaderStages> stage_sharp_caches{}; ///< GPU thread only
     ComputePipelineKey compute_key{};

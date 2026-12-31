@@ -163,7 +163,7 @@ std::pair<u8*, u64> StreamBuffer::Map(u64 size, u64 alignment, bool allow_wait) 
     return {data, offset};
 }
 
-void StreamBuffer::Commit() {
+void StreamBuffer::CommitSlow() {
     if (mem_type == MemoryType::HostCached) {
         Invalidate(offset, mapped_size);
     } else {
@@ -192,6 +192,10 @@ void StreamBuffer::AdvanceAndWatch() {
         return;
     }
 
+    RecordNewWatch(tick);
+}
+
+void StreamBuffer::RecordNewWatch(u64 tick) {
     if (current_watch_cursor + 1 >= current_watches.size()) {
         // Ensure that there are enough watches.
         ReserveWatches(current_watches, WATCHES_RESERVE_CHUNK);

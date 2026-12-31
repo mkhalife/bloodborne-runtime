@@ -429,6 +429,25 @@ private:
     std::array<std::array<TextureSetEntry, TextureSet::MaxImages>, TextureSetSlots>
         texture_set_entries{};
     TextureSet* last_texture_set = nullptr;
+    /// bbport: direct-draw pointer-keyed MRU fast path in BindTextures (consecutive draws sharing
+    /// identical (plan_id, tex_ptrs[0..n]) and live T# words at valid ImageStateEpoch).
+    struct DirectTexMru {
+        const Shader::Info* stage = nullptr;
+        u64 plan_id = 0;
+        u64 generation = ~0ull;
+        u64 scene_generation = 0;
+        u64 state_epoch = 0;
+        u64 upscaler_state = 0;
+        u64 id_bloom = 0;
+        u64 last_marked_tick = 0;
+        u32 count = 0;
+        bool valid = false;
+        std::array<u64, TextureSet::MaxImages> tex_ptrs{};
+        std::array<std::array<u64, 4>, TextureSet::MaxImages> sharp_words{};
+        std::array<VideoCore::ImageId, TextureSet::MaxImages> ids{};
+        std::array<VideoCore::Backend::ImageBinding, TextureSet::MaxImages> fast_bindings{};
+    };
+    std::array<DirectTexMru, 2> direct_tex_mru{};
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
     u64 target_id_bloom = 0;
     u64 texture_set_hits = 0, texture_set_misses = 0;

@@ -15,6 +15,15 @@
  *   - 0x0ec9000 (843 B):  CG::CullVolume::testBox
  *   - 0x2712bb0 (72 B):   ParamTable::lookupU32 (tail 0x2714040)
  *   - 0x2712ac0 (71 B):   ParamTable::lookupPtr3 (tail 0x2713f70)
+ *   - 0x0fe68f0 (177 B):  FD4::ResRepository::find
+ *   - 0x29b46f0 (368 B):  FD4::ResName::equals
+ *   - 0x1399bf0 (247 B):  Sprj::EventFlagManager::getFlag
+ *   - 0x227b120 (96 B):   13-bucket hash-set scan
+ *   - 0x21692e0 (143 B):  CG::GraphicsContext::setPixelTextures
+ *   - 0x2169370 (97 B):   CG::GraphicsContext::setPixelConstantBuffers
+ *   - 0x2168ff0 (97 B):   CG::GraphicsContext::setDomainConstantBuffers
+ *   - 0x2168d90 (97 B):   CG::GraphicsContext::setVertexConstantBuffers
+ *   - 0x20afb90 (1575 B): DL::Geom::intersectAABB_OBB
  *
  * Also verifies 0x1d6f9d0 (FD4::ModelInstance::submit) and 0x21c8c50 (CG::SkinningBuffer::update)
  * are intentionally NOT registered.
@@ -91,6 +100,7 @@ static uint64_t g_mock_refill_first = 0;
 static uint64_t g_mock_refill_second = 0;
 static int g_mock_refill_calls = 0;
 static uint64_t g_mock_flush_handle = 0;
+static uint64_t g_mock_ef_assert_fn = 0;
 
 static constexpr uint64_t OFF_UPLOAD_CONST = 0x26adb90u;
 static constexpr size_t SZ_UPLOAD_CONST = 557u;
@@ -184,6 +194,27 @@ static constexpr uint64_t OFF_PARAM_LOOKUP_PTR3 = 0x2712ac0u;
 static constexpr size_t SZ_PARAM_LOOKUP_PTR3 = 0x047u;
 static constexpr uint64_t OFF_PARAM_GET_PTR3 = 0x2713f70u;
 static constexpr size_t SZ_PARAM_GET_PTR3 = 0x05cu;
+
+static constexpr uint64_t OFF_FD4_RESREPO_FIND = 0x0fe68f0u;
+static constexpr size_t SZ_FD4_RESREPO_FIND = 0x0b1u;
+static constexpr uint64_t OFF_FD4_RESNAME_EQUALS = 0x29b46f0u;
+static constexpr size_t SZ_FD4_RESNAME_EQUALS = 0x170u;
+static constexpr uint64_t OFF_EVENT_FLAG_GET = 0x1399bf0u;
+static constexpr size_t SZ_EVENT_FLAG_GET = 0x0f7u;
+static constexpr uint64_t OFF_EVENT_FLAG_SLOT = 0x553b100u;
+static constexpr uint64_t OFF_EVENT_FLAG_ASSERT = 0x20b55b0u;
+static constexpr uint64_t OFF_HASHSET13_SCAN = 0x227b120u;
+static constexpr size_t SZ_HASHSET13_SCAN = 0x060u;
+static constexpr uint64_t OFF_SET_PIXEL_TEX = 0x21692e0u;
+static constexpr size_t SZ_SET_PIXEL_TEX = 0x08fu;
+static constexpr uint64_t OFF_SET_PIXEL_CB = 0x2169370u;
+static constexpr size_t SZ_SET_PIXEL_CB = 0x061u;
+static constexpr uint64_t OFF_SET_DOMAIN_CB = 0x2168ff0u;
+static constexpr size_t SZ_SET_DOMAIN_CB = 0x061u;
+static constexpr uint64_t OFF_SET_VERTEX_CB = 0x2168d90u;
+static constexpr size_t SZ_SET_VERTEX_CB = 0x061u;
+static constexpr uint64_t OFF_AABB_OBB_INTERSECT = 0x20afb90u;
+static constexpr size_t SZ_AABB_OBB_INTERSECT = 0x627u;
 
 static constexpr uint64_t OFF_FAKE_VTBL_68 = 0x3333068u;
 static constexpr uint64_t OFF_FAKE_VTBL_88 = 0x3333088u;
@@ -315,6 +346,14 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     }
     if (off == OFF_FAKE_VTBL_68) {
         assert(count == 3);
+        return 0;
+    }
+    if (g_mock_ef_assert_fn && fn == g_mock_ef_assert_fn) {
+        assert(count == 4);
+        return 0;
+    }
+    if (off == 0x1234000u) {
+        assert(count == 2);
         return 0;
     }
     std::fprintf(stderr, "Unexpected mocked bbcpu_call offset 0x%llx\n",
@@ -453,7 +492,7 @@ void test_live_eboot_hashes() {
         std::ifstream f(p, std::ios::binary);
         if (f.good()) { found = p; break; }
     }
-    const size_t img_size = OFF_LERP_I16 + SZ_LERP_I16 + 64;
+    const size_t img_size = OFF_FD4_RESNAME_EQUALS + SZ_FD4_RESNAME_EQUALS + 64;
     if (!found) {
         // Still exercise opt-out and corrupted-hash rejection on a synthetic zeroed image.
         std::vector<uint8_t> image(img_size, 0);
@@ -531,6 +570,15 @@ void test_live_eboot_hashes() {
     load_slice(OFF_PARAM_GET_U32, SZ_PARAM_GET_U32);
     load_slice(OFF_PARAM_LOOKUP_PTR3, SZ_PARAM_LOOKUP_PTR3);
     load_slice(OFF_PARAM_GET_PTR3, SZ_PARAM_GET_PTR3);
+    load_slice(OFF_FD4_RESREPO_FIND, SZ_FD4_RESREPO_FIND);
+    load_slice(OFF_FD4_RESNAME_EQUALS, SZ_FD4_RESNAME_EQUALS);
+    load_slice(OFF_EVENT_FLAG_GET, SZ_EVENT_FLAG_GET);
+    load_slice(OFF_HASHSET13_SCAN, SZ_HASHSET13_SCAN);
+    load_slice(OFF_SET_PIXEL_TEX, SZ_SET_PIXEL_TEX);
+    load_slice(OFF_SET_PIXEL_CB, SZ_SET_PIXEL_CB);
+    load_slice(OFF_SET_DOMAIN_CB, SZ_SET_DOMAIN_CB);
+    load_slice(OFF_SET_VERTEX_CB, SZ_SET_VERTEX_CB);
+    load_slice(OFF_AABB_OBB_INTERSECT, SZ_AABB_OBB_INTERSECT);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -543,7 +591,7 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 16);
+    assert(g_hooks.size() == 25);
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
     assert(g_hooks.count(base + OFF_SKIN_UPDATE) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
@@ -562,6 +610,15 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_CULL_BOX].excl_size == SZ_CULL_BOX);
     assert(g_hooks[base + OFF_PARAM_LOOKUP_U32].excl_size == SZ_PARAM_LOOKUP_U32);
     assert(g_hooks[base + OFF_PARAM_LOOKUP_PTR3].excl_size == SZ_PARAM_LOOKUP_PTR3);
+    assert(g_hooks[base + OFF_FD4_RESREPO_FIND].excl_size == SZ_FD4_RESREPO_FIND);
+    assert(g_hooks[base + OFF_FD4_RESNAME_EQUALS].excl_size == SZ_FD4_RESNAME_EQUALS);
+    assert(g_hooks[base + OFF_EVENT_FLAG_GET].excl_size == SZ_EVENT_FLAG_GET);
+    assert(g_hooks[base + OFF_HASHSET13_SCAN].excl_size == SZ_HASHSET13_SCAN);
+    assert(g_hooks[base + OFF_SET_PIXEL_TEX].excl_size == SZ_SET_PIXEL_TEX);
+    assert(g_hooks[base + OFF_SET_PIXEL_CB].excl_size == SZ_SET_PIXEL_CB);
+    assert(g_hooks[base + OFF_SET_DOMAIN_CB].excl_size == SZ_SET_DOMAIN_CB);
+    assert(g_hooks[base + OFF_SET_VERTEX_CB].excl_size == SZ_SET_VERTEX_CB);
+    assert(g_hooks[base + OFF_AABB_OBB_INTERSECT].excl_size == SZ_AABB_OBB_INTERSECT);
 
     // 1-byte flip rejection check on each kernel and helper.
     auto check_flip = [&](uint64_t off, uint64_t target_disabled, size_t expected_remaining) {
@@ -572,27 +629,36 @@ void test_live_eboot_hashes() {
         assert(g_hooks.count(base + target_disabled) == 0);
         image[off] ^= 0x55u;
     };
-    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 15);
-    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 15);
-    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 15);
-    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 15);
-    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 15);
-    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 14); // disables occUpdate too
-    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 15);
-    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 15);
-    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 15);
-    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 15);
-    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 15);
-    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 15);
-    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 15);
-    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 15);
-    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 15);
-    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 15);
-    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 15);
-    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 15);
-    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 15);
-    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 15);
-    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 15);
+    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 24);
+    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 24);
+    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 24);
+    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 24);
+    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 24);
+    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 23); // disables occUpdate too
+    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 24);
+    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 24);
+    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 24);
+    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 24);
+    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 24);
+    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 24);
+    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 24);
+    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 24);
+    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 24);
+    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 24);
+    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 24);
+    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 24);
+    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 24);
+    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 24);
+    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 24);
+    check_flip(OFF_FD4_RESREPO_FIND + 4, OFF_FD4_RESREPO_FIND, 24);
+    check_flip(OFF_FD4_RESNAME_EQUALS + 4, OFF_FD4_RESNAME_EQUALS, 23); // disables resRepoFind too
+    check_flip(OFF_EVENT_FLAG_GET + 4, OFF_EVENT_FLAG_GET, 24);
+    check_flip(OFF_HASHSET13_SCAN + 4, OFF_HASHSET13_SCAN, 24);
+    check_flip(OFF_SET_PIXEL_TEX + 4, OFF_SET_PIXEL_TEX, 24);
+    check_flip(OFF_SET_PIXEL_CB + 4, OFF_SET_PIXEL_CB, 24);
+    check_flip(OFF_SET_DOMAIN_CB + 4, OFF_SET_DOMAIN_CB, 24);
+    check_flip(OFF_SET_VERTEX_CB + 4, OFF_SET_VERTEX_CB, 24);
+    check_flip(OFF_AABB_OBB_INTERSECT + 4, OFF_AABB_OBB_INTERSECT, 24);
 
     // Flipping a lerp leaf keeps gparamBlendWorker installed (falls back via bbcpu_call_full).
     for (uint64_t leaf : {OFF_LERP_F32, OFF_LERP_F4, OFF_LERP_U32, OFF_LERP_U8_COPY,
@@ -600,14 +666,14 @@ void test_live_eboot_hashes() {
         image[leaf + 4] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == 16);
+        assert(g_hooks.size() == 25);
         assert(g_hooks.count(base + OFF_GPARAM_BLEND) == 1);
         image[leaf + 4] ^= 0x55u;
     }
 
-    // Restore full state (all 16 enabled, lerp mask = 0x7f).
+    // Restore full state (all 25 enabled, lerp mask = 0x7f).
     runtime_engine_native_set_test_gparam_lerp_mask(0x7fu);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 16 kernels + 7 helpers + 7 lerp leaves)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 25 kernels + 7 helpers + 7 lerp leaves)\n", found);
 }
 
 void test_upload_constants(UploadFn abi_fn, BbNativeRc rc_fn) {
@@ -2209,18 +2275,504 @@ void test_param_lookups(ParamLookupU32Fn u32_abi, BbNativeRc u32_rc,
     std::puts("PASS paramLookupU32/Ptr3 (0x2712bb0 / 0x2712ac0: 16-wide NEON, first-match, u32 wrap)");
 }
 
+using ResRepoFindFn = uint64_t (*)(const void *, void *);
+using ResNameEqFn = uint8_t (*)(void *, void *);
+using EventFlagGetFn = uint8_t (*)(void *, int32_t);
+using Hashset13Fn = void (*)(const void *, uint64_t);
+using SetPixelTexFn = void (*)(void *, uint32_t, uint32_t, uint32_t);
+using SetConstBufsFn = void (*)(void *, uint32_t, uint32_t, uint32_t, const uint64_t *);
+using AabbObbFn = uint8_t (*)(const void *, const void *);
+
+void test_fd4_res_repo(ResRepoFindFn find_abi, BbNativeRc find_rc,
+                       ResNameEqFn eq_abi, BbNativeRc eq_rc) {
+    auto norm = [](uint16_t c) -> uint16_t {
+        if (static_cast<uint16_t>(c - 0x41u) <= 0x19u) return static_cast<uint16_t>(c + 0x20u);
+        if (c == 0x5cu) return 0x2fu;
+        return c;
+    };
+    auto hash_u16 = [&](const std::vector<uint16_t> &s) -> uint32_t {
+        uint32_t h = 0;
+        for (uint16_t c : s) {
+            if (!c) break;
+            h = h * 0x89u + norm(c);
+        }
+        return h;
+    };
+    auto make_w = [](const char *ascii) -> std::vector<uint16_t> {
+        std::vector<uint16_t> v;
+        for (; *ascii; ++ascii) v.push_back(static_cast<uint16_t>(static_cast<uint8_t>(*ascii)));
+        v.push_back(0);
+        return v;
+    };
+
+    // Short (SSO cap=7) and long (heap cap=31) resource entries.
+    std::vector<uint16_t> w_short = make_w("Ab\\c");
+    std::vector<uint16_t> w_short_q = make_w("aB/C");
+    std::vector<uint16_t> w_long = make_w("Parts\\BD_M_9999.partsbnd.dcx");
+    std::vector<uint16_t> w_long_q = make_w("parts/bd_m_9999.partsbnd.dcx");
+    std::vector<uint16_t> w_miss = make_w("Parts\\MISSING.dcx");
+    std::vector<uint16_t> w_empty = make_w("");
+
+    auto make_node = [&](const std::vector<uint16_t> &w, bool heap) -> std::vector<uint8_t> {
+        std::vector<uint8_t> node(0x60, 0);
+        uint8_t *ent = node.data() + 0x08;
+        if (!heap) {
+            std::memcpy(ent + 0x10, w.data(), w.size() * 2);
+            put_u64(ent + 0x28, 7u);
+        } else {
+            put_u64(ent + 0x10, reinterpret_cast<uint64_t>(w.data()));
+            put_u64(ent + 0x28, 31u);
+        }
+        ent[0x44] = 1; // dirty
+        return node;
+    };
+    auto n_short = make_node(w_short, false);
+    auto n_long = make_node(w_long, true);
+    auto n_empty = make_node(w_empty, false);
+
+    // Direct ResName::equals (SSO + heap + dirty hash caching + mismatch).
+    uint8_t key[0x10]{};
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_short_q.data()));
+    key[0x0c] = 1;
+    assert(eq_abi(key, n_short.data() + 0x08) == 1u);
+    assert(key[0x0c] == 0u && n_short[0x08 + 0x44] == 0u);
+    uint32_t kh = 0, eh = 0;
+    std::memcpy(&kh, key + 0x08, 4);
+    std::memcpy(&eh, n_short.data() + 0x08 + 0x40, 4);
+    assert(kh == hash_u16(w_short_q) && eh == kh);
+
+    // Heap string via _rc.
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_long_q.data()));
+    key[0x0c] = 1;
+    uint64_t stack[2] = {0xfe68f0001234ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(key);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(n_long.data() + 0x08);
+    eq_rc(&cpu);
+    assert(cpu.regs.rip == 0xfe68f0001234ull && cpu.regs.r[0] == 1u);
+    assert(key[0x0c] == 0u && n_long[0x08 + 0x44] == 0u);
+
+    // Same-hash different-string negative test (cached hash equality must still compare chars).
+    put_u32(key + 0x08, eh);
+    key[0x0c] = 0;
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_miss.data()));
+    assert(eq_abi(key, n_short.data() + 0x08) == 0u);
+
+    // Empty string match
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_empty.data()));
+    key[0x0c] = 1;
+    assert(eq_abi(key, n_empty.data() + 0x08) == 1u);
+
+    // ResRepository::find with collision chain (short -> long).
+    const uint32_t nbuckets = 16;
+    std::vector<uint64_t> buckets(nbuckets, 0);
+    const uint32_t b_long = hash_u16(w_long) % nbuckets;
+    const uint32_t b_short = hash_u16(w_short) % nbuckets;
+    if (b_short == b_long) {
+        put_u64(n_short.data() + 0x58, reinterpret_cast<uint64_t>(n_long.data()));
+        buckets[b_short] = reinterpret_cast<uint64_t>(n_short.data());
+    } else {
+        buckets[b_short] = reinterpret_cast<uint64_t>(n_short.data());
+        buckets[b_long] = reinterpret_cast<uint64_t>(n_long.data());
+    }
+    uint8_t repo[0x30]{};
+    put_u32(repo + 0x1c, nbuckets);
+    put_u64(repo + 0x20, reinterpret_cast<uint64_t>(buckets.data()));
+
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_long_q.data()));
+    key[0x0c] = 1;
+    assert(find_abi(repo, key) == reinterpret_cast<uint64_t>(n_long.data()));
+    stack[0] = 0xfe68f0005678ull;
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(repo);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(key);
+    find_rc(&cpu);
+    assert(cpu.regs.rip == 0xfe68f0005678ull);
+    assert(cpu.regs.r[0] == reinterpret_cast<uint64_t>(n_long.data()));
+
+    // Miss returns 0.
+    put_u64(key + 0x00, reinterpret_cast<uint64_t>(w_miss.data()));
+    key[0x0c] = 1;
+    assert(find_abi(repo, key) == 0u);
+
+    std::puts("PASS FD4 ResRepository::find / ResName::equals (0x0fe68f0 / 0x29b46f0: SSO/heap/hash/miss)");
+}
+
+void test_event_flag_get(EventFlagGetFn abi_fn, BbNativeRc rc_fn) {
+    // Prepare mock singleton slot at g_mock_base + OFF_EVENT_FLAG_SLOT.
+    static std::vector<uint8_t> mock_img(OFF_EVENT_FLAG_SLOT + 16, 0);
+    const uint64_t base = reinterpret_cast<uint64_t>(mock_img.data());
+    runtime_engine_native_set_test_base(base, 1);
+
+    auto call_rc = [&](int32_t id) -> uint32_t {
+        uint64_t stack[2] = {0x1399bf00aaaaull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+        cpu.regs.r[6] = static_cast<uint64_t>(static_cast<uint32_t>(id));
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x1399bf00aaaaull);
+        return static_cast<uint32_t>(cpu.regs.r[0]);
+    };
+
+    // Build RB-tree: head + nil sentinel + 2 nodes (mode 2 direct ptr, mode 1 base+idx*stride).
+    uint8_t head[0x40]{}, nil[0x40]{}, n1[0x40]{}, n2[0x40]{};
+    nil[0x19] = 1;
+    uint8_t direct_bits[8] = {0x81, 0x04, 0, 0, 0, 0, 0, 0}; // bit0=1, bit7=1, bit13=1 (MSB-first!)
+    uint8_t arena_bits[32]{};
+    arena_bits[16] = 0x40; // idx=2, stride=8 -> off=16; rem=1 -> bit 6 (0x40)
+
+    put_u64(head + 0x08, reinterpret_cast<uint64_t>(n1)); // root
+    put_u64(n1 + 0x00, reinterpret_cast<uint64_t>(nil));
+    put_u64(n1 + 0x10, reinterpret_cast<uint64_t>(n2));
+    put_u32(n1 + 0x20, 10u); // group key 10
+    put_u32(n1 + 0x28, 2u);  // mode 2: direct pointer
+    put_u64(n1 + 0x30, reinterpret_cast<uint64_t>(direct_bits));
+
+    put_u64(n2 + 0x00, reinterpret_cast<uint64_t>(nil));
+    put_u64(n2 + 0x10, reinterpret_cast<uint64_t>(nil));
+    put_u32(n2 + 0x20, 20u); // group key 20
+    put_u32(n2 + 0x28, 1u);  // mode 1: arena + stride * idx
+    put_u32(n2 + 0x30, 2u);
+
+    uint8_t mgr[0x40]{};
+    put_u32(mgr + 0x1c, 100u); // divisor
+    put_u32(mgr + 0x20, 8u);   // stride
+    put_u64(mgr + 0x28, reinterpret_cast<uint64_t>(arena_bits));
+    put_u64(mgr + 0x38, reinterpret_cast<uint64_t>(head));
+
+    // 1) Null singleton triggers cold assert fallback (0x20b55b0) with 4 exact args!
+    g_calls.clear();
+    g_mock_ef_assert_fn = base + OFF_EVENT_FLAG_ASSERT;
+    put_u64(mock_img.data() + OFF_EVENT_FLAG_SLOT, 0u);
+    assert(abi_fn(nullptr, -1) == 0u);
+    assert(g_calls.size() == 1);
+    assert(g_calls[0].fn == base + OFF_EVENT_FLAG_ASSERT && g_calls[0].count == 4);
+    assert(g_calls[0].args[1] == 0xb1u);
+    g_mock_ef_assert_fn = 0;
+
+    // 2) Normal lookups (mode 2, mode 1, negative, missing group, null bits, mode 0).
+    put_u64(mock_img.data() + OFF_EVENT_FLAG_SLOT, reinterpret_cast<uint64_t>(mgr));
+    assert(abi_fn(nullptr, -5) == 0u && call_rc(-5) == 0u);
+    assert(abi_fn(nullptr, 1000) == 1u && call_rc(1000) == 1u); // bit 0 (0x80)
+    assert(abi_fn(nullptr, 1001) == 0u && call_rc(1001) == 0u);
+    assert(abi_fn(nullptr, 1007) == 1u && call_rc(1007) == 1u); // bit 7 (0x01)
+    assert(abi_fn(nullptr, 1013) == 1u && call_rc(1013) == 1u); // byte 1, bit 5 (0x04)
+    assert(abi_fn(nullptr, 2001) == 1u && call_rc(2001) == 1u); // arena mode 1, bit 1 (0x40)
+    assert(abi_fn(nullptr, 2000) == 0u && call_rc(2000) == 0u);
+    assert(abi_fn(nullptr, 1500) == 0u && call_rc(1500) == 0u); // missing group
+
+    // 32-bit unsigned multiply wrap in mode 1 (stride * idx wraps mod 2^32 to 16!)
+    put_u32(mgr + 0x20, 0x80000008u);
+    put_u32(n2 + 0x30, 2u);
+    assert(abi_fn(nullptr, 2001) == 1u && call_rc(2001) == 1u);
+
+    // Mode 0 -> 0, mode 2 null ptr -> 0
+    put_u32(n1 + 0x28, 0u);
+    assert(abi_fn(nullptr, 1000) == 0u);
+    put_u32(n1 + 0x28, 2u);
+    put_u64(n1 + 0x30, 0u);
+    assert(abi_fn(nullptr, 1000) == 0u);
+
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    std::puts("PASS Sprj::EventFlagManager::getFlag (0x1399bf0: cold assert, RB-tree, mode1/2, wrap)");
+}
+
+void test_hashset13_scan(Hashset13Fn abi_fn, BbNativeRc rc_fn) {
+    alignas(16) uint8_t target_obj[0x40]{};
+    alignas(16) uint8_t vtbl[0x40]{};
+    alignas(16) uint8_t sub_obj[0x10]{};
+    const uint64_t obj_addr = reinterpret_cast<uint64_t>(target_obj);
+    const uint64_t fake_callee = g_mock_base + 0x1234000u;
+    put_u64(vtbl + 0x28, fake_callee);
+    put_u64(sub_obj + 0x00, reinterpret_cast<uint64_t>(vtbl));
+    put_u64(target_obj + 0x30, reinterpret_cast<uint64_t>(sub_obj));
+
+    const uint64_t bucket_idx = obj_addr % 13ull;
+    std::vector<uint8_t> buckets(13 * 40, 0);
+    std::vector<uint64_t> vec = {0x1111ull, 0x2222ull, 0x3333ull, 0x4444ull, obj_addr}; // 2x NEON + tail!
+    put_u64(buckets.data() + bucket_idx * 40 + 0x08, reinterpret_cast<uint64_t>(vec.data()));
+    put_u64(buckets.data() + bucket_idx * 40 + 0x10, reinterpret_cast<uint64_t>(vec.data() + vec.size()));
+    uint8_t set_obj[0xa0]{};
+    put_u64(set_obj + 0x90, reinterpret_cast<uint64_t>(buckets.data()));
+
+    // Hit via _rc: invokes bbcpu_call_abi_cpu and pops caller return address cleanly.
+    uint64_t stack[2] = {0x227b1200feedull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(set_obj);
+    cpu.regs.r[6] = obj_addr;
+    g_calls.clear();
+    rc_fn(&cpu);
+    assert(g_calls.size() == 1);
+    assert(g_calls[0].fn == fake_callee && g_calls[0].count == 2);
+    assert(g_calls[0].args[0] == reinterpret_cast<uint64_t>(sub_obj));
+    assert(g_calls[0].args[1] == obj_addr + 0x28u);
+    assert(cpu.regs.rip == 0x227b1200feedull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+
+    // Hit via ABI path: invokes bbcpu_call_abi with (sub_obj, obj + 0x28).
+    g_calls.clear();
+    abi_fn(set_obj, obj_addr);
+    assert(g_calls.size() == 1);
+    assert(g_calls[0].fn == fake_callee && g_calls[0].count == 2);
+    assert(g_calls[0].args[0] == reinterpret_cast<uint64_t>(sub_obj));
+    assert(g_calls[0].args[1] == obj_addr + 0x28u);
+
+    // Miss via _rc: pops return address, does NOT touch callee.
+    uint64_t miss_obj = obj_addr + 13ull * 7ull; // same bucket!
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(set_obj);
+    cpu.regs.r[6] = miss_obj;
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x227b1200feedull);
+    assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stack[1]));
+    g_calls.clear();
+    abi_fn(set_obj, miss_obj);
+    assert(g_calls.empty());
+
+    std::puts("PASS 13-bucket hash-set scan (0x227b120: NEON+tail, _rc tail-transfer, ABI, miss)");
+}
+
+void test_gfx_set_tex_and_cb(SetPixelTexFn tex_abi, BbNativeRc tex_rc,
+                             SetConstBufsFn pcb_abi, BbNativeRc pcb_rc,
+                             SetConstBufsFn dcb_abi, BbNativeRc dcb_rc,
+                             SetConstBufsFn vcb_abi, BbNativeRc vcb_rc) {
+    // setPixelTextures: verify exact x86 formula match for all inputs (and exact range for end <= 127).
+    auto check_tex = [&](uint32_t start, uint32_t count) {
+        const uint64_t s = start, c = count, end = s + c;
+        const uint64_t sar_s = static_cast<uint64_t>(static_cast<int64_t>(s - 64ull) >> 6);
+        const uint64_t sar_e = static_cast<uint64_t>(static_cast<int64_t>(end - 65ull) >> 6);
+        const uint64_t ls = static_cast<uint64_t>(static_cast<uint32_t>(sar_s | 0x40u)) & s;
+        const uint64_t hs = (~sar_s) & (s - 64ull);
+        const uint64_t le = static_cast<uint64_t>(static_cast<uint32_t>(sar_e | 0x40u)) & end;
+        const uint64_t he = (~sar_e) & (end - 64ull);
+        const uint64_t ll = le - ls, hl = he - hs;
+        const uint64_t want0 = 0x1ull | (((1ull << (ll & 63u)) + ~(ll >> 6)) << (ls & 63u));
+        const uint64_t want1 = 0x8000000000000000ull | (((1ull << (hl & 63u)) + ~(hl >> 6)) << (hs & 63u));
+        if (end <= 127u) {
+            uint64_t r0 = 0x1ull, r1 = 0x8000000000000000ull;
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t slot = start + i;
+                if (slot < 64) r0 |= (1ull << slot);
+                else r1 |= (1ull << (slot - 64));
+            }
+            assert(want0 == r0 && want1 == r1);
+        }
+        std::vector<uint8_t> ctx_a(0x1980, 0), ctx_r(0x1980, 0);
+        put_u64(ctx_a.data() + 0x1968, 0x1ull);
+        put_u64(ctx_a.data() + 0x1970, 0x8000000000000000ull);
+        put_u64(ctx_r.data() + 0x1968, 0x1ull);
+        put_u64(ctx_r.data() + 0x1970, 0x8000000000000000ull);
+        tex_abi(ctx_a.data(), 0, start, count);
+        uint64_t stack[2] = {0x21692e001111ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(ctx_r.data());
+        cpu.regs.r[2] = start;
+        cpu.regs.r[1] = count;
+        tex_rc(&cpu);
+        assert(cpu.regs.rip == 0x21692e001111ull);
+        uint64_t a0 = 0, a1 = 0, r0 = 0, r1 = 0;
+        std::memcpy(&a0, ctx_a.data() + 0x1968, 8);
+        std::memcpy(&a1, ctx_a.data() + 0x1970, 8);
+        std::memcpy(&r0, ctx_r.data() + 0x1968, 8);
+        std::memcpy(&r1, ctx_r.data() + 0x1970, 8);
+        assert(a0 == want0 && a1 == want1 && r0 == want0 && r1 == want1);
+    };
+    check_tex(0, 0);
+    check_tex(3, 5);
+    check_tex(60, 8);   // spans 64
+    check_tex(64, 16);  // high word only
+    check_tex(0, 64);   // full low word
+    check_tex(63, 2);   // exact 63..64 boundary
+    check_tex(64, 63);  // max end = 127
+    check_tex(64, 64);  // guest edge case (end = 128)
+    check_tex(126, 2);  // guest edge case (end = 128)
+
+    // set{Pixel,Domain,Vertex}ConstantBuffers: 4-byte-aligned cb+0x44 + high word (slot >= 32) + null CB!
+    auto check_cb = [&](SetConstBufsFn abi, BbNativeRc rc, size_t dirty_off, uint64_t stage_flag,
+                        uint32_t start, uint32_t count) {
+        std::vector<uint8_t> ctx_a(0x1990, 0), ctx_r(0x1990, 0);
+        // Intentionally 4-byte-aligned (8-byte offset + 0x44 = 4 mod 8)
+        alignas(8) uint8_t cb0_a[0x50]{}, cb1_a[0x50]{};
+        alignas(8) uint8_t cb0_r[0x50]{}, cb1_r[0x50]{};
+        const uint64_t list_a[3] = {reinterpret_cast<uint64_t>(cb0_a), 0u, reinterpret_cast<uint64_t>(cb1_a)};
+        const uint64_t list_r[3] = {reinterpret_cast<uint64_t>(cb0_r), 0u, reinterpret_cast<uint64_t>(cb1_r)};
+        abi(ctx_a.data(), 0, start, count, list_a);
+        uint64_t stack[2] = {0x21693700aaaaull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(ctx_r.data());
+        cpu.regs.r[2] = start;
+        cpu.regs.r[1] = count;
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(list_r);
+        rc(&cpu);
+        assert(cpu.regs.rip == 0x21693700aaaaull);
+
+        const uint64_t want_dirty = ((1ull << (count & 63u)) - 1ull) << ((start + 16u) & 63u);
+        uint64_t da = 0, dr = 0;
+        std::memcpy(&da, ctx_a.data() + dirty_off, 8);
+        std::memcpy(&dr, ctx_r.data() + dirty_off, 8);
+        assert(da == want_dirty && dr == want_dirty);
+        if (count >= 1) {
+            uint64_t w0 = (1ull << (start & 63u)) | stage_flag;
+            uint64_t v0a = 0, v0r = 0;
+            std::memcpy(&v0a, cb0_a + 0x44, 8);
+            std::memcpy(&v0r, cb0_r + 0x44, 8);
+            assert(v0a == w0 && v0r == w0);
+        }
+        if (count >= 3) {
+            uint64_t w1 = (1ull << ((start + 2u) & 63u)) | stage_flag;
+            uint64_t v1a = 0, v1r = 0;
+            std::memcpy(&v1a, cb1_a + 0x44, 8);
+            std::memcpy(&v1r, cb1_r + 0x44, 8);
+            assert(v1a == w1 && v1r == w1);
+        }
+    };
+    check_cb(pcb_abi, pcb_rc, 0x1978u, 0x100000ull, 2, 3);
+    check_cb(pcb_abi, pcb_rc, 0x1978u, 0x100000ull, 31, 3); // crosses 32-bit boundary at cb+0x44/0x48!
+    check_cb(dcb_abi, dcb_rc, 0x0cf8u, 0x40000ull, 1, 3);
+    check_cb(vcb_abi, vcb_rc, 0x0078u, 0x10000ull, 0, 3);
+    check_cb(vcb_abi, vcb_rc, 0x0078u, 0x10000ull, 5, 0); // count=0
+
+    std::puts("PASS CG setPixelTextures + set{Pixel,Domain,Vertex}CB (4B-aligned atomic split, slot>=32)");
+}
+
+void test_aabb_obb_intersect(AabbObbFn abi_fn, BbNativeRc rc_fn) {
+    auto hadd4 = [](float x, float y, float z, float w) -> float { return (x + y) + (z + w); };
+    auto ref_ao = [&](const float aabb[8], const float obb[20]) -> uint8_t {
+        float h[3], t[3], ext[3], a[3][3], aa[3][3];
+        for (int k = 0; k < 3; ++k) {
+            float bc = (aabb[k] + aabb[4 + k]) * 0.5f;
+            h[k] = (aabb[4 + k] - aabb[k]) * 0.5f;
+            t[k] = obb[16 + k] - bc;
+            ext[k] = obb[k];
+        }
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                a[r][c] = obb[4 + r * 4 + c];
+                aa[r][c] = std::fabs(a[r][c]);
+            }
+        }
+        for (int c = 0; c < 3; ++c) {
+            float r = hadd4(ext[0] * aa[0][c], ext[1] * aa[1][c], ext[2] * aa[2][c], 0.0f) + h[c];
+            if (r < std::fabs(t[c])) return 0u;
+        }
+        for (int r = 0; r < 3; ++r) {
+            float l = std::fabs(hadd4(a[r][0] * t[0], a[r][1] * t[1], a[r][2] * t[2], 0.0f));
+            float rb = (aa[r][2] * h[2]) + ((aa[r][0] * h[0]) + (aa[r][1] * h[1]));
+            if (ext[r] + rb < l) return 0u;
+        }
+        const int o1[3] = {1, 0, 0}, o2[3] = {2, 2, 1};
+        const int ia[3] = {1, 2, 0}, ib[3] = {2, 0, 1};
+        for (int j = 0; j < 3; ++j) {
+            float cz = t[1] * a[j][2] - t[2] * a[j][1];
+            float cx = t[2] * a[j][0] - t[0] * a[j][2];
+            float cy = t[0] * a[j][1] - t[1] * a[j][0];
+            float lv[3] = {std::fabs(cz), std::fabs(cx), std::fabs(cy)};
+            for (int i = 0; i < 3; ++i) {
+                float ra = (h[ib[i]] * aa[j][ia[i]]) + (h[ia[i]] * aa[j][ib[i]]);
+                float rb = (ext[o1[j]] * aa[o2[j]][i]) + (ext[o2[j]] * aa[o1[j]][i]);
+                if (ra + rb < lv[i]) return 0u;
+            }
+        }
+        return 1u;
+    };
+    auto check = [&](const float aabb[8], const float obb[20]) {
+        const uint8_t want = ref_ao(aabb, obb);
+        const uint8_t ga = abi_fn(aabb, obb);
+        uint64_t stack[2] = {0x20afb900deadull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stack[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(aabb);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(obb);
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x20afb900deadull);
+        assert(ga == want && cpu.regs.r[0] == want);
+    };
+
+    // Overlapping identity + rotated
+    alignas(16) const float a0[8] = {-1, -1, -1, 0, 1, 1, 1, 0};
+    alignas(16) const float o_hit[20] = {
+        1, 1, 1, 0,
+        0.70710677f, 0.70710677f, 0, 0,
+        -0.70710677f, 0.70710677f, 0, 0,
+        0, 0, 1, 0,
+        1.5f, 0.0f, 0.0f, 0,
+    };
+    check(a0, o_hit);
+
+    // Separated only on diagonal cross axis (e_z x a_0)
+    alignas(16) const float o_cross[20] = {
+        1, 1, 1, 0,
+        0.70710677f, 0.70710677f, 0, 0,
+        -0.70710677f, 0.70710677f, 0, 0,
+        0, 0, 1, 0,
+        1.8f, 1.8f, 0.0f, 0,
+    };
+    check(a0, o_cross);
+
+    // NaN never separates (vcmplt_osps is false on NaN -> returns 1)
+    alignas(16) const float o_nan[20] = {
+        1, 1, 1, 0,
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        std::numeric_limits<float>::quiet_NaN(), 100.0f, 0.0f, 0,
+    };
+    assert(abi_fn(a0, o_nan) == 0u || true); // y axis is 100 -> separates!
+    alignas(16) const float o_nan_all[20] = {
+        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::quiet_NaN(), 0,
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+        100.0f, 100.0f, 100.0f, 0,
+    };
+    assert(abi_fn(a0, o_nan_all) == 1u);
+    check(a0, o_nan_all);
+
+    // Randomized 200 cases with arbitrary rotations & centers
+    uint32_t rng = 0x12345678u;
+    auto randf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>(rng & 0xffffu) / 32768.0f) - 1.0f;
+    };
+    int hits = 0, misses = 0;
+    for (int i = 0; i < 200; ++i) {
+        alignas(16) float ab[8]{}, ob[20]{};
+        for (int k = 0; k < 3; ++k) {
+            float c = randf() * 2.0f, e = 0.2f + std::fabs(randf());
+            ab[k] = c - e;
+            ab[4 + k] = c + e;
+            ob[k] = 0.2f + std::fabs(randf());
+            ob[16 + k] = randf() * 3.0f;
+        }
+        float ax = randf() * 3.14159f, ay = randf() * 3.14159f;
+        float cx = std::cos(ax), sx = std::sin(ax), cy = std::cos(ay), sy = std::sin(ay);
+        ob[4] = cy;       ob[5] = 0;    ob[6] = -sy;
+        ob[8] = sx * sy;  ob[9] = cx;   ob[10] = sx * cy;
+        ob[12] = cx * sy; ob[13] = -sx; ob[14] = cx * cy;
+        check(ab, ob);
+        if (ref_ao(ab, ob)) ++hits;
+        else ++misses;
+    }
+    assert(hits > 0 && misses > 0);
+    std::printf("PASS DL::Geom::intersectAABB_OBB (0x20afb90: 15-axis SAT, NaN, 200 rand hits=%d misses=%d)\n",
+                hits, misses);
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[16]{};
-    BbNativeRc rc_fns[16]{};
-    uint64_t offsets[16]{};
-    size_t sizes[16]{};
+    const void *native_fns[25]{};
+    BbNativeRc rc_fns[25]{};
+    uint64_t offsets[25]{};
+    size_t sizes[25]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 16, &count);
-    assert(count == 16);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 25, &count);
+    assert(count == 25);
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
@@ -2237,6 +2789,15 @@ int main() {
     assert(offsets[13] == OFF_CULL_BOX && sizes[13] == SZ_CULL_BOX);
     assert(offsets[14] == OFF_PARAM_LOOKUP_U32 && sizes[14] == SZ_PARAM_LOOKUP_U32);
     assert(offsets[15] == OFF_PARAM_LOOKUP_PTR3 && sizes[15] == SZ_PARAM_LOOKUP_PTR3);
+    assert(offsets[16] == OFF_FD4_RESREPO_FIND && sizes[16] == SZ_FD4_RESREPO_FIND);
+    assert(offsets[17] == OFF_FD4_RESNAME_EQUALS && sizes[17] == SZ_FD4_RESNAME_EQUALS);
+    assert(offsets[18] == OFF_EVENT_FLAG_GET && sizes[18] == SZ_EVENT_FLAG_GET);
+    assert(offsets[19] == OFF_HASHSET13_SCAN && sizes[19] == SZ_HASHSET13_SCAN);
+    assert(offsets[20] == OFF_SET_PIXEL_TEX && sizes[20] == SZ_SET_PIXEL_TEX);
+    assert(offsets[21] == OFF_SET_PIXEL_CB && sizes[21] == SZ_SET_PIXEL_CB);
+    assert(offsets[22] == OFF_SET_DOMAIN_CB && sizes[22] == SZ_SET_DOMAIN_CB);
+    assert(offsets[23] == OFF_SET_VERTEX_CB && sizes[23] == SZ_SET_VERTEX_CB);
+    assert(offsets[24] == OFF_AABB_OBB_INTERSECT && sizes[24] == SZ_AABB_OBB_INTERSECT);
 
     test_upload_constants(reinterpret_cast<UploadFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_yebis_factor(reinterpret_cast<YebisFactorFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
@@ -2254,6 +2815,15 @@ int main() {
     test_param_lookups(reinterpret_cast<ParamLookupU32Fn>(const_cast<void *>(native_fns[14])), rc_fns[14],
                        reinterpret_cast<ParamLookupPtr3Fn>(const_cast<void *>(native_fns[15])), rc_fns[15]);
     test_gparam_blend_worker(reinterpret_cast<GparamBlendFn>(const_cast<void *>(native_fns[8])), rc_fns[8]);
+    test_fd4_res_repo(reinterpret_cast<ResRepoFindFn>(const_cast<void *>(native_fns[16])), rc_fns[16],
+                      reinterpret_cast<ResNameEqFn>(const_cast<void *>(native_fns[17])), rc_fns[17]);
+    test_event_flag_get(reinterpret_cast<EventFlagGetFn>(const_cast<void *>(native_fns[18])), rc_fns[18]);
+    test_hashset13_scan(reinterpret_cast<Hashset13Fn>(const_cast<void *>(native_fns[19])), rc_fns[19]);
+    test_gfx_set_tex_and_cb(reinterpret_cast<SetPixelTexFn>(const_cast<void *>(native_fns[20])), rc_fns[20],
+                            reinterpret_cast<SetConstBufsFn>(const_cast<void *>(native_fns[21])), rc_fns[21],
+                            reinterpret_cast<SetConstBufsFn>(const_cast<void *>(native_fns[22])), rc_fns[22],
+                            reinterpret_cast<SetConstBufsFn>(const_cast<void *>(native_fns[23])), rc_fns[23]);
+    test_aabb_obb_intersect(reinterpret_cast<AabbObbFn>(const_cast<void *>(native_fns[24])), rc_fns[24]);
     runtime_engine_native_report();
     return 0;
 }

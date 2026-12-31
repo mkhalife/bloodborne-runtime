@@ -970,20 +970,14 @@ public:
         });
     }
 
-    /// A label the guest waits on, as the portable label (vk_gpu_labels.cpp) the layer encoded:
-    /// after all earlier work, the high word before the low word the guest polls.
+    /// A label the guest waits on, coalesced into one staging allocation and one encoder
+    /// (preserving single aligned 64-bit write or strict hi-before-lo ordering for guest polling).
     void WriteLabel(u64 buffer, u64 offset, u64 value, u32 num_bytes) override {
         scheduler.Record([buffer = AsBuffer(buffer), offset, value, num_bytes](vk::CommandBuffer cmd) {
             Encode(cmd, [&](MetalFrame::Owned& o) {
                 FlushDeferImpl(o, FlushReason::Barrier, true);
                 MetalFrame::Barrier(o);
-                if (num_bytes == 8) {
-                    const u32 high = u32(value >> 32);
-                    MetalFrame::UpdateBuffer(o, buffer, offset + 4, sizeof(high), &high);
-                    MetalFrame::Barrier(o);
-                }
-                const u32 low = u32(value);
-                MetalFrame::UpdateBuffer(o, buffer, offset, sizeof(low), &low);
+                MetalFrame::WriteLabel(o, buffer, offset, value, num_bytes);
                 MetalFrame::Barrier(o);
             });
         });

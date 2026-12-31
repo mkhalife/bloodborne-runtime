@@ -17,6 +17,12 @@
  *   - 0x071ac50 (270 B):  "TtSolve Stretch Links"
  *   - 0x0446a00 (47 B):   hkString::memClear16
  *   - 0x24c5c40 (216 B):  hkStringMap::getWithDefault
+ *   - 0x11ff110 (98 B):   Havok 16-bit quantized AABB midpoint min/max reduction
+ *   - 0x11ff0c0 (67 B):   Havok 16-bit quantized AABB min/max reduction
+ *   - 0x2b84930 (280 B):  hk1AxisSweep::collide (self-list SAP)
+ *   - 0x2b840e0 (547 B):  hk1AxisSweep::collide (two-list SAP)
+ *   - 0x24c7fe0 (71 B):   hk::PointerMap::find
+ *   - 0x0448e80 (354 B):  hk::Quaternion::setAxisAngle
  *
  * Links against runtime_havok_native.c compiled as strict C11 with mocked bbcpu registration
  * hooks, testing both ABI and _rc entrypoints plus real eboot.elf raw & patched FNV-1a hashes
@@ -156,6 +162,24 @@ enum : uint64_t {
 
     OFF_STRING_MAP_GET = 0x24c5c40u,
     SIZE_STRING_MAP_GET = 0x0d8u,
+
+    OFF_AABB_U16_MID = 0x11ff110u,
+    SIZE_AABB_U16_MID = 0x062u,
+
+    OFF_AABB_S16_MINMAX = 0x11ff0c0u,
+    SIZE_AABB_S16_MINMAX = 0x043u,
+
+    OFF_AXIS_SWEEP_SELF = 0x2b84930u,
+    SIZE_AXIS_SWEEP_SELF = 0x118u,
+
+    OFF_AXIS_SWEEP_TWO = 0x2b840e0u,
+    SIZE_AXIS_SWEEP_TWO = 0x223u,
+
+    OFF_POINTER_MAP_FIND = 0x24c7fe0u,
+    SIZE_POINTER_MAP_FIND = 0x047u,
+
+    OFF_QUAT_SET_AXIS_ANGLE = 0x0448e80u,
+    SIZE_QUAT_SET_AXIS_ANGLE = 0x162u,
 
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_SOLVE_STRETCH_BEGIN = 0x47af18cu,
@@ -627,7 +651,7 @@ void test_eboot_hashes(const char *path) {
     }
 
     // Only allocate up to 0x2576600 (covers all 5 tested kernels; rest doesn't matter for hash check).
-    const size_t img_size = std::min<size_t>(max_va, 0x2577000u);
+    const size_t img_size = std::min<size_t>(max_va, 0x2b85000u);
     std::vector<uint8_t> img(img_size, 0);
     for (const auto &s : segs) {
         if (s.vaddr >= img_size) continue;
@@ -652,6 +676,8 @@ void test_eboot_hashes(const char *path) {
         OFF_ROT_FROM_QUAT, OFF_MAT3_MUL, OFF_MAT4_SET_TRANSFORM,
         OFF_OUTPUT_CONV, OFF_INPUT_CONV, OFF_SOLVE_TRI_IMPULSES,
         OFF_SOLVE_STRETCH_LINKS, OFF_MEM_CLEAR16, OFF_STRING_MAP_GET,
+        OFF_AABB_U16_MID, OFF_AABB_S16_MINMAX, OFF_AXIS_SWEEP_SELF,
+        OFF_AXIS_SWEEP_TWO, OFF_POINTER_MAP_FIND, OFF_QUAT_SET_AXIS_ANGLE,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -675,6 +701,12 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_SOLVE_STRETCH_LINKS].excl_size == SIZE_SOLVE_STRETCH_LINKS);
     assert(g_hooks[base + OFF_MEM_CLEAR16].excl_size == SIZE_MEM_CLEAR16);
     assert(g_hooks[base + OFF_STRING_MAP_GET].excl_size == SIZE_STRING_MAP_GET);
+    assert(g_hooks[base + OFF_AABB_U16_MID].excl_size == SIZE_AABB_U16_MID);
+    assert(g_hooks[base + OFF_AABB_S16_MINMAX].excl_size == SIZE_AABB_S16_MINMAX);
+    assert(g_hooks[base + OFF_AXIS_SWEEP_SELF].excl_size == SIZE_AXIS_SWEEP_SELF);
+    assert(g_hooks[base + OFF_AXIS_SWEEP_TWO].excl_size == SIZE_AXIS_SWEEP_TWO);
+    assert(g_hooks[base + OFF_POINTER_MAP_FIND].excl_size == SIZE_POINTER_MAP_FIND);
+    assert(g_hooks[base + OFF_QUAT_SET_AXIS_ANGLE].excl_size == SIZE_QUAT_SET_AXIS_ANGLE);
 
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
@@ -703,7 +735,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (18/18 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (24/24 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1933,7 +1965,7 @@ int main() {
         std::memcpy(&e_phoff, elf.data() + 32, 8);
         std::memcpy(&e_phentsize, elf.data() + 54, 2);
         std::memcpy(&e_phnum, elf.data() + 56, 2);
-        const size_t img_size = 0x2577000u;
+        const size_t img_size = 0x2b85000u;
         img.assign(img_size, 0);
         for (uint16_t i = 0; i < e_phnum; ++i) {
             const uint8_t *p = elf.data() + e_phoff + static_cast<size_t>(i) * e_phentsize;
@@ -1958,13 +1990,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[18] = {};
-        BbNativeRc rc_fns[18] = {};
-        uint64_t offsets[18] = {};
-        size_t sizes[18] = {};
+        const void *native_fns[24] = {};
+        BbNativeRc rc_fns[24] = {};
+        uint64_t offsets[24] = {};
+        size_t sizes[24] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 18, &count);
-        assert(count == 18);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 24, &count);
+        assert(count == 24);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -2158,6 +2190,337 @@ int main() {
         check("coll_a", 55, 888);
         check("missing", 123456789ull, 123456789ull);
         std::printf("  PASS stringMapGet (0x24c5c40: empty, signed-byte, collision, wrap, default)\n");
+    }
+
+    // Test 0x11ff110: Havok 16-bit quantized AABB midpoint min/max reduction
+    {
+        auto hook = g_hooks.at(OFF_AABB_U16_MID);
+        using Fn = void (*)(void *, const void *, int32_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        auto ref_mid = [](uint16_t out[8], const uint16_t *in, int32_t count) {
+            int16_t mn[4], mx[4];
+            for (int k = 0; k < 4; ++k) {
+                uint32_t s = static_cast<uint32_t>(in[k]) + static_cast<uint32_t>(in[k + 4]);
+                int16_t m = static_cast<int16_t>(static_cast<uint16_t>(std::min<uint32_t>(s, 0xffffu) >> 1));
+                mn[k] = m;
+                mx[k] = m;
+            }
+            for (int32_t i = 1; i < count; ++i) {
+                const uint16_t *p = in + static_cast<size_t>(i) * 8u;
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t s = static_cast<uint32_t>(p[k]) + static_cast<uint32_t>(p[k + 4]);
+                    int16_t m = static_cast<int16_t>(static_cast<uint16_t>(std::min<uint32_t>(s, 0xffffu) >> 1));
+                    if (m < mn[k]) mn[k] = m;
+                    if (m > mx[k]) mx[k] = m;
+                }
+            }
+            std::memcpy(out, mn, 8);
+            std::memcpy(out + 4, mx, 8);
+        };
+        // Includes saturation (0xf000 + 0xf000 -> 0xffff >> 1 = 0x7fff) and signed/unsigned boundary!
+        std::vector<uint16_t> aabbs = {
+            0xf000, 0x0001, 0x8000, 0x7fff, 0xf000, 0x0002, 0x8001, 0x0000,
+            0x1000, 0x0000, 0x7fff, 0x8000, 0x1000, 0x0000, 0x7fff, 0x8000,
+            0xffff, 0x4000, 0x0000, 0x1234, 0xffff, 0x4000, 0x0000, 0x4321,
+            0x0000, 0x0000, 0xfffe, 0x0001, 0x0000, 0x0001, 0x0001, 0x0001,
+        };
+        for (int32_t cnt : {-3, 0, 1, 2, 3, 4}) {
+            alignas(16) uint16_t out_ref[8]{}, out_abi[8]{}, out_rc[8]{};
+            std::memset(out_ref, 0xcc, sizeof(out_ref));
+            std::memset(out_abi, 0xcc, sizeof(out_abi));
+            std::memset(out_rc, 0xcc, sizeof(out_rc));
+            ref_mid(out_ref, aabbs.data(), cnt);
+            fn(out_abi, aabbs.data(), cnt);
+            uint64_t stk[2] = {0x11ff1100deadull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(out_rc);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(aabbs.data());
+            cpu.regs.r[2] = static_cast<uint64_t>(static_cast<uint32_t>(cnt));
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x11ff1100deadull);
+            assert(std::memcmp(out_abi, out_ref, 16) == 0);
+            assert(std::memcmp(out_rc, out_ref, 16) == 0);
+        }
+        std::printf("  PASS aabbU16MidMinMax (0x11ff110: count<2, saturation, signed min/max)\n");
+    }
+
+    // Test 0x11ff0c0: Havok 16-bit quantized AABB min/max reduction
+    {
+        auto hook = g_hooks.at(OFF_AABB_S16_MINMAX);
+        using Fn = void (*)(void *, const void *, int32_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        auto ref_mm = [](int16_t out[8], const int16_t *in, int32_t count) {
+            int16_t mn[8], mx[8];
+            for (int k = 0; k < 8; ++k) mn[k] = mx[k] = in[k];
+            for (int32_t i = 1; i < count; ++i) {
+                const int16_t *p = in + static_cast<size_t>(i) * 8u;
+                for (int k = 0; k < 8; ++k) {
+                    if (p[k] < mn[k]) mn[k] = p[k];
+                    if (p[k] > mx[k]) mx[k] = p[k];
+                }
+            }
+            // Exact match: out[0..3] = mn[0..3], out[4..7] = mx[4..7]!
+            std::memcpy(out, mn, 8);
+            std::memcpy(out + 4, mx + 4, 8);
+        };
+        std::vector<int16_t> aabbs = {
+            -30000, 100, -5, 32767,   10, -20, 30000, -32768,
+            -32768, 50,   0, 1000,    20, -10, 32767, -100,
+             10000, -1,  99, -5000,  -50,  40, -1000,  12345,
+        };
+        for (int32_t cnt : {-1, 0, 1, 2, 3}) {
+            alignas(16) int16_t out_ref[8]{}, out_abi[8]{}, out_rc[8]{};
+            ref_mm(out_ref, aabbs.data(), cnt);
+            fn(out_abi, aabbs.data(), cnt);
+            uint64_t stk[2] = {0x11ff0c00beefull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(out_rc);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(aabbs.data());
+            cpu.regs.r[2] = static_cast<uint64_t>(static_cast<uint32_t>(cnt));
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x11ff0c00beefull);
+            assert(std::memcmp(out_abi, out_ref, 16) == 0);
+            assert(std::memcmp(out_rc, out_ref, 16) == 0);
+        }
+        std::printf("  PASS aabbS16MinMax (0x11ff0c0: count<2, signed extremes, hi/lo lanes)\n");
+    }
+
+    // Test 0x2b84930 + 0x2b840e0: hk1AxisSweep::collide (self & two-list)
+    {
+        struct SapElem {
+            uint16_t min_x, min_y, min_z, key_lo;
+            uint16_t max_x, max_y, max_z, key_hi;
+        };
+        static_assert(sizeof(SapElem) == 16);
+        auto pack_key = [](const SapElem &e) -> uint32_t {
+            return static_cast<uint32_t>(e.key_lo) | (static_cast<uint32_t>(e.key_hi) << 16);
+        };
+        auto overlap = [](const SapElem &a, const SapElem &b) -> bool {
+            return a.min_x <= b.max_x && b.min_x <= a.max_x &&
+                   a.min_y <= b.max_y && b.min_y <= a.max_y &&
+                   a.min_z <= b.max_z && b.min_z <= a.max_z;
+        };
+        std::vector<SapElem> a = {
+            {10, 10, 10, 1, 50, 50, 50, 0x10},
+            {20, 20, 20, 2, 40, 40, 40, 0x20},
+            {25, 60, 10, 3, 60, 80, 50, 0x30}, // misses y with 1,2
+            {30, 15, 15, 4, 55, 45, 45, 0x40},
+            {100, 0, 0, 5, 120, 10, 10, 0x50},
+            // 2 sentinels (loop unrolls 2-wide)
+            {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+            {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+        };
+        std::vector<SapElem> b = {
+            {5, 15, 15, 11, 35, 35, 35, 0xa0},
+            {22, 22, 22, 12, 45, 65, 45, 0xb0},
+            {45, 62, 12, 13, 70, 75, 40, 0xc0},
+            {105, 5, 5, 14, 115, 12, 12, 0xd0},
+            {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+            {0xffff, 0, 0, 0, 0xffff, 0, 0, 0},
+        };
+        const int32_t na = 5, nb = 4;
+
+        // Self-list
+        auto hself = g_hooks.at(OFF_AXIS_SWEEP_SELF);
+        using SelfFn = uint64_t (*)(const void *, int32_t, void *, int32_t, uint32_t *);
+        SelfFn self_fn = reinterpret_cast<SelfFn>(const_cast<void *>(hself.native_fn));
+        std::vector<std::pair<uint32_t, uint32_t>> want_self;
+        for (int i = 0; i < na; ++i) {
+            for (int j = i + 1; j < na; ++j) {
+                if (overlap(a[i], a[j])) want_self.push_back({pack_key(a[i]), pack_key(a[j])});
+            }
+        }
+        std::vector<uint32_t> p_abi(32, 0), p_rc(32, 0);
+        uint32_t ov_abi = 99, ov_rc = 99;
+        uint64_t n_abi = self_fn(a.data(), na, p_abi.data(), 16, &ov_abi);
+        uint64_t stk[4] = {0x2b849300aaaaull, 0, 0, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(a.data());
+        cpu.regs.r[6] = static_cast<uint64_t>(na);
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(p_rc.data());
+        cpu.regs.r[1] = 16;
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(&ov_rc);
+        hself.rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x2b849300aaaaull);
+        assert(n_abi == want_self.size() && cpu.regs.r[0] == want_self.size());
+        assert(ov_abi == 0 && ov_rc == 0);
+        for (size_t i = 0; i < want_self.size(); ++i) {
+            assert(p_abi[i * 2] == want_self[i].first && p_abi[i * 2 + 1] == want_self[i].second);
+            assert(p_rc[i * 2] == want_self[i].first && p_rc[i * 2 + 1] == want_self[i].second);
+        }
+        // Overflow count + count<=1
+        uint32_t small_out[4]{};
+        assert(self_fn(a.data(), na, small_out, 2, &ov_abi) == 2 && ov_abi == want_self.size() - 2);
+        assert(self_fn(a.data(), 1, small_out, 2, &ov_abi) == 0 && ov_abi == 0);
+
+        // Two-list
+        auto htwo = g_hooks.at(OFF_AXIS_SWEEP_TWO);
+        using TwoFn = uint64_t (*)(const void *, int32_t, const void *, int32_t, void *, int32_t, uint32_t *);
+        TwoFn two_fn = reinterpret_cast<TwoFn>(const_cast<void *>(htwo.native_fn));
+        std::vector<std::pair<uint32_t, uint32_t>> want_two;
+        for (int i = 0; i < na; ++i) {
+            for (int j = 0; j < nb; ++j) {
+                if (overlap(a[i], b[j])) want_two.push_back({pack_key(a[i]), pack_key(b[j])});
+            }
+        }
+        std::sort(want_two.begin(), want_two.end());
+        p_abi.assign(64, 0);
+        p_rc.assign(64, 0);
+        ov_abi = 99;
+        ov_rc = 99;
+        uint64_t nt_abi = two_fn(a.data(), na, b.data(), nb, p_abi.data(), 32, &ov_abi);
+        uint64_t stk2[2] = {0x2b840e00bbbbull, reinterpret_cast<uint64_t>(&ov_rc)};
+        BbCpu cpu2{};
+        cpu2.regs.r[4] = reinterpret_cast<uint64_t>(&stk2[0]);
+        cpu2.regs.r[7] = reinterpret_cast<uint64_t>(a.data());
+        cpu2.regs.r[6] = static_cast<uint64_t>(na);
+        cpu2.regs.r[2] = reinterpret_cast<uint64_t>(b.data());
+        cpu2.regs.r[1] = static_cast<uint64_t>(nb);
+        cpu2.regs.r[8] = reinterpret_cast<uint64_t>(p_rc.data());
+        cpu2.regs.r[9] = 32;
+        htwo.rc_fn(&cpu2);
+        assert(cpu2.regs.rip == 0x2b840e00bbbbull);
+        assert(cpu2.regs.r[4] == reinterpret_cast<uint64_t>(&stk2[1]));
+        assert(nt_abi == want_two.size() && cpu2.regs.r[0] == want_two.size());
+        assert(ov_abi == 0 && ov_rc == 0);
+        std::vector<std::pair<uint32_t, uint32_t>> got_abi, got_rc;
+        for (size_t i = 0; i < want_two.size(); ++i) {
+            got_abi.push_back({p_abi[i * 2], p_abi[i * 2 + 1]});
+            got_rc.push_back({p_rc[i * 2], p_rc[i * 2 + 1]});
+        }
+        std::sort(got_abi.begin(), got_abi.end());
+        std::sort(got_rc.begin(), got_rc.end());
+        assert(got_abi == want_two && got_rc == want_two);
+        // Overflow via _rc 7th stack arg
+        ov_rc = 0;
+        stk2[0] = 0x2b840e00ccccull;
+        cpu2.regs.r[4] = reinterpret_cast<uint64_t>(&stk2[0]);
+        cpu2.regs.r[9] = 2;
+        htwo.rc_fn(&cpu2);
+        assert(cpu2.regs.r[0] == 2 && ov_rc == want_two.size() - 2);
+        std::printf("  PASS hk1AxisSweep::collide (0x2b84930 / 0x2b840e0: self, two-list, 7th arg, overflow)\n");
+    }
+
+    // Test 0x24c7fe0: hk::PointerMap::find
+    {
+        auto hook = g_hooks.at(OFF_POINTER_MAP_FIND);
+        using Fn = uint64_t (*)(const void *, uint64_t, uint64_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        struct Entry { uint64_t k, v; };
+        std::vector<Entry> slots(8, {UINT64_MAX, 0});
+        auto insert = [&](uint64_t k, uint64_t v) {
+            uint32_t idx = (static_cast<uint32_t>(k >> 4) * 0x9e3779b1u) & 7u;
+            while (slots[idx].k != UINT64_MAX) idx = (idx + 1u) & 7u;
+            slots[idx] = {k, v};
+        };
+        insert(0x10000010ull, 0xaaaa1111ull);
+        insert(0x10000020ull, 0xbbbb2222ull);
+        insert(0xdeadbeef000000f0ull, 0xcccc3333ull);
+        // Force probe wrap across slot 7 -> 0.
+        uint64_t wrap_k = 0;
+        for (uint64_t c = 0x10; c < 0x10000; c += 0x10) {
+            if (((static_cast<uint32_t>(c >> 4) * 0x9e3779b1u) & 7u) == 7u) {
+                wrap_k = c;
+                break;
+            }
+        }
+        insert(wrap_k, 0x1111ull);
+        insert(wrap_k + 0x80ull, 0x2222ull); // collides at slot 7 -> wraps to 0
+
+        uint8_t map_obj[0x10]{};
+        uint64_t ptr = reinterpret_cast<uint64_t>(slots.data());
+        int32_t mask = 7;
+        std::memcpy(map_obj + 0x00, &ptr, 8);
+        std::memcpy(map_obj + 0x0c, &mask, 4);
+
+        auto check = [&](const uint8_t *m, uint64_t k, uint64_t d, uint64_t want) {
+            assert(fn(m, k, d) == want);
+            uint64_t stk[2] = {0x24c7fe009999ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(m);
+            cpu.regs.r[6] = k;
+            cpu.regs.r[2] = d;
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x24c7fe009999ull);
+            assert(cpu.regs.r[0] == want);
+        };
+        check(map_obj, 0x10000010ull, 99, 0xaaaa1111ull);
+        check(map_obj, wrap_k + 0x80ull, 99, 0x2222ull);
+        check(map_obj, 0x12345670ull, 0xfeedull, 0xfeedull);
+        uint8_t empty_map[0x10]{};
+        check(empty_map, 0x10000010ull, 0xbeefull, 0xbeefull);
+        std::printf("  PASS hk::PointerMap::find (0x24c7fe0: hit, wrap collision, miss, empty)\n");
+    }
+
+    // Test 0x0448e80: hk::Quaternion::setAxisAngle
+    {
+        auto hook = g_hooks.at(OFF_QUAT_SET_AXIS_ANGLE);
+        using Fn = void (*)(void *, const void *, float);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        auto fbits = [](uint32_t u) -> float {
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        auto ref_qaa = [&](float out[4], const float axis[4], float angle) {
+            float half = angle * 0.5f;
+            uint32_t hb = f32_bits(half);
+            uint32_t sgn = hb & 0x80000000u;
+            float ax = fbits(hb & 0x7fffffffu);
+            float y = ax * fbits(0x3fa2f983u);
+            int32_t emm2 = (y >= -2147483648.0f && y < 2147483648.0f)
+                ? static_cast<int32_t>(y) : static_cast<int32_t>(0x80000000u);
+            uint32_t j = (static_cast<uint32_t>(emm2) + 1u) & ~1u;
+            float fj = static_cast<float>(static_cast<int32_t>(j));
+            uint32_t cflip = ((~(j - 2u)) & 4u) << 29;
+            sgn ^= (j & 4u) << 29;
+            float xr = ((ax + fj * fbits(0xbf490000u)) + fj * fbits(0xb97da000u)) + fj * fbits(0xb3222169u);
+            float z = xr * xr;
+            float c = 1.0f + (((z * z) * (((z * fbits(0x37ccf5ceu) + fbits(0xbab6061au)) * z) + fbits(0x3d2aaaa5u))) - (z * 0.5f));
+            float s = xr + (xr * (z * (((z * fbits(0xb94ca1f9u) + fbits(0x3c08839eu)) * z) + fbits(0xbe2aaaa3u))));
+            uint32_t pick = ((j & 2u) == 0u) ? 0xffffffffu : 0u;
+            float s_sel = pick ? s : c;
+            float c_sel = (c - fbits((~pick) & f32_bits(c))) + (s - fbits(pick & f32_bits(s)));
+            s_sel = (s_sel < 1.0f) ? s_sel : 1.0f;
+            c_sel = (c_sel < 1.0f) ? c_sel : 1.0f;
+            float sv = fbits(f32_bits(s_sel) ^ sgn);
+            float cv = fbits(f32_bits(c_sel) ^ cflip);
+            out[0] = sv * axis[0];
+            out[1] = sv * axis[1];
+            out[2] = sv * axis[2];
+            out[3] = cv;
+        };
+        alignas(16) const float axis[4] = {0.57735026f, -0.57735026f, 0.57735026f, 99.0f};
+        const float angles[] = {
+            0.0f, -0.0f, 0.001f, -0.001f, 0.5f, 1.5707963f, 3.1415927f, -3.1415927f,
+            6.2831855f, 12.345f, -12.345f, 100.0f, std::numeric_limits<float>::quiet_NaN(),
+        };
+        for (float ang : angles) {
+            alignas(16) float ref[4]{}, abi[4]{}, rc[4]{};
+            ref_qaa(ref, axis, ang);
+            fn(abi, axis, ang);
+            uint64_t stk[2] = {0x0448e8007777ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(rc);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(axis);
+            std::memcpy(reinterpret_cast<uint8_t *>(&cpu) + 0x90u, &ang, 4);
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x0448e8007777ull);
+            for (int k = 0; k < 4; ++k) {
+                assert(f32_bits(abi[k]) == f32_bits(ref[k]));
+                assert(f32_bits(rc[k]) == f32_bits(ref[k]));
+            }
+            if (!std::isnan(ang)) {
+                assert(std::fabs(abi[3] - std::cos(ang * 0.5f)) < 1e-4f);
+                assert(std::fabs(abi[0] - std::sin(ang * 0.5f) * axis[0]) < 1e-4f);
+            }
+        }
+        std::printf("  PASS hk::Quaternion::setAxisAngle (0x0448e80: 0-ULP minimax, +/-0, pi, NaN)\n");
     }
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

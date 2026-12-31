@@ -52,6 +52,9 @@ id<MTLSamplerState> null_sampler;
 
 std::mutex scratch_pool_mutex;
 std::vector<id<MTLBuffer>> scratch_pool; ///< 8 MiB scratch buffers the GPU is done with
+constexpr u64 kUpdateStagingChunk = 256ull << 10; ///< 256 KiB pooled staging buffers for UpdateBuffer
+std::mutex update_staging_pool_mutex;
+std::vector<id<MTLBuffer>> update_staging_pool;
 
 std::mutex maps_mutex;
 std::shared_mutex samplers_mutex;
@@ -820,6 +823,9 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
     if (__builtin_expect(need_sizes, 0)) {
         sizes.fill(0);
     }
+    const bool batch_tex = (stage == Stage::Fragment || stage == Stage::Vertex);
+    std::array<__unsafe_unretained id<MTLTexture>, 32> tex_vals{};
+    u32 tex_dirty = 0;
     for (const auto& b : shader->bindings) {
         if (b.kind == Kind::PushConstants) {
             continue;
@@ -847,7 +853,17 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
             case Kind::TexelBuffer: {
                 __unsafe_unretained id<MTLTexture> tex =
                     bound && bound->texture ? bound->texture : null_texture;
-                SetTexture(o, stage, tex, slot);
+                if (batch_tex && slot < tex_vals.size()) {
+                    const void* object = (__bridge void*)tex;
+                    void*& cached = o.cache.textures[stage == Stage::Fragment][slot];
+                    if (cached != object) {
+                        cached = const_cast<void*>(object);
+                        tex_vals[slot] = tex;
+                        tex_dirty |= (1u << slot);
+                    }
+                } else {
+                    SetTexture(o, stage, tex, slot);
+                }
                 break;
             }
             case Kind::Sampler: {
@@ -858,6 +874,32 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
             }
             default:
                 break;
+            }
+        }
+    }
+    if (tex_dirty) {
+        while (tex_dirty) {
+            const u32 start = u32(std::countr_zero(tex_dirty));
+            u32 end = start + 1;
+            while (end < 32 && (tex_dirty & (1u << end))) {
+                ++end;
+            }
+            const u32 len = end - start;
+            const u32 mask = len == 32 ? ~0u : (((1u << len) - 1u) << start);
+            tex_dirty &= ~mask;
+            if (len == 1) {
+                if (stage == Stage::Fragment) {
+                    [o.render setFragmentTexture:tex_vals[start] atIndex:start];
+                } else {
+                    [o.render setVertexTexture:tex_vals[start] atIndex:start];
+                }
+            } else {
+                const NSRange range = NSMakeRange(start, len);
+                if (stage == Stage::Fragment) {
+                    [o.render setFragmentTextures:&tex_vals[start] withRange:range];
+                } else {
+                    [o.render setVertexTextures:&tex_vals[start] withRange:range];
+                }
             }
         }
     }
@@ -1316,20 +1358,32 @@ void RetainFencesUntilDone(Owned& o) {
 }
 
 void ReturnScratchWhenDone(Owned& o) {
-    if (o.scratch_used_buffers.empty()) {
-        return;
-    }
-    __block std::vector<id<MTLBuffer>> buffers = std::move(o.scratch_used_buffers);
-    o.scratch_used_buffers.clear();
-    [o.cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-      std::scoped_lock lock{scratch_pool_mutex};
-      for (id<MTLBuffer> b : buffers) {
-          if (b.length == (8ull << 20) && scratch_pool.size() < 16) {
-              scratch_pool.push_back(b);
+    if (!o.scratch_used_buffers.empty()) {
+        __block std::vector<id<MTLBuffer>> buffers = std::move(o.scratch_used_buffers);
+        o.scratch_used_buffers.clear();
+        [o.cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+          std::scoped_lock lock{scratch_pool_mutex};
+          for (id<MTLBuffer> b : buffers) {
+              if (b.length == (8ull << 20) && scratch_pool.size() < 16) {
+                  scratch_pool.push_back(b);
+              }
           }
-      }
-      MetalFrame::TimedRelease("scratch buffers", buffers);
-    }];
+          MetalFrame::TimedRelease("scratch buffers", buffers);
+        }];
+    }
+    if (!o.update_staging_used_buffers.empty()) {
+        __block std::vector<id<MTLBuffer>> buffers = std::move(o.update_staging_used_buffers);
+        o.update_staging_used_buffers.clear();
+        [o.cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+          std::scoped_lock lock{update_staging_pool_mutex};
+          for (id<MTLBuffer> b : buffers) {
+              if (b.length == kUpdateStagingChunk && update_staging_pool.size() < 16) {
+                  update_staging_pool.push_back(b);
+              }
+          }
+          MetalFrame::TimedRelease("update staging buffers", buffers);
+        }];
+    }
 }
 
 void CommitChunk(Owned& o) {
@@ -1350,6 +1404,8 @@ void CommitChunk(Owned& o) {
     o.cmd.label = @"bbport Metal path";
     o.scratch = nil; // its chunk now belongs to the committed command buffer
     o.scratch_used = 0;
+    o.update_staging = nil; // its chunk now belongs to the committed command buffer
+    o.update_staging_used = 0;
     o.chunk_draws = 0;
 }
 
@@ -2038,15 +2094,19 @@ void BindPipeline(Owned& o, VkPipelineBindPoint point, VkPipeline pipeline) {
 
 namespace {
 /// The Metal objects of one descriptor write, into `elements` (grown as needed).
-void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements);
+void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements,
+                 std::vector<id<MTLBuffer>>* keep);
 std::mutex sets_mutex;
 std::unordered_map<VkDescriptorSet, BindingMap> descriptor_sets;
+/// Retains rare unregistered ResolveFromDriver fallback buffers referenced by descriptor_sets.
+std::vector<id<MTLBuffer>> descriptor_set_fallback_keep;
 } // namespace
 
 void DescriptorSetsUpdated(u32 count, const VkWriteDescriptorSet* writes) {
     std::scoped_lock lock{sets_mutex};
     for (u32 w = 0; w < count; ++w) {
-        DecodeWrite(writes[w], descriptor_sets[writes[w].dstSet][writes[w].dstBinding].elements);
+        DecodeWrite(writes[w], descriptor_sets[writes[w].dstSet][writes[w].dstBinding].elements,
+                    &descriptor_set_fallback_keep);
     }
 }
 
@@ -2073,7 +2133,7 @@ void PushDescriptorSet(Owned& o, VkPipelineBindPoint point, u32 set, u32 count,
                                                              : o.graphics_bindings;
     o.stage_bindings_dirty |= (point == VK_PIPELINE_BIND_POINT_COMPUTE ? 0x4u : 0x3u);
     for (u32 w = 0; w < count; ++w) {
-        DecodeWrite(writes[w], bindings[(set << 16) | writes[w].dstBinding].elements);
+        DecodeWrite(writes[w], bindings[(set << 16) | writes[w].dstBinding].elements, &o.keep);
     }
 }
 
@@ -2104,6 +2164,9 @@ void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
         case BindingKind::StorageBuffer:
         case BindingKind::UniformBuffer: {
             const BufferRef ref = ResolveBuffer(reinterpret_cast<VkBuffer>(db.handle));
+            if (__builtin_expect(ref.fallback != nil, 0)) {
+                o.keep.push_back(ref.fallback);
+            }
             if ((__bridge void*)b.buffer != (__bridge void*)ref.buffer) {
                 b.buffer = ref.buffer;
             }
@@ -2178,7 +2241,8 @@ void PushDirectBindings(Owned& o, VkPipelineBindPoint point,
 }
 
 namespace {
-void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
+void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements,
+                 std::vector<id<MTLBuffer>>* keep) {
     if (elements.size() < write.dstArrayElement + write.descriptorCount) {
         elements.resize(write.dstArrayElement + write.descriptorCount);
     }
@@ -2189,6 +2253,9 @@ void DecodeWrite(const VkWriteDescriptorSet& write, BindingElements& elements) {
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
             const VkDescriptorBufferInfo& info = write.pBufferInfo[i];
             const BufferRef ref = ResolveBuffer(info.buffer);
+            if (__builtin_expect(ref.fallback != nil && keep != nullptr, 0)) {
+                keep->push_back(ref.fallback);
+            }
             if ((__bridge void*)b.buffer != (__bridge void*)ref.buffer) {
                 b.buffer = ref.buffer;
             }
@@ -2279,6 +2346,9 @@ void BindVertexBuffers(Owned& o, u32 first, u32 count, const VkBuffer* buffers,
                        const VkDeviceSize* offsets, const VkDeviceSize* strides) {
     for (u32 i = 0; i < count && first + i < o.vertex_buffers.size(); ++i) {
         const BufferRef ref = ResolveBuffer(buffers[i]);
+        if (__builtin_expect(ref.fallback != nil, 0)) {
+            o.keep.push_back(ref.fallback);
+        }
         auto& vb = o.vertex_buffers[first + i];
         vb.buffer = ref.buffer;
         vb.offset = ref.offset + offsets[i];
@@ -2291,6 +2361,9 @@ void BindVertexBuffers(Owned& o, u32 first, u32 count, const VkBuffer* buffers,
 
 void BindIndexBuffer(Owned& o, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
     const BufferRef ref = ResolveBuffer(buffer);
+    if (__builtin_expect(ref.fallback != nil, 0)) {
+        o.keep.push_back(ref.fallback);
+    }
     o.index_buffer = ref.buffer;
     o.index_offset = ref.offset + offset;
     o.index_type = type;
@@ -3120,6 +3193,12 @@ void CopyBuffer(Owned& o, VkBuffer src, VkBuffer dst, u32 count, const VkBufferC
     if (!s.buffer || !d.buffer) {
         return;
     }
+    if (__builtin_expect(s.fallback != nil, 0)) {
+        o.keep.push_back(s.fallback);
+    }
+    if (__builtin_expect(d.fallback != nil, 0)) {
+        o.keep.push_back(d.fallback);
+    }
     if (BufferAsCompute(o, s.buffer, s.offset, d.buffer, d.offset, count, regions, 0)) return;
     id<MTLBlitCommandEncoder> blit = BlitEncoder(o);
     for (u32 i = 0; i < count; ++i) {
@@ -3213,6 +3292,9 @@ void FillBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, 
     if (!d.buffer) {
         return;
     }
+    if (__builtin_expect(d.fallback != nil, 0)) {
+        o.keep.push_back(d.fallback);
+    }
     const u64 base = d.offset + offset;
     if (base >= d.buffer.length) {
         return;
@@ -3233,23 +3315,128 @@ void FillBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, 
     [BlitEncoder(o) fillBuffer:d.buffer range:NSMakeRange(base, length) value:b];
 }
 
+namespace {
+/// Allocates a 16-byte-aligned slice from the command buffer's pooled 256 KiB staging ring
+/// (returned to update_staging_pool strictly inside the CB's addCompletedHandler:). Falls back
+/// to a one-off shared buffer only when size > kUpdateStagingChunk.
+std::pair<__unsafe_unretained id<MTLBuffer>, u64> AllocateUpdateStaging(Owned& o, u64 size,
+                                                                        const void* data) {
+    if (size == 0) {
+        return {nil, 0};
+    }
+    if (__builtin_expect(size > kUpdateStagingChunk, 0)) {
+        id<MTLBuffer> one_off = [device newBufferWithBytes:data
+                                                    length:size
+                                                   options:MTLResourceStorageModeShared];
+        if (!one_off) {
+            return {nil, 0};
+        }
+        o.keep.push_back(one_off); // the command buffer does not retain it
+        return {one_off, 0};
+    }
+    const u64 aligned = (o.update_staging_used + 15ull) & ~15ull;
+    if (!o.update_staging || aligned + size > o.update_staging.length) {
+        id<MTLBuffer> next = nil;
+        {
+            std::scoped_lock lock{update_staging_pool_mutex};
+            if (!update_staging_pool.empty()) {
+                next = update_staging_pool.back();
+                update_staging_pool.pop_back();
+            }
+        }
+        if (!next) {
+            next = [device newBufferWithLength:kUpdateStagingChunk
+                                       options:MTLResourceStorageModeShared];
+            if (!next) {
+                return {nil, 0};
+            }
+        }
+        o.update_staging = next;
+        o.update_staging_used_buffers.push_back(next);
+        o.update_staging_used = 0;
+    }
+    const u64 off = (o.update_staging_used + 15ull) & ~15ull;
+    std::memcpy(static_cast<u8*>(o.update_staging.contents) + off, data, size);
+    o.update_staging_used = off + size;
+    return {o.update_staging, off};
+}
+} // namespace
+
 void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size,
                   const void* data) {
     const BufferRef d = ResolveBuffer(dst);
-    if (!d.buffer) {
+    if (!d.buffer || size == 0) {
         return;
     }
-    id<MTLBuffer> staging = [device newBufferWithBytes:data
-                                                length:size
-                                               options:MTLResourceStorageModeShared];
-    o.keep.push_back(staging); // the command buffer does not retain it
-    const VkBufferCopy region{0, 0, size};
+    if (__builtin_expect(d.fallback != nil, 0)) {
+        o.keep.push_back(d.fallback);
+    }
+    const auto [staging, src_offset] = AllocateUpdateStaging(o, size, data);
+    if (!staging) {
+        return;
+    }
+    const VkBufferCopy region{src_offset, 0, size};
     if (BufferAsCompute(o, staging, 0, d.buffer, d.offset + offset, 1, &region, 0)) return;
     [BlitEncoder(o) copyFromBuffer:staging
-                      sourceOffset:0
+                      sourceOffset:src_offset
                           toBuffer:d.buffer
                  destinationOffset:d.offset + offset
                               size:size];
+}
+
+void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_bytes) {
+    const BufferRef d = ResolveBuffer(dst);
+    if (!d.buffer || (num_bytes != 4 && num_bytes != 8)) {
+        return;
+    }
+    if (__builtin_expect(d.fallback != nil, 0)) {
+        o.keep.push_back(d.fallback);
+    }
+    const u64 dst_off = d.offset + offset;
+    if (num_bytes == 8) {
+        const auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(value), &value);
+        if (!staging) {
+            return;
+        }
+        if ((dst_off & 7ull) == 0) {
+            // Single aligned 8-byte GPU write (1 staging slice, 1 encoder).
+            const VkBufferCopy region{src_off, 0, sizeof(value)};
+            if (!BufferAsCompute(o, staging, 0, d.buffer, dst_off, 1, &region, 0)) {
+                [BlitEncoder(o) copyFromBuffer:staging
+                                  sourceOffset:src_off
+                                      toBuffer:d.buffer
+                             destinationOffset:dst_off
+                                          size:sizeof(value)];
+            }
+        } else {
+            // Unaligned 8-byte label: keep strict hi-before-lo order on one staging slice.
+            [BlitEncoder(o) copyFromBuffer:staging
+                              sourceOffset:src_off + 4
+                                  toBuffer:d.buffer
+                         destinationOffset:dst_off + 4
+                                      size:4];
+            Barrier(o);
+            [BlitEncoder(o) copyFromBuffer:staging
+                              sourceOffset:src_off
+                                  toBuffer:d.buffer
+                         destinationOffset:dst_off
+                                      size:4];
+        }
+        return;
+    }
+    const u32 low = u32(value);
+    const auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(low), &low);
+    if (!staging) {
+        return;
+    }
+    const VkBufferCopy region{src_off, 0, sizeof(low)};
+    if (!BufferAsCompute(o, staging, 0, d.buffer, dst_off, 1, &region, 0)) {
+        [BlitEncoder(o) copyFromBuffer:staging
+                          sourceOffset:src_off
+                              toBuffer:d.buffer
+                     destinationOffset:dst_off
+                                  size:sizeof(low)];
+    }
 }
 
 void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy* regions) {
@@ -3282,6 +3469,9 @@ void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
     if (!s.buffer || !d) {
         return;
     }
+    if (__builtin_expect(s.fallback != nil, 0)) {
+        o.keep.push_back(s.fallback);
+    }
     for (u32 i = 0; i < count; ++i) {
         BufferImageCopy(o, s, d, regions[i], true);
     }
@@ -3293,6 +3483,9 @@ void CopyImageToBuffer(Owned& o, VkImage src, VkBuffer dst, u32 count,
     const BufferRef d = ResolveBuffer(dst);
     if (!s || !d.buffer) {
         return;
+    }
+    if (__builtin_expect(d.fallback != nil, 0)) {
+        o.keep.push_back(d.fallback);
     }
     for (u32 i = 0; i < count; ++i) {
         BufferImageCopy(o, d, s, regions[i], false);

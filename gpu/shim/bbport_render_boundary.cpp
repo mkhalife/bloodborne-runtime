@@ -221,6 +221,8 @@ using BbRenderBoundaryCore::DirectBlendSnapshot;
 using BbRenderBoundaryCore::DirectCbWords;
 using BbRenderBoundaryCore::DirectDbWords;
 using BbRenderBoundaryCore::DirectDirty::All;
+using BbRenderBoundaryCore::DirectCsProgSnapshot;
+using BbRenderBoundaryCore::DirectCsShadowState;
 using BbRenderBoundaryCore::DirectDispatchFlagHasCompact;
 using BbRenderBoundaryCore::DirectDispatchFlagIndirect;
 using BbRenderBoundaryCore::DirectDispatchMinFree;
@@ -337,9 +339,14 @@ DirectStateCache<DirectRastSnapshot, 256> direct_rast_cache;
 DirectStateCache<DirectBlendSnapshot, 256> direct_blend_cache;
 DirectStateCache<DirectDsSnapshot, 256> direct_ds_cache;
 DirectStateCache<DirectProgSnapshot, 4096> direct_prog_cache;
+DirectStateCache<DirectCsProgSnapshot, 1024> direct_cs_prog_cache;
 DirectStateCache<DirectProgVbMap, 4096> direct_vb_map_cache;
 DirectStateCache<DirectRtDtSnapshot, 1024> direct_rt_dt_cache;
 std::mutex direct_vb_map_mutex;
+std::mutex direct_cs_prog_mutex;
+bool direct_cs_enabled = false; // BB_DIRECT_COMPUTE=1
+GpuDirectPipeKeys gpu_direct_pipe_keys{};
+bool gpu_direct_pipe_keys_valid = false;
 struct DirectCheckRtDtSlot {
     std::atomic<u32> sequence{0};
     u64 key = 0;
@@ -398,7 +405,9 @@ struct TlDirectStats {
 struct DirectTls {
     Pending pending{};
     DirectShadowState shadow{};
+    DirectCsShadowState cs_shadow{};
     TlKeyRange key_range{};
+    TlKeyRange disp_key_range{};
     TlDirectStats stats{};
     std::shared_ptr<const CaptureTable> capture_table{};
     u64 capture_gen = 0;
@@ -2500,7 +2509,7 @@ void ReportSlotMaps() {
 // with several candidates (slots that held the same sharp in every draw so far, the engine's
 // default samplers) is filled only while its candidates still agree: the right slot is always
 // among them, so then any gives its sharp.
-constexpr u64 PlanDraws = 32;
+constexpr u64 PlanDraws = 16;
 constexpr u64 ConstSamplerMinDraws = 256;
 using Plans = std::unordered_map<const void*, const CompiledPlan*>;
 std::mutex plans_mutex;
@@ -2645,6 +2654,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
     plan->expected_images = u32(info.images.size());
     plan->expected_samplers = u32(info.samplers.size());
     plan->expected_buffers = u32(info.buffers.size());
+    const bool is_compute_plan = info.sw_stage == Shader::SwStage::Compute;
     bool fits_compact = !map.code_addresses.empty();
 
     for (u32 k = 0; k < info.images.size(); ++k) {
@@ -2656,14 +2666,15 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
             return nullptr;
         }
         op.cand_offset = u16(plan->candidates.size());
+        const u32 max_img_slot = is_compute_plan ? ImageSlots : StageTextureSlots;
         for (u32 slot = 0; slot < ImageSlots; ++slot) {
             if (!bits[slot]) {
                 continue;
             }
             plan->candidates.push_back(u8(slot));
             u8 cidx = 0;
-            if (fits_compact && slot < StageTextureSlots &&
-                BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_tex_slots, u8(slot), StageTextureSlots, cidx)) {
+            if (fits_compact && slot < max_img_slot &&
+                BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_tex_slots, u8(slot), max_img_slot, cidx)) {
                 plan->compact_cands.push_back(cidx);
             } else {
                 fits_compact = false;
@@ -2746,7 +2757,9 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
             continue;
         }
         if (WritableOnly(bits)) {
-            fits_compact = false;
+            if (!is_compute_plan) {
+                fits_compact = false;
+            }
             PlanOp op{};
             op.kind = PlanOpKind::WritableBuf;
             op.res_idx = u16(k);
@@ -2759,7 +2772,16 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
                     continue;
                 }
                 plan->candidates.push_back(u8(w));
-                plan->compact_cands.push_back(0);
+                u8 cidx = 0;
+                if (is_compute_plan && fits_compact &&
+                    BbRenderBoundaryCore::AddUniqueCapSlot(plan->cap_wb_slots, u8(w), WritableSlots, cidx)) {
+                    plan->compact_cands.push_back(cidx);
+                } else {
+                    if (is_compute_plan) {
+                        fits_compact = false;
+                    }
+                    plan->compact_cands.push_back(0);
+                }
             }
             const std::size_t added = plan->candidates.size() - op.cand_offset;
             if (added == 0 || added > 255u || plan->candidates.size() > UINT16_MAX) {
@@ -2807,12 +2829,14 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         plan->ops.push_back(op);
     }
 
-    const u32 cap_total = u32(plan->cap_tex_slots.size() + plan->cap_samp_slots.size() + plan->cap_cb_slots.size());
+    const u32 cap_total = u32(plan->cap_tex_slots.size() + plan->cap_samp_slots.size() +
+                              plan->cap_cb_slots.size() + plan->cap_wb_slots.size());
     if (fits_compact && cap_total <= MaxCompactValues && plan->cap_cb_slots.size() <= MaxCompactCbSizes) {
         plan->fits_compact = true;
         plan->cap_tex_count = u8(plan->cap_tex_slots.size());
         plan->cap_samp_count = u8(plan->cap_samp_slots.size());
         plan->cap_cb_count = u8(plan->cap_cb_slots.size());
+        plan->cap_wb_count = u8(plan->cap_wb_slots.size());
     }
     bool all_single = true;
     for (const PlanOp& op : plan->ops) {
@@ -2822,7 +2846,7 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
         }
     }
     plan->all_single_cand = all_single;
-    plan->ops_cover_tail = BbRenderBoundaryCore::ComputeOpsCoverTail(*plan, 16u);
+    plan->ops_cover_tail = BbRenderBoundaryCore::ComputeOpsCoverTail(*plan, 16u, is_compute_plan);
     bool has_flatbuf_special = false;
     for (const auto& b : info.buffers) {
         if (b.IsSpecial() && b.buffer_type == Shader::BufferType::Flatbuf) {
@@ -4450,14 +4474,17 @@ inline bool TryEmitDirectDraw(DirectTls& tls, u64 ctx, u64 state, Method method,
         CountDirectReject(tls, DirectRejectReason::UnseenSig);
         return false;
     }
+    u64 ps_sig = 0;
     if (ps_cp) {
         const u64 paired_vs_sig = vs_cp->capture_id ^ 0x5653494400000000ull;
-        const u64 ps_sig = ComputeStageSpecSig(state, *ps_cp, ds.flat, 1, nullptr, paired_vs_sig);
+        ps_sig = ComputeStageSpecSig(state, *ps_cp, ds.flat, 1, nullptr, paired_vs_sig);
         if (!ps_sig || !ps_cp->HasKnownSig(ps_sig)) {
             CountDirectReject(tls, DirectRejectReason::UnseenSig);
             return false;
         }
     }
+    ds.flat.spec_sig[0] = vs_sig;
+    ds.flat.spec_sig[1] = ps_sig;
     if (managed_index) {
         const u64 resolved = geom_inline_ok
                                  ? BbRenderBoundaryCore::LookupGeometryBufferAddress(
@@ -4728,9 +4755,329 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
     r->rip = ret;
 }
 
-    // Direct dispatch is disabled: unhooked SurfaceOps dispatches can overwrite the active CS
-    // shader register between direct dispatches, and rejecting after key allocation exhausts the
-    // dispatch ring. Dispatches always take the fallback path.
+    // ---- Direct Compute Dispatches (Phase A, gated by BB_DIRECT_COMPUTE=1) ----
+    inline u64 ComputeCsSpecSigFromGuest(const CompiledPlan& plan, const CompactFlatSnapshot& snap) {
+        u64 tex_bits[MaxCompactValues] = {};
+        u64 samp_bits[MaxCompactValues] = {};
+        u64 wb_bits[BbRenderBoundaryCore::MaxFlatWritable] = {};
+        const u32 tex_base = snap.tex_base[0];
+        for (u32 i = 0; i < plan.cap_tex_count; ++i) {
+            const u64 obj = snap.values[tex_base + i];
+            if (!obj) {
+                return 0;
+            }
+            tex_bits[i] = ReadTexSpecBits(obj);
+        }
+        const u32 samp_base = snap.samp_base[0];
+        for (u32 i = 0; i < plan.cap_samp_count; ++i) {
+            const u64 obj = snap.values[samp_base + i];
+            if (!obj) {
+                return 0;
+            }
+            samp_bits[i] = ReadSampSpecBits(obj);
+        }
+        const u32 wb_base = snap.tex_base[1];
+        for (u32 i = 0; i < plan.cap_wb_count; ++i) {
+            const u64 obj = snap.values[wb_base + i];
+            if (!obj) {
+                return 0;
+            }
+            u32 vsharp[4] = {};
+            std::memcpy(vsharp, reinterpret_cast<const void*>(obj + WritableSharp), sizeof(vsharp));
+            const u64 size = u64(vsharp[2]) * u64((vsharp[1] >> 16) & 0x3fffu);
+            if (size >= (64ull << 20)) {
+                return 0;
+            }
+            wb_bits[i] = u64(vsharp[1] & 0x3fffffffu) | (u64(vsharp[3]) << 32);
+        }
+        return BbRenderBoundaryCore::ComputeDirectCsSpecSig(plan, snap, tex_bits, samp_bits,
+                                                            wb_bits);
+    }
+
+    u64 ComputeCsSpecSigFromRecord(const CompiledPlan& plan, const Record& rec) {
+        if (!plan.capture_id) {
+            return 0;
+        }
+        CompactFlatSnapshot fake{};
+        fake.flags = CompactFlagCompute;
+        u64 tex_bits[MaxCompactValues] = {};
+        u64 samp_bits[MaxCompactValues] = {};
+        u64 wb_bits[BbRenderBoundaryCore::MaxFlatWritable] = {};
+        u8 cur = 0;
+        fake.tex_base[0] = cur;
+        for (u32 i = 0; i < plan.cap_tex_count; ++i) {
+            const u8 slot = plan.cap_tex_slots[i];
+            const u64 obj = slot < StageTextureSlots ? rec.stage[0].texture[slot]
+                                                     : rec.stage[0].writable[slot - StageTextureSlots];
+            if (!obj) {
+                return 0;
+            }
+            fake.values[cur++] = obj;
+            tex_bits[i] = ReadTexSpecBits(obj);
+        }
+        fake.samp_base[0] = cur;
+        for (u32 i = 0; i < plan.cap_samp_count; ++i) {
+            const u8 slot = plan.cap_samp_slots[i];
+            const u64 obj = rec.stage[0].sampler[slot];
+            if (!obj) {
+                return 0;
+            }
+            fake.values[cur++] = obj;
+            samp_bits[i] = ReadSampSpecBits(obj);
+        }
+        fake.cb_size_base[0] = 0;
+        for (u32 i = 0; i < plan.cap_cb_count; ++i) {
+            const u8 slot = plan.cap_cb_slots[i];
+            fake.cb_sizes[i] = rec.stage[0].constant_buffer_size[slot];
+            if (fake.cb_sizes[i] >= (64u << 20)) {
+                return 0;
+            }
+        }
+        fake.tex_base[1] = cur;
+        for (u32 i = 0; i < plan.cap_wb_count; ++i) {
+            const u8 slot = plan.cap_wb_slots[i];
+            const u64 obj = rec.stage[0].writable[slot];
+            if (!obj) {
+                return 0;
+            }
+            fake.values[cur++] = obj;
+            u32 vsharp[4] = {};
+            std::memcpy(vsharp, reinterpret_cast<const void*>(obj + WritableSharp), sizeof(vsharp));
+            const u64 size = u64(vsharp[2]) * u64((vsharp[1] >> 16) & 0x3fffu);
+            if (size >= (64ull << 20)) {
+                return 0;
+            }
+            wb_bits[i] = u64(vsharp[1] & 0x3fffffffu) | (u64(vsharp[3]) << 32);
+        }
+        return BbRenderBoundaryCore::ComputeDirectCsSpecSig(plan, fake, tex_bits, samp_bits,
+                                                            wb_bits);
+    }
+
+    inline u64 ComputeCsProgKey(u64 cs_code) {
+        if (!cs_code) {
+            return 0;
+        }
+        u64 sig_words[4] = {};
+        std::memcpy(sig_words, reinterpret_cast<const void*>(cs_code), sizeof(sig_words));
+        const u64 words[5] = {cs_code, sig_words[0], sig_words[1], sig_words[2], sig_words[3]};
+        return HashStateBytes(words, sizeof(words), 0x4353505200000000ull);
+    }
+
+    inline bool CaptureCompactComputeStage(u64 state, u64 ctx, const CompiledPlan& plan,
+                                           CompactFlatSnapshot& snap) {
+        if (!plan.fits_compact) {
+            return false;
+        }
+        const u64 stage = state + ComputeStage;
+        u8 val_cursor = 0;
+        u8 cb_cursor = 0;
+        snap.flags = CompactFlagCompute;
+        snap.plan_id[0] = plan.capture_id;
+        snap.plan_id[1] = 0;
+        snap.tex_base[0] = val_cursor;
+        snap.tex_count[0] = plan.cap_tex_count;
+        for (u32 i = 0; i < plan.cap_tex_count; ++i) {
+            const u8 slot = plan.cap_tex_slots[i];
+            const u64 obj = slot < StageTextureSlots
+                                ? Read<u64>(stage + StageTextures + 8u * u64(slot))
+                                : Read<u64>(state + ComputeWritable +
+                                            8u * u64(slot - StageTextureSlots));
+            snap.values[val_cursor++] = obj;
+        }
+        snap.samp_base[0] = val_cursor;
+        snap.samp_count[0] = plan.cap_samp_count;
+        for (u32 i = 0; i < plan.cap_samp_count; ++i) {
+            snap.values[val_cursor++] =
+                Read<u64>(stage + StageSamplers + 8u * u64(plan.cap_samp_slots[i]));
+        }
+        snap.cb_base[0] = val_cursor;
+        snap.cb_size_base[0] = cb_cursor;
+        snap.cb_count[0] = plan.cap_cb_count;
+        const u64 manager = ctx + ContextBufferManager;
+        for (u32 i = 0; i < plan.cap_cb_count; ++i) {
+            const u64 cb =
+                Read<u64>(stage + StageConstantBuffers + 8u * u64(plan.cap_cb_slots[i]));
+            snap.cb_sizes[cb_cursor++] = cb ? Read<u32>(cb + ConstantBufferSize) : 0u;
+            snap.values[val_cursor++] =
+                cb ? BbRenderBoundaryCore::LookupConstantBufferAddress(manager,
+                                                                       cb + ConstantBufferHandle)
+                   : 0u;
+        }
+        snap.tex_base[1] = val_cursor;
+        snap.tex_count[1] = plan.cap_wb_count;
+        snap.samp_base[1] = 0;
+        snap.samp_count[1] = 0;
+        snap.cb_base[1] = 0;
+        snap.cb_size_base[1] = 0;
+        for (u32 i = 0; i < plan.cap_wb_count; ++i) {
+            snap.values[val_cursor++] =
+                Read<u64>(state + ComputeWritable + 8u * u64(plan.cap_wb_slots[i]));
+        }
+        snap.values_total = val_cursor;
+        snap.cb_size_total = cb_cursor;
+        return val_cursor <= MaxCompactValues && cb_cursor <= MaxCompactCbSizes;
+    }
+
+    inline bool TryDirectDispatch(DirectTls& tls, u64 ctx, u64 state, bool is_indirect, u32 dim_x,
+                                  u32 dim_y, u32 dim_z, u64 args_buf, u32 data_offset) {
+        if (!direct_cs_enabled || !direct_dispatch_slots ||
+            direct_force_full_sync.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const u64 cmdbuf = ctx + CtxCmdbuf;
+        if (!tls.cs_shadow.CanDispatchDirect(ctx, Read<u64>(cmdbuf + CommandBegin),
+                                             Read<u64>(cmdbuf + CommandPointer))) {
+            return false;
+        }
+        const u64 stage = state + ComputeStage;
+        const u64 shader = Read<u64>(stage + StageShader);
+        const u64 cs_code = shader ? Read<u64>(shader + ShaderCode) : 0;
+        if (!cs_code) {
+            return false;
+        }
+        SyncCaptureTable();
+        const CompiledPlan* cs_cp =
+            tls.capture_table ? tls.capture_table->Find(cs_code) : nullptr;
+        if (!cs_cp || !cs_cp->safe_for_direct) {
+            return false;
+        }
+        const u64 cs_prog_key = ComputeCsProgKey(cs_code);
+        if (!cs_prog_key || !direct_cs_prog_cache.Has(cs_prog_key)) {
+            return false;
+        }
+        DirectDispatchState dd{};
+        dd.cs_code = cs_code;
+        dd.cs_prog_key = cs_prog_key;
+        if (is_indirect) {
+            if (!args_buf) {
+                return false;
+            }
+            dd.flags |= DirectDispatchFlagIndirect;
+            dd.indirect_args_addr = Read<u64>(args_buf + 0x20u);
+            dd.indirect_offset = data_offset;
+        } else {
+            dd.dim_x = dim_x;
+            dd.dim_y = dim_y;
+            dd.dim_z = dim_z;
+        }
+        if (!CaptureCompactComputeStage(state, ctx, *cs_cp, dd.flat)) {
+            return false;
+        }
+        if (!BbRenderBoundaryCore::CompactStageReady(*cs_cp, dd.flat, 0, nullptr)) {
+            return false;
+        }
+        const u64 cs_sig = ComputeCsSpecSigFromGuest(*cs_cp, dd.flat);
+        if (!cs_sig || !cs_cp->HasKnownSig(cs_sig)) {
+            return false;
+        }
+        dd.flat.spec_sig[0] = cs_sig;
+        dd.flags |= DirectDispatchFlagHasCompact;
+
+        // Check headroom, cmdbuf room, and barrier room strictly BEFORE allocating a ring key.
+        const u64 cur_next = direct_disp_next_number.load(std::memory_order_relaxed);
+        const u64 consumed = direct_disp_gpu_consumed_key.load(std::memory_order_acquire);
+        const u64 room_before =
+            Read<u64>(cmdbuf + CommandEnd) >= Read<u64>(cmdbuf + CommandPointer)
+                ? Read<u64>(cmdbuf + CommandEnd) - Read<u64>(cmdbuf + CommandPointer)
+                : 0u;
+        if (!BbRenderBoundaryCore::CanAllocateDirectDispatchKey(cur_next, consumed, room_before,
+                                                                room_before)) {
+            return false;
+        }
+        if (Read<u8>(ctx + CtxBarrier + 0x24u) == 0) {
+            BbGuest::CallAbi<void>(image_base + BarrierFlush, ctx + CtxBarrier, cmdbuf);
+        }
+        u32* at = reinterpret_cast<u32*>(Read<u64>(cmdbuf + CommandPointer));
+        const u64 end = Read<u64>(cmdbuf + CommandEnd);
+        const u64 room_after = end >= reinterpret_cast<u64>(at) ? end - reinterpret_cast<u64>(at) : 0u;
+        if (!BbRenderBoundaryCore::CanAllocateDirectDispatchKey(
+                direct_disp_next_number.load(std::memory_order_relaxed),
+                direct_disp_gpu_consumed_key.load(std::memory_order_acquire), room_before,
+                room_after)) {
+            return false;
+        }
+
+        const u64 key = BbRenderBoundaryCore::AllocateKey(direct_disp_next_number, tls.disp_key_range);
+        dd.key = key;
+        dd.flat.key = key;
+        if (!direct_dispatch_ring.Publish(dd)) {
+            return false;
+        }
+        const u32 pred = Read<u32>(cmdbuf + CmdbufFlags) & 1u;
+        at[0] = NopTwoDwords | pred;
+        at[1] = TagDirectDispatch;
+        at[2] = u32(key);
+        WriteU64(cmdbuf + CommandPointer, reinterpret_cast<u64>(at + 3));
+        tls.cs_shadow.Commit(Read<u64>(cmdbuf + CommandPointer), cs_code, cs_prog_key);
+
+        const u64 binder = ctx + CtxBinder;
+        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx);
+        WriteU64(ctx + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
+        if (Read<u64>(ctx + CtxRollover) != 0) {
+            BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
+        }
+        direct_mode_tally.guest_dispatches.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    inline void HandleDirectDispatchMethod(u64 ctx, u64 state, bool is_indirect, u32 dim_x,
+                                           u32 dim_y, u32 dim_z, u64 args_buf, u32 data_offset) {
+        DirectTls& tls = tl_direct;
+        if (TryDirectDispatch(tls, ctx, state, is_indirect, dim_x, dim_y, dim_z, args_buf,
+                              data_offset)) {
+            return;
+        }
+        const u64 cmdbuf = ctx + CtxCmdbuf;
+        const u64 binder = ctx + CtxBinder;
+        const u64 stage = state + ComputeStage;
+        const u64 shader = Read<u64>(stage + StageShader);
+        const u64 cs_code = shader ? Read<u64>(shader + ShaderCode) : 0;
+        const u64 cs_prog_key = ComputeCsProgKey(cs_code);
+
+        BbGuest::CallAbi<void>(image_base + BinderBeforeDispatch, binder, ctx, state);
+        if (is_indirect) {
+            BbGuest::CallAbi<void>(image_base + GnmSetBaseIndirectArgs, cmdbuf,
+                                   Read<u64>(args_buf + 0x20u));
+            BbGuest::CallAbi<void>(image_base + GnmDispatchIndirect, cmdbuf, data_offset, 0u, 0u);
+        } else {
+            BbGuest::CallAbi<void>(image_base + GnmDispatch, cmdbuf, dim_x, dim_y, dim_z);
+        }
+        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx);
+        BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
+
+        if (cs_code && cs_prog_key) {
+            tls.cs_shadow.SyncFromFallback(ctx, Read<u64>(cmdbuf + CommandBegin),
+                                           Read<u64>(cmdbuf + CommandPointer), cs_code,
+                                           cs_prog_key);
+        } else {
+            tls.cs_shadow.MarkDirty();
+        }
+        direct_mode_tally.fallback_dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void __attribute__((sysv_abi)) NativeDispatch(u64 ctx, u64 state, u32 dim_x, u32 dim_y,
+                                                   u32 dim_z) {
+        HandleDirectDispatchMethod(ctx, state, false, dim_x, dim_y, dim_z, 0u, 0u);
+    }
+    void NativeDispatchRc(BbCpu* cpu) {
+        BbGuestRegs* r = bbcpu_rc_regs(cpu);
+        bbcpu_note_native_call();
+        const u64 ret = PopRetRc(r);
+        NativeDispatch(r->r[7], r->r[6], u32(r->r[2]), u32(r->r[1]), u32(r->r[8]));
+        r->rip = ret;
+    }
+
+    void __attribute__((sysv_abi)) NativeDispatchIndirect(u64 ctx, u64 state, u64 args_buf,
+                                                           u32 data_offset) {
+        HandleDirectDispatchMethod(ctx, state, true, 0u, 0u, 0u, args_buf, data_offset);
+    }
+    void NativeDispatchIndirectRc(BbCpu* cpu) {
+        BbGuestRegs* r = bbcpu_rc_regs(cpu);
+        bbcpu_note_native_call();
+        const u64 ret = PopRetRc(r);
+        NativeDispatchIndirect(r->r[7], r->r[6], r->r[2], u32(r->r[1]));
+        r->rip = ret;
+    }
 } // namespace
 
 DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
@@ -5011,6 +5358,15 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     gpu_has_record = true;
     gpu_has_compact = (rec.flags & DirectDrawFlagHasCompact) != 0;
     gpu_pending_narrow = false;
+    if (gpu_has_compact && rec.prog_key && rec.rast_key && rec.blend_key && rec.ds_key &&
+        rec.rt_dt_key && gpu_compact.spec_sig[0] &&
+        (rec.ps_code == 0 || gpu_compact.spec_sig[1])) {
+        gpu_direct_pipe_keys = {rec.prog_key, rec.rast_key, rec.blend_key, rec.ds_key,
+                                rec.rt_dt_key, gpu_compact.spec_sig[0], gpu_compact.spec_sig[1]};
+        gpu_direct_pipe_keys_valid = true;
+    } else {
+        gpu_direct_pipe_keys_valid = false;
+    }
     direct_mode_tally.gpu_draws.fetch_add(1, std::memory_order_relaxed);
     if (report_stats && ((++gpu_report_tick & 4095u) == 0)) {
         const u64 now = NowMs();
@@ -5030,7 +5386,9 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     return info;
 }
 
-DirectDispatchApplyInfo ApplyDirectDispatch(const void* nop, u32& dim_x, u32& dim_y, u32& dim_z) {
+DirectDispatchApplyInfo ApplyDirectDispatchProgram(const void* nop,
+                                                    AmdGpu::ComputeProgram* cs_program,
+                                                    u32& dim_x, u32& dim_y, u32& dim_z) {
     DirectDispatchApplyInfo info{};
     const u64 key = static_cast<const u32*>(nop)[2];
     if (key >= direct_disp_gpu_last_published + 16u) {
@@ -5039,8 +5397,37 @@ DirectDispatchApplyInfo ApplyDirectDispatch(const void* nop, u32& dim_x, u32& di
     }
     DirectDispatchState rec{};
     if (!direct_dispatch_ring.Read(key, rec)) {
+        gpu_compute_has_compact = false;
+        gpu_compute_has_record = false;
         direct_mode_tally.disp_ring_miss.fetch_add(1, std::memory_order_relaxed);
         return info;
+    }
+    if (cs_program) {
+        if (!rec.cs_prog_key) {
+            gpu_compute_has_compact = false;
+            gpu_compute_has_record = false;
+            direct_mode_tally.disp_ring_miss.fetch_add(1, std::memory_order_relaxed);
+            return info;
+        }
+        DirectCsProgSnapshot snap{};
+        if (!direct_cs_prog_cache.Load(rec.cs_prog_key, snap)) {
+            gpu_compute_has_compact = false;
+            gpu_compute_has_record = false;
+            direct_mode_tally.disp_ring_miss.fetch_add(1, std::memory_order_relaxed);
+            return info;
+        }
+        // Restore full ComputeProgram registers so intervening SurfaceOps cannot leave stale fields.
+        cs_program->address = snap.code_addr >> 8;
+        cs_program->start_x = snap.start[0];
+        cs_program->start_y = snap.start[1];
+        cs_program->start_z = snap.start[2];
+        std::memcpy(&cs_program->num_thread_x, &snap.num_threads[0], sizeof(u32));
+        std::memcpy(&cs_program->num_thread_y, &snap.num_threads[1], sizeof(u32));
+        std::memcpy(&cs_program->num_thread_z, &snap.num_threads[2], sizeof(u32));
+        cs_program->max_wave_id = snap.max_wave_id;
+        std::memcpy(&cs_program->settings, snap.settings, sizeof(snap.settings));
+        cs_program->resource_limits = snap.resource_limits;
+        cs_program->dispatch_initiator = snap.dispatch_initiator | 1u;
     }
     const bool is_indirect = (rec.flags & DirectDispatchFlagIndirect) != 0;
     if (!is_indirect) {
@@ -5062,6 +5449,34 @@ DirectDispatchApplyInfo ApplyDirectDispatch(const void* nop, u32& dim_x, u32& di
     info.indirect_args_addr = rec.indirect_args_addr;
     info.indirect_data_offset = rec.indirect_offset;
     return info;
+}
+
+DirectDispatchApplyInfo ApplyDirectDispatch(const void* nop, u32& dim_x, u32& dim_y, u32& dim_z) {
+    return ApplyDirectDispatchProgram(nop, nullptr, dim_x, dim_y, dim_z);
+}
+
+bool GetGpuDirectPipeKeys(GpuDirectPipeKeys& out) {
+    if (!gpu_direct_pipe_keys_valid) {
+        return false;
+    }
+    out = gpu_direct_pipe_keys;
+    return true;
+}
+
+bool GetGpuCompactTexPtrs(int stage_idx, u64& out_plan_id, const u64*& out_ptrs, u32& out_count) {
+    if (!gpu_has_compact || (stage_idx != 0 && stage_idx != 1)) {
+        return false;
+    }
+    const u64 pid = gpu_compact.plan_id[stage_idx];
+    const u32 count = gpu_compact.tex_count[stage_idx];
+    const u32 base = gpu_compact.tex_base[stage_idx];
+    if (!pid || count == 0 || base + count > gpu_compact.values_total) {
+        return false;
+    }
+    out_plan_id = pid;
+    out_ptrs = &gpu_compact.values[base];
+    out_count = count;
+    return true;
 }
 
 bool FlatModeOn() {
@@ -5279,6 +5694,58 @@ void ObserveDispatch(const void* packet) {
     }
 }
 
+void ObserveDispatchProgram(const void* packet, const AmdGpu::ComputeProgram* cs_program) {
+    ObserveDispatch(packet);
+    if (!direct_cs_enabled || !gpu_compute_has_record || !cs_program ||
+        !gpu_compute_record.shader[0]) {
+        return;
+    }
+    const u64 cs_prog_key = ComputeCsProgKey(gpu_compute_record.shader[0]);
+    if (!cs_prog_key) {
+        return;
+    }
+    if (direct_cs_prog_cache.Has(cs_prog_key)) {
+        if (direct_check) {
+            DirectCsProgSnapshot cached{};
+            if (direct_cs_prog_cache.Load(cs_prog_key, cached)) {
+                const bool mismatch =
+                    cached.code_addr != cs_program->Address<u64>() ||
+                    cached.start[0] != cs_program->start_x ||
+                    cached.start[1] != cs_program->start_y ||
+                    cached.start[2] != cs_program->start_z ||
+                    cached.max_wave_id != cs_program->max_wave_id ||
+                    cached.resource_limits != cs_program->resource_limits ||
+                    std::memcmp(cached.settings, &cs_program->settings, sizeof(cached.settings)) != 0;
+                if (mismatch) {
+                    static std::atomic<u64> cs_mismatches{0};
+                    const u64 n = cs_mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 8) {
+                        std::printf("DirectCompute: cs_prog mismatch #%llu for %#llx\n",
+                                    static_cast<unsigned long long>(n),
+                                    static_cast<unsigned long long>(gpu_compute_record.shader[0]));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    DirectCsProgSnapshot snap{};
+    snap.code_addr = cs_program->Address<u64>();
+    snap.dispatch_initiator = cs_program->dispatch_initiator | 1u;
+    snap.start[0] = cs_program->start_x;
+    snap.start[1] = cs_program->start_y;
+    snap.start[2] = cs_program->start_z;
+    std::memcpy(&snap.num_threads[0], &cs_program->num_thread_x, sizeof(u32));
+    std::memcpy(&snap.num_threads[1], &cs_program->num_thread_y, sizeof(u32));
+    std::memcpy(&snap.num_threads[2], &cs_program->num_thread_z, sizeof(u32));
+    snap.max_wave_id = cs_program->max_wave_id;
+    std::memcpy(snap.settings, &cs_program->settings, sizeof(snap.settings));
+    snap.resource_limits = cs_program->resource_limits;
+    std::memcpy(snap.user_data, cs_program->user_data.data(), sizeof(snap.user_data));
+    std::scoped_lock lock{direct_cs_prog_mutex};
+    direct_cs_prog_cache.Store(cs_prog_key, snap);
+}
+
 // The sharps `info`'s resources give from its flattened user data and from `filled`: how many
 // were compared and how many differ.
 std::pair<u64, u64> CompareSharps(Shader::Info& info, std::vector<u32>& filled) {
@@ -5303,7 +5770,7 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
     if (!IsFlatFill()) {
         return false;
     }
-    if (!info.srt_info.walker_func && (!direct_mode || stage == Shader::HwStage::Compute)) {
+    if (!info.srt_info.walker_func && !direct_mode) {
         // If a shader address was reused for a program that has no SRT walker, drop the stale
         // CaptureTable mapping so future draws do not stay bypassed under the old plan.
         if (gpu_has_compact && stage != Shader::HwStage::Compute) {
@@ -5345,6 +5812,11 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         }
         if (track_stats) {
             ++compute_tally.filled;
+        }
+        if (direct_cs_enabled && !gpu_compute_has_compact && plan->safe_for_direct) {
+            if (const u64 sig = ComputeCsSpecSigFromRecord(*plan, gpu_compute_record)) {
+                plan->AddKnownSig(sig);
+            }
         }
         return true;
     }
@@ -5747,6 +6219,7 @@ void ClearGpuDraw() {
     CommitPrevLearnSigs();
     gpu_has_record = false;
     gpu_has_compact = false;
+    gpu_direct_pipe_keys_valid = false;
     gpu_pending_narrow = false;
     gpu_pending_narrow_prog = nullptr;
     gpu_pending_narrow_plan = nullptr;
@@ -6036,9 +6509,13 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     track_stats = report_stats || !want_flat_fill;
     // Keep compute hooks identical whether BB_RENDER_BOUNDARY_STATS is on or off (print-only flag).
     // In flat/bypass/direct modes, skip the 3 compute hooks by default to avoid trampoline overhead on
-    // direct SurfaceOps dispatches (they keep the walker path); BB_RENDER_BOUNDARY_COMPUTE=1 enables them.
+    // direct SurfaceOps dispatches (they keep the walker path); BB_RENDER_BOUNDARY_COMPUTE=1 or
+    // BB_DIRECT_COMPUTE=1 enables them.
     const char* compute_env = std::getenv("BB_RENDER_BOUNDARY_COMPUTE");
-    const bool hook_compute = !want_flat_fill || (compute_env && compute_env[0] == '1');
+    const char* direct_cs_env = std::getenv("BB_DIRECT_COMPUTE");
+    const bool want_direct_cs = want_direct && direct_cs_env && direct_cs_env[0] == '1';
+    const bool hook_compute =
+        !want_flat_fill || want_direct_cs || (compute_env && compute_env[0] == '1');
 
     image_base = reinterpret_cast<u64>(image);
     if (!want_flat_fill && !want_direct_check) {
@@ -6148,6 +6625,22 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             bbcpu_set_native_rc(image_base + method_offsets[m], draw_rc_fns[m]);
             bbcpu_recomp_exclude(image_base + method_offsets[m], method_sizes[m]);
             ++installed;
+        }
+        if (want_direct_cs &&
+            fnv1a_range(DispatchOffset, DispatchSize) == DispatchFnv1a &&
+            fnv1a_range(DispatchIndirectOffset, DispatchIndirectSize) == DispatchIndirectFnv1a) {
+            bbcpu_set_native(image_base + DispatchOffset,
+                             reinterpret_cast<const void*>(NativeDispatch));
+            bbcpu_set_native_rc(image_base + DispatchOffset, NativeDispatchRc);
+            bbcpu_recomp_exclude(image_base + DispatchOffset, DispatchSize);
+            bbcpu_set_native(image_base + DispatchIndirectOffset,
+                             reinterpret_cast<const void*>(NativeDispatchIndirect));
+            bbcpu_set_native_rc(image_base + DispatchIndirectOffset, NativeDispatchIndirectRc);
+            bbcpu_recomp_exclude(image_base + DispatchIndirectOffset, DispatchIndirectSize);
+            direct_cs_enabled = true;
+            std::printf("Render boundary: direct compute dispatches enabled (BB_DIRECT_COMPUTE=1)\n");
+        } else if (want_direct_cs) {
+            std::printf("Render boundary: direct compute hash mismatch; dispatches stay on fallback\n");
         }
 #endif
     } else {

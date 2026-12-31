@@ -21,6 +21,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -40,15 +41,53 @@ struct ComputePipeline;
 namespace MetalFrame {
 
 /// One descriptor of a push descriptor set (by binding, then array element).
+/// Unretained references: owning Vk* objects stay alive past active GPU ticks, and any
+/// unregistered ResolveFromDriver fallback buffer is strongly retained in Owned::keep.
 struct Bound {
-    id<MTLBuffer> buffer{};
+    __unsafe_unretained id<MTLBuffer> buffer{};
     u64 offset{};
     u64 size{};
-    id<MTLTexture> texture{};
-    id<MTLSamplerState> sampler{};
+    __unsafe_unretained id<MTLTexture> texture{};
+    __unsafe_unretained id<MTLSamplerState> sampler{};
 };
+static_assert(std::is_trivially_copyable_v<Bound>,
+              "Bound must remain trivially copyable with zero ARC overhead");
 
-using BindingElements = boost::container::small_vector<Bound, 1>;
+/// Single-element inline storage with rare heap overflow for descriptor arrays (count > 1).
+struct BindingElements {
+    Bound first{};
+    u32 count{};
+    std::vector<Bound> overflow; ///< array elements [1..count-1] when count > 1
+
+    bool empty() const noexcept { return count == 0; }
+    size_t size() const noexcept { return count; }
+    void clear() noexcept {
+        count = 0;
+        first = {};
+        if (!overflow.empty()) {
+            overflow.clear();
+        }
+    }
+    void resize(size_t n) {
+        if (n <= 1) {
+            if (n == 1 && count == 0) {
+                first = {};
+            }
+            count = u32(n);
+            if (!overflow.empty()) {
+                overflow.clear();
+            }
+            return;
+        }
+        if (count == 0) {
+            first = {};
+        }
+        overflow.resize(n - 1);
+        count = u32(n);
+    }
+    Bound& operator[](size_t i) noexcept { return i == 0 ? first : overflow[i - 1]; }
+    const Bound& operator[](size_t i) const noexcept { return i == 0 ? first : overflow[i - 1]; }
+};
 
 struct Binding {
     BindingElements elements; ///< array elements
@@ -268,6 +307,10 @@ struct Owned {
     id<MTLBuffer> scratch;
     u64 scratch_used{};
     std::vector<id<MTLBuffer>> scratch_used_buffers; ///< back to the pool when the GPU is done
+    // Pooled 256 KiB linear staging ring for UpdateBuffer (returned to pool in completion handler).
+    id<MTLBuffer> update_staging;
+    u64 update_staging_used{};
+    std::vector<id<MTLBuffer>> update_staging_used_buffers;
     u32 target_width{}, target_height{};
 
     // Bound state.
@@ -447,6 +490,9 @@ void CopyBuffer(Owned& o, VkBuffer src, VkBuffer dst, u32 count, const VkBufferC
 void FillBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, u32 data);
 void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size,
                   const void* data);
+/// Writes a 4-byte or 8-byte label to GPU memory with a single staging allocation and encoder
+/// (preserving strict hi-before-lo or single aligned 64-bit write ordering for guest polling).
+void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_bytes);
 void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy* regions);
 void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
                        const VkBufferImageCopy* regions);

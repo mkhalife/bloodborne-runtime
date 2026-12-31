@@ -2345,6 +2345,205 @@ int main() {
         assert(keep_flat[16] == 0u);
     }
 
+    // ---- Direct Compute Phase A tests ----
+    {
+        using BbRenderBoundaryCore::CanAllocateDirectDispatchKey;
+        using BbRenderBoundaryCore::CompactStageReady;
+        using BbRenderBoundaryCore::ComputeDirectCsSpecSig;
+        using BbRenderBoundaryCore::ComputeOpsCoverTail;
+        using BbRenderBoundaryCore::ComputePlanOpContiguous;
+        using BbRenderBoundaryCore::DirectCsProgSnapshot;
+        using BbRenderBoundaryCore::DirectCsShadowState;
+        using BbRenderBoundaryCore::DirectDirty::All;
+        using BbRenderBoundaryCore::DirectDirty::Cs;
+        using BbRenderBoundaryCore::DirectDispatchMinFree;
+        using BbRenderBoundaryCore::DirectDispatchSlots;
+        using BbRenderBoundaryCore::DirectShadowState;
+        using BbRenderBoundaryCore::DirectStateCache;
+        using BbRenderBoundaryCore::StageNotReadyReason;
+
+        static_assert(sizeof(CompactFlatSlot) == 512u);
+        static_assert((Cs & All) == 0u);
+
+        // Fake RW Image (slot 128) and WritableBuf objects (16B V# at +0x10)
+        alignas(16) std::uint32_t rw_img_obj[12] = {};
+        for (int i = 0; i < 8; ++i) {
+            rw_img_obj[4 + i] = 0x5500u + std::uint32_t(i);
+        }
+        alignas(16) std::uint32_t wb_obj_a[8] = {};
+        alignas(16) std::uint32_t wb_obj_b[8] = {};
+        alignas(16) std::uint32_t wb_obj_diff[8] = {};
+        for (int i = 0; i < 4; ++i) {
+            wb_obj_a[4 + i] = 0x7700u + std::uint32_t(i);
+            wb_obj_b[4 + i] = 0x7700u + std::uint32_t(i);
+            wb_obj_diff[4 + i] = 0x8800u + std::uint32_t(i);
+        }
+
+        CompiledPlan cs_plan{};
+        cs_plan.capture_id = 7777u;
+        cs_plan.flat_bufsize_dw = 28u; // 16 UD + 8 RW Image + 4 WritableBuf
+        cs_plan.fits_compact = true;
+        cs_plan.cap_tex_slots = {128u};
+        cs_plan.cap_tex_count = 1u;
+        cs_plan.cap_wb_slots = {0u, 1u};
+        cs_plan.cap_wb_count = 2u;
+        cs_plan.all_single_cand = false;
+
+        PlanOp rw_op{};
+        rw_op.kind = PlanOpKind::Image;
+        rw_op.load_mask = 0xffu;
+        rw_op.dword_count = 8u;
+        rw_op.cand_offset = 0u;
+        rw_op.cand_count = 1u;
+        for (int i = 0; i < 8; ++i) {
+            rw_op.offsets[i] = std::uint16_t(16 + i);
+        }
+        rw_op.contiguous = ComputePlanOpContiguous(rw_op, cs_plan.flat_bufsize_dw);
+        assert(rw_op.contiguous);
+        cs_plan.compact_cands.push_back(0u);
+        cs_plan.ops.push_back(rw_op);
+
+        PlanOp wb_op{};
+        wb_op.kind = PlanOpKind::WritableBuf;
+        wb_op.load_mask = 0xfu;
+        wb_op.dword_count = 4u;
+        wb_op.cand_offset = 1u;
+        wb_op.cand_count = 2u;
+        for (int i = 0; i < 4; ++i) {
+            wb_op.offsets[i] = std::uint16_t(24 + i);
+        }
+        wb_op.contiguous = ComputePlanOpContiguous(wb_op, cs_plan.flat_bufsize_dw);
+        assert(wb_op.contiguous);
+        cs_plan.compact_cands.push_back(0u);
+        cs_plan.compact_cands.push_back(1u);
+        cs_plan.ops.push_back(wb_op);
+
+        // ComputeOpsCoverTail: false for graphics, true for compute
+        assert(!ComputeOpsCoverTail(cs_plan, 16u, false));
+        assert(ComputeOpsCoverTail(cs_plan, 16u, true));
+
+        CompactFlatSnapshot cs_snap{};
+        cs_snap.key = 123u;
+        cs_snap.flags = CompactFlagCompute;
+        cs_snap.plan_id[0] = 7777u;
+        cs_snap.tex_base[0] = 0u;
+        cs_snap.tex_count[0] = 1u;
+        cs_snap.values[0] = reinterpret_cast<std::uint64_t>(rw_img_obj);
+        cs_snap.tex_base[1] = 1u;
+        cs_snap.tex_count[1] = 2u;
+        cs_snap.values[1] = reinterpret_cast<std::uint64_t>(wb_obj_a);
+        cs_snap.values[2] = reinterpret_cast<std::uint64_t>(wb_obj_b);
+        cs_snap.values_total = 3u;
+        cs_snap.cb_size_total = 0u;
+
+        // Round-trip through 512B CompactFlatSlot ring
+        assert(WriteCompactSlot(ring.get(), cs_snap));
+        CompactFlatSnapshot cs_read{};
+        assert(ReadCompactSlot(ring.get(), 123u, cs_read) == CompactReadResult::Hit);
+        assert((cs_read.flags & CompactFlagCompute) != 0u);
+        assert(cs_read.tex_base[1] == 1u && cs_read.tex_count[1] == 2u);
+
+        // Ready + FillFromCompact succeed for compute with agreeing WritableBuf candidates
+        StageNotReadyReason why = StageNotReadyReason::Ready;
+        assert(CompactStageReady(cs_plan, cs_read, 0, &why));
+        const std::uint32_t ud[16] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+        std::vector<std::uint32_t> flat;
+        assert(FillFromCompact(cs_plan, cs_read, 0, ud, flat));
+        assert(flat.size() == 28u);
+        for (int i = 0; i < 8; ++i) {
+            assert(flat[16 + i] == rw_img_obj[4 + i]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            assert(flat[24 + i] == wb_obj_a[4 + i]);
+        }
+
+        // Disagreeing WritableBuf candidates must fail CompactStageReady and FillFromCompact
+        cs_read.values[2] = reinterpret_cast<std::uint64_t>(wb_obj_diff);
+        assert(!CompactStageReady(cs_plan, cs_read, 0, &why));
+        assert(why == StageNotReadyReason::CbDisagree);
+        assert(!FillFromCompact(cs_plan, cs_read, 0, ud, flat));
+
+        // Null WritableBuf candidate must fail CompactStageReady with CbZero
+        cs_read.values[2] = 0u;
+        assert(!CompactStageReady(cs_plan, cs_read, 0, &why));
+        assert(why == StageNotReadyReason::CbZero);
+
+        // Graphics snapshot must still reject WritableBuf plans
+        CompactFlatSnapshot gfx_snap = cs_snap;
+        gfx_snap.flags = 0u;
+        assert(!CompactStageReady(cs_plan, gfx_snap, 0, &why));
+        assert(why == StageNotReadyReason::WritableBuf);
+
+        // DirectCsSpecSig gating
+        cs_read.values[2] = reinterpret_cast<std::uint64_t>(wb_obj_b);
+        const std::uint64_t tex_bits[1] = {0x1111ull};
+        const std::uint64_t wb_bits_a[2] = {0x2222ull, 0x3333ull};
+        const std::uint64_t wb_bits_b[2] = {0x2222ull, 0x4444ull};
+        const std::uint64_t sig1 = ComputeDirectCsSpecSig(cs_plan, cs_read, tex_bits, nullptr, wb_bits_a);
+        const std::uint64_t sig2 = ComputeDirectCsSpecSig(cs_plan, cs_read, tex_bits, nullptr, wb_bits_a);
+        const std::uint64_t sig3 = ComputeDirectCsSpecSig(cs_plan, cs_read, tex_bits, nullptr, wb_bits_b);
+        assert(sig1 != 0u && sig1 == sig2 && sig1 != sig3);
+        cs_plan.AddKnownSig(sig1);
+        assert(cs_plan.HasKnownSig(sig1));
+        assert(!cs_plan.HasKnownSig(sig3));
+        // Null writable object returns 0 signature
+        cs_read.values[1] = 0u;
+        assert(ComputeDirectCsSpecSig(cs_plan, cs_read, tex_bits, nullptr, wb_bits_a) == 0u);
+
+        // DirectCsProgSnapshot recovery after simulated SurfaceOps clobber
+        DirectStateCache<DirectCsProgSnapshot, 1024> cs_prog_cache;
+        DirectCsProgSnapshot saved{};
+        saved.code_addr = 0x20000100ull;
+        saved.dispatch_initiator = 0x41u;
+        saved.num_threads[0] = 64u;
+        saved.num_threads[1] = 1u;
+        saved.num_threads[2] = 1u;
+        saved.settings[0] = 0x12345678u;
+        saved.settings[1] = 0x9abcdef0u;
+        saved.resource_limits = 0x55u;
+        saved.user_data[0] = 0xaaaa1111u;
+        saved.user_data[15] = 0xbbbb2222u;
+        assert(cs_prog_cache.Store(0xc501ull, saved));
+        DirectCsProgSnapshot clobbered{}; // SurfaceOps overwrote everything with different shader
+        clobbered.code_addr = 0xdead0000ull;
+        clobbered.dispatch_initiator = 0u;
+        assert(cs_prog_cache.Load(0xc501ull, clobbered));
+        assert(clobbered.code_addr == 0x20000100ull);
+        assert((clobbered.dispatch_initiator | 1u) == 0x41u);
+        assert(clobbered.num_threads[0] == 64u);
+        assert(clobbered.settings[0] == 0x12345678u && clobbered.settings[1] == 0x9abcdef0u);
+        assert(clobbered.resource_limits == 0x55u);
+        assert(clobbered.user_data[0] == 0xaaaa1111u && clobbered.user_data[15] == 0xbbbb2222u);
+
+        // Key-allocation ordering gate: rejects when headroom/room/barrier-room fail
+        assert(CanAllocateDirectDispatchKey(100u, 90u, 64u, 64u));
+        assert(!CanAllocateDirectDispatchKey(DirectDispatchSlots - DirectDispatchMinFree + 5u, 5u, 64u, 64u));
+        assert(!CanAllocateDirectDispatchKey(100u, 90u, 8u, 64u));
+        assert(!CanAllocateDirectDispatchKey(100u, 90u, 64u, 8u));
+
+        // DirectDirty::Cs independence from graphics DirectShadowState
+        DirectShadowState gfx_shadow{};
+        gfx_shadow.initialized = true;
+        gfx_shadow.synced_from_fallback = true;
+        gfx_shadow.dirty_shadow = 0u;
+        gfx_shadow.context = 0x1000ull;
+
+        DirectCsShadowState cs_shadow{};
+        assert(!cs_shadow.CanDispatchDirect(0x1000ull, 0x2000ull, 0x2100ull));
+        cs_shadow.SyncFromFallback(0x1000ull, 0x2000ull, 0x2100ull, 0x3000ull, 0x4000ull);
+        assert(cs_shadow.CanDispatchDirect(0x1000ull, 0x2000ull, 0x2100ull));
+        assert(cs_shadow.CanDispatchDirect(0x1000ull, 0x2000ull, 0x2200ull));
+        assert(!cs_shadow.CanDispatchDirect(0x1000ull, 0x2000ull, 0x2080ull)); // cmdbuf reset
+        assert(!cs_shadow.CanDispatchDirect(0x1000ull, 0x9000ull, 0x9100ull)); // new cmdbuf
+        cs_shadow.MarkDirty();
+        assert((cs_shadow.dirty_cs & Cs) != 0u);
+        cs_shadow.OnModeSwitch();
+        assert(!cs_shadow.initialized && (cs_shadow.dirty_cs & Cs) != 0u);
+        // Graphics shadow remains completely unaffected
+        assert(gfx_shadow.initialized && gfx_shadow.synced_from_fallback &&
+               gfx_shadow.dirty_shadow == 0u && gfx_shadow.context == 0x1000ull);
+    }
+
     std::puts("render-boundary-core test passed");
     return 0;
 }

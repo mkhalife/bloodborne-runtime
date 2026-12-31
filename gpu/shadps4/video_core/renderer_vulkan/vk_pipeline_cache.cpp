@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -58,6 +59,7 @@ extern thread_local sigjmp_buf* bb_assert_recover;
 extern std::atomic<unsigned> bb_list_shaders_done, bb_list_shaders_total, bb_list_pipelines_done,
     bb_list_pipelines_total;
 extern std::unique_ptr<Vulkan::Presenter> presenter;
+
 namespace Vulkan {
 
 namespace {
@@ -544,14 +546,190 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return pipeline;
         }
     }
+
+    // 1,024-entry (512 sets x 2-way) direct-draw pipeline cache. Bypassed whenever
+    // motion_possible, RectList/QuadList, fixed_quad/!allow_fixed_quad, FrameCapture, or
+    // non-direct draw.
+    bool use_direct_pipe_cache = false;
+    DirectPipelineKey dkey{};
+    size_t dset_idx = 0;
+    const GraphicsPipeline* memo_pipeline = nullptr;
+    static const bool direct_pipe_check = [] {
+        const char* env = std::getenv("BB_DIRECT_PIPE_CHECK");
+        return env && env[0] == '1';
+    }();
+    static std::atomic<u64> direct_pipe_checks{0};
+    static std::atomic<u64> direct_pipe_mismatches{0};
+    if (!prepared && !indirect && allow_fixed_quad && !FrameCapture::Active()) {
+        const auto& regs = liverpool->regs;
+        const auto prim = regs.primitive_type;
+        if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs &&
+            prim != AmdGpu::PrimitiveType::RectList && prim != AmdGpu::PrimitiveType::QuadList) {
+            const bool skip_cb_binding =
+                regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+            bool motion_possible = false;
+            if (Shader::MotionVectors::positions_address != 0 &&
+                !regs.color_buffers[Shader::MotionVectors::Output] &&
+                regs.depth_buffer.DepthValid() && regs.depth_buffer.NumSamples() == 1 &&
+                !regs.IsClipDisabled() && !skip_cb_binding) {
+                u32 bound = 0;
+                for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+                    bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+                }
+                motion_possible = bound >= 5;
+            }
+            BbRenderBoundary::GpuDirectPipeKeys dpk{};
+            if (!motion_possible && BbRenderBoundary::GetGpuDirectPipeKeys(dpk)) {
+                u32 export_fmt = 0;
+                std::memcpy(&export_fmt, &regs.color_export_format, sizeof(export_fmt));
+                const bool db_z_valid = regs.depth_buffer.DepthValid();
+                const bool db_s_valid = regs.depth_buffer.StencilValid();
+                const bool db_enabled = db_z_valid || db_s_valid;
+                const u32 db_z_fmt =
+                    db_z_valid ? static_cast<u32>(regs.depth_buffer.z_info.format) : 0u;
+                const u32 db_s_fmt =
+                    db_s_valid ? static_cast<u32>(regs.depth_buffer.stencil_info.format) : 0u;
+                const u32 db_samples = db_enabled ? regs.depth_buffer.NumSamples() : 1u;
+                const u64 misc_bits =
+                    (u64(regs.clipper_control.ZclipEnable() ? 1u : 0u) << 0) |
+                    (u64(static_cast<u32>(regs.clipper_control.clip_space)) << 1) |
+                    (u64(regs.depth_render_override.disable_viewport_clamp ? 1u : 0u) << 2) |
+                    (u64(static_cast<u32>(regs.polygon_control.provoking_vtx_last)) << 3) |
+                    (u64(static_cast<u32>(regs.polygon_control.PolyMode())) << 4) |
+                    (u64(static_cast<u32>(regs.color_control.rop3)) << 8) |
+                    (u64(static_cast<u32>(regs.color_control.mode)) << 16) |
+                    (u64(db_z_fmt & 0x3u) << 24) |
+                    (u64(db_s_fmt & 0x1u) << 26) |
+                    (u64(db_samples & 0x1fu) << 27);
+                // Mix active color buffer metadata and target mask so stale unbound CB registers
+                // left behind by PM4 fallbacks cannot collide with zeroed DirectRtDtCache entries.
+                u64 cb_info_hash = 0xcbf29ce484222325ull ^ u64(regs.color_target_mask.raw);
+                cb_info_hash *= 0x100000001b3ull;
+                if (!skip_cb_binding) {
+                    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+                        const auto& col_buf = regs.color_buffers[cb];
+                        if (col_buf && regs.color_target_mask.GetMask(cb)) {
+                            const u64 v = (u64(col_buf.info.raw) << 32) |
+                                          (u64(col_buf.NumSamples()) << 4) | u64(cb);
+                            cb_info_hash ^= v;
+                            cb_info_hash *= 0x100000001b3ull;
+                        }
+                    }
+                }
+                dkey.prog_key = dpk.prog_key;
+                dkey.rast_key = dpk.rast_key;
+                dkey.blend_key = dpk.blend_key;
+                dkey.ds_key = dpk.ds_key;
+                dkey.rt_dt_key = dpk.rt_dt_key;
+                dkey.vs_sig = dpk.vs_sig;
+                dkey.ps_sig = dpk.ps_sig;
+                dkey.misc_bits = misc_bits;
+                dkey.cb_info_hash = cb_info_hash;
+                dkey.color_shader_mask = regs.color_shader_mask.raw;
+                dkey.color_export_format = export_fmt;
+                dkey.prim_type = static_cast<u8>(prim);
+                dkey.prim_restart_enable = static_cast<u8>(regs.enable_primitive_restart & 1u);
+                const u64 h = XXH3_64bits(&dkey, sizeof(dkey));
+                dset_idx = size_t(h) & (direct_pipeline_cache.size() - 1u);
+                use_direct_pipe_cache = true;
+                auto& set = direct_pipeline_cache[dset_idx];
+                for (int w = 0; w < 2; ++w) {
+                    if (set.ways[w].valid && set.ways[w].key == dkey) {
+                        set.next_victim = u8(w ^ 1);
+                        memo_pipeline = set.ways[w].pipeline;
+                        if (!direct_pipe_check) {
+                            auto refresh_stage = [&](Program* prog, Shader::HwStage hw_stage) {
+                                const auto* pgm = regs.ProgramForStage(static_cast<u32>(hw_stage));
+                                if (!pgm || !pgm->Address<u32*>()) {
+                                    return false;
+                                }
+                                auto& info = prog->info;
+                                info.pgm_base = pgm->Address<VAddr>();
+                                info.user_data = pgm->user_data;
+                                if (!BbRenderBoundary::GpuStageFlat(prog, info, hw_stage)) {
+                                    if (info.srt_info.walker_func) {
+                                        return false;
+                                    }
+                                    info.RefreshFlatBuf();
+                                }
+                                return true;
+                            };
+                            Program* vs_p = set.ways[w].vs_prog;
+                            Program* ps_p = set.ways[w].ps_prog;
+                            const bool ps_enabled = regs.stage_enable.IsStageEnabled(
+                                static_cast<u32>(Shader::HwStage::Fragment));
+                            const auto* ps_pgm =
+                                ps_enabled
+                                    ? regs.ProgramForStage(static_cast<u32>(Shader::HwStage::Fragment))
+                                    : nullptr;
+                            const bool ps_active = ps_pgm && ps_pgm->Address<u32*>();
+                            if (vs_p && (ps_p != nullptr) == ps_active &&
+                                refresh_stage(vs_p, Shader::HwStage::Vertex) &&
+                                (!ps_p || refresh_stage(ps_p, Shader::HwStage::Fragment))) {
+                                return memo_pipeline;
+                            }
+                            memo_pipeline = nullptr;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {
+        if (direct_pipe_check && memo_pipeline) {
+            const u64 mm = direct_pipe_mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::printf("DirectPipelineCache MISMATCH #%llu: memo=%p full=nullptr\n",
+                        static_cast<unsigned long long>(mm), static_cast<const void*>(memo_pipeline));
+        }
         return nullptr;
     }
+    const auto store_direct_pipe = [&](const GraphicsPipeline* pipe) {
+        if (use_direct_pipe_cache && pipe && pipe->Handle() &&
+            !pipe->GetGraphicsKey().fixed_quad_outer && !sel.motion) {
+            auto& set = direct_pipeline_cache[dset_idx];
+            if (memo_pipeline && direct_pipe_check) {
+                const u64 checks = direct_pipe_checks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (memo_pipeline != pipe) {
+                    const u64 mm = direct_pipe_mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+                    std::printf("DirectPipelineCache MISMATCH #%llu/%llu: memo=%p full=%p "
+                                "(prog=%#llx rast=%#llx blend=%#llx ds=%#llx rtdt=%#llx prim=%u)\n",
+                                static_cast<unsigned long long>(mm),
+                                static_cast<unsigned long long>(checks),
+                                static_cast<const void*>(memo_pipeline),
+                                static_cast<const void*>(pipe),
+                                static_cast<unsigned long long>(dkey.prog_key),
+                                static_cast<unsigned long long>(dkey.rast_key),
+                                static_cast<unsigned long long>(dkey.blend_key),
+                                static_cast<unsigned long long>(dkey.ds_key),
+                                static_cast<unsigned long long>(dkey.rt_dt_key),
+                                u32(dkey.prim_type));
+                } else if ((checks % 100000ull) == 0ull) {
+                    std::printf("DirectPipelineCache CHECK: %llu checks, %llu mismatches\n",
+                                static_cast<unsigned long long>(checks),
+                                static_cast<unsigned long long>(
+                                    direct_pipe_mismatches.load(std::memory_order_relaxed)));
+                }
+            }
+            if (!memo_pipeline || memo_pipeline != pipe) {
+                Program* vs_p = sel.programs[static_cast<u32>(Shader::SwStage::Vertex)];
+                Program* ps_p = sel.programs[static_cast<u32>(Shader::SwStage::Fragment)];
+                if (vs_p) {
+                    const u8 victim = set.next_victim & 1u;
+                    set.ways[victim] = {dkey, pipe, vs_p, ps_p, true};
+                    set.next_victim = u8(victim ^ 1u);
+                }
+            }
+        }
+    };
     if (const auto found = graphics_pipelines.find(sel.graphics_key); found != graphics_pipelines.end()) {
         // One the driver could not create stays empty: its draws are skipped every time, not
         // only the first (binding it crashed MoltenVK).
-        return found->second && found->second->Handle() ? found->second.get() : nullptr;
+        const GraphicsPipeline* pipe = found->second && found->second->Handle() ? found->second.get() : nullptr;
+        store_direct_pipe(pipe);
+        return pipe;
     }
     // bbport BB_ASYNC_PIPELINES: being compiled on a worker, or to be.
     const bool skippable = AsyncSkippable(sel, indirect);
@@ -637,7 +815,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         sel.fetch_shader.reset();
     }
     // A pipeline the driver could not create is empty: no pipeline, the draw is skipped.
-    return it->second && it->second->Handle() ? it->second.get() : nullptr;
+    const GraphicsPipeline* pipe = it->second && it->second->Handle() ? it->second.get() : nullptr;
+    store_direct_pipe(pipe);
+    return pipe;
 }
 
 enum class ShaderCompileMode { Off, Seen, All };
@@ -1195,6 +1375,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     };
 
     sel.infos.fill(nullptr);
+    sel.programs.fill(nullptr);
     sel.modules.fill({});
 
     if (!bind_stage(HwStage::Fragment, SwStage::Fragment)) {
@@ -3138,6 +3319,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
+        sel.programs[static_cast<u32>(sw_stage)] = program;
         return std::make_tuple(&program->info, module,
                                program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
     }
@@ -3212,6 +3394,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(program->modules.begin(), it);
         perm_hash = HashCombine(params.hash, perm_idx);
     }
+    sel.programs[static_cast<u32>(sw_stage)] = program.get();
     return std::make_tuple(&program->info, module,
                            program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
 }
@@ -3252,6 +3435,7 @@ std::optional<VideoCore::Backend::ShaderHandle> PipelineCache::ReplaceShader(
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
                 graphics_pipelines.erase(graphics_key);
+                direct_pipeline_cache = {};
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);
                 compute_pipelines.erase(compute_key);
