@@ -1,6 +1,7 @@
 /* Standalone unit tests for the zlib ARM64/NEON kernels in runtime_zlib_native.c:
  *   - 0x261e1d0 (937 B):  adler32 (NEON 16-byte inner loop, exact mod-65521)
  *   - 0x26219d0 (2776 B): inflate_fast (exact C equivalent + memset/memcpy/memmove RLE)
+ *   - 0x2069820 (1454 B): inflate_table (CODES/LENS/DISTS, exact ENOUGH_LENS 0x5af & *bits<=10)
  *
  * Links against runtime_zlib_native.c with mocked bbcpu hooks, checking live eboot.elf FNV-1a
  * hashes (when BB_EBOOT_ELF is set or present in the repo), BB_NATIVE_ZLIB=0 opt-out, corrupted
@@ -54,6 +55,7 @@ void bbcpu_set_native(uint64_t address, const void *fn) { g_hooks[address].nativ
 void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) { g_hooks[address].rc_fn = fn; }
 void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl_size = size; }
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
+void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
 }
 
@@ -63,10 +65,17 @@ constexpr uint64_t OFF_ADLER32 = 0x261e1d0u;
 constexpr size_t SZ_ADLER32 = 937u;
 constexpr uint64_t OFF_INFLATE_FAST = 0x26219d0u;
 constexpr size_t SZ_INFLATE_FAST = 2776u;
+constexpr uint64_t OFF_INFLATE_TABLE = 0x2069820u;
+constexpr size_t SZ_INFLATE_TABLE = 1454u;
+constexpr uint64_t OFF_LBASE = 0x4737a6eu;
+constexpr uint64_t OFF_LEXT = 0x4737aaeu;
+constexpr uint64_t OFF_DBASE = 0x4737cf0u;
+constexpr uint64_t OFF_DEXT = 0x4737d30u;
 constexpr uint32_t ZLIB_BASE = 65521u;
 
 using AdlerFn = uint64_t (*)(uint64_t, const uint8_t *, uint32_t);
 using InflateFastFn = void (*)(void *, uint32_t);
+using InflateTableFn = int32_t (*)(int32_t, const uint16_t *, uint32_t, uint8_t **, uint32_t *, uint16_t *);
 
 uint64_t ref_adler32(uint64_t adler, const uint8_t *buf, uint32_t len) {
     uint64_t s1 = adler & 0xffffu;
@@ -509,19 +518,20 @@ void test_live_eboot_hashes() {
         if (p_type == 1) {
             std::memcpy(&seg_off, &ph[8], 8);
             std::memcpy(&seg_vaddr, &ph[16], 8);
-            std::memcpy(&seg_filesz, &ph[32], 8);
             break;
         }
     }
     assert(seg_filesz > OFF_INFLATE_FAST + SZ_INFLATE_FAST);
 
-    // Sparse buffer mapped at offset 0 covering both functions.
+    // Sparse buffer mapped at offset 0 covering all three functions.
     const size_t img_size = OFF_INFLATE_FAST + SZ_INFLATE_FAST + 64;
     std::vector<uint8_t> image(img_size, 0);
     f.seekg(static_cast<std::streamoff>(seg_off + (OFF_ADLER32 - seg_vaddr)));
     f.read(reinterpret_cast<char *>(image.data() + OFF_ADLER32), SZ_ADLER32);
     f.seekg(static_cast<std::streamoff>(seg_off + (OFF_INFLATE_FAST - seg_vaddr)));
     f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE_FAST), SZ_INFLATE_FAST);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_INFLATE_TABLE - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE_TABLE), SZ_INFLATE_TABLE);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -531,27 +541,39 @@ void test_live_eboot_hashes() {
     runtime_zlib_native_load(base);
     assert(g_hooks.empty());
 
-    // Default enabled check: unsetenv installs both.
+    // Default enabled check: unsetenv installs all three.
     unsetenv("BB_NATIVE_ZLIB");
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 2);
+    assert(g_hooks.size() == 3);
     assert(g_hooks[base + OFF_ADLER32].native_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].rc_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].excl_size == SZ_ADLER32);
     assert(g_hooks[base + OFF_INFLATE_FAST].native_fn != nullptr);
     assert(g_hooks[base + OFF_INFLATE_FAST].rc_fn != nullptr);
     assert(g_hooks[base + OFF_INFLATE_FAST].excl_size == SZ_INFLATE_FAST);
+    assert(g_hooks[base + OFF_INFLATE_TABLE].native_fn != nullptr);
+    assert(g_hooks[base + OFF_INFLATE_TABLE].rc_fn != nullptr);
+    assert(g_hooks[base + OFF_INFLATE_TABLE].excl_size == SZ_INFLATE_TABLE);
 
     // Hash mismatch check: flipping 1 byte skips that function only.
     g_hooks.clear();
     image[OFF_ADLER32 + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 1);
+    assert(g_hooks.size() == 2);
     assert(g_hooks.count(base + OFF_ADLER32) == 0);
     assert(g_hooks.count(base + OFF_INFLATE_FAST) == 1);
+    assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 1);
+    image[OFF_ADLER32 + 5] ^= 0xffu;
+
+    g_hooks.clear();
+    image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
+    runtime_zlib_native_load(base);
+    assert(g_hooks.size() == 2);
+    assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 0);
+    image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
 
     runtime_zlib_native_set_test_base(0);
-    std::printf("PASS live eboot.elf FNV-1a check (%s)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 3/3 kernels)\n", found);
 }
 
 void test_adler32(AdlerFn abi_fn, BbNativeRc rc_fn) {
@@ -761,23 +783,186 @@ void test_inflate_fast(InflateFastFn abi_fn, BbNativeRc rc_fn) {
     std::printf("PASS inflate_fast (%d differential + fuzz cases)\n", g_inflate_cases);
 }
 
+void test_inflate_table(InflateTableFn abi_fn, BbNativeRc rc_fn) {
+    // Load real LENS/DISTS constant tables from eboot.elf if present.
+    std::vector<const char *> paths;
+    if (const char *env = std::getenv("BB_EBOOT_ELF")) paths.push_back(env);
+    paths.push_back("bloodborne-ios/runtime/recomp/out/eboot.elf");
+    paths.push_back("../runtime/recomp/out/eboot.elf");
+    paths.push_back("runtime/recomp/out/eboot.elf");
+    const char *found = nullptr;
+    for (const char *p : paths) {
+        std::ifstream f(p, std::ios::binary);
+        if (f.good()) { found = p; break; }
+    }
+    assert(found != nullptr);
+    std::ifstream f(found, std::ios::binary);
+    uint8_t eh[64]{};
+    f.read(reinterpret_cast<char *>(eh), 64);
+    uint64_t phoff = 0, seg_off = 0, seg_vaddr = 0;
+    uint16_t phentsize = 0, phnum = 0;
+    std::memcpy(&phoff, &eh[32], 8);
+    std::memcpy(&phentsize, &eh[54], 2);
+    std::memcpy(&phnum, &eh[56], 2);
+    for (uint16_t i = 0; i < phnum; ++i) {
+        std::vector<uint8_t> ph(phentsize);
+        f.seekg(static_cast<std::streamoff>(phoff + i * phentsize));
+        f.read(reinterpret_cast<char *>(ph.data()), phentsize);
+        uint32_t pt = 0;
+        std::memcpy(&pt, &ph[0], 4);
+        if (pt == 1) {
+            std::memcpy(&seg_off, &ph[8], 8);
+            std::memcpy(&seg_vaddr, &ph[16], 8);
+            break;
+        }
+    }
+    std::vector<uint8_t> fake_img(OFF_DEXT + 64, 0);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_LBASE - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(fake_img.data() + OFF_LBASE), 2 * 288);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_LEXT - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(fake_img.data() + OFF_LEXT), 2 * 288);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_DBASE - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(fake_img.data() + OFF_DBASE), 64);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_DEXT - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(fake_img.data() + OFF_DEXT), 64);
+    runtime_zlib_native_set_test_base(reinterpret_cast<uint64_t>(fake_img.data()));
+
+    auto call_rc = [&](int32_t type, const uint16_t *lens, uint32_t codes,
+                       uint8_t **tbl, uint32_t *bits, uint16_t *work) -> int32_t {
+        uint64_t stk[2] = {0xabcd01234567ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = static_cast<uint64_t>(static_cast<uint32_t>(type));
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(lens);
+        cpu.regs.r[2] = codes;
+        cpu.regs.r[1] = reinterpret_cast<uint64_t>(tbl);
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(bits);
+        cpu.regs.r[9] = reinterpret_cast<uint64_t>(work);
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0xabcd01234567ull);
+        return static_cast<int32_t>(cpu.regs.r[0]);
+    };
+
+    // 1. All-zero lengths (CODES/LENS/DISTS) -> two {0x40, 1, 0} entries, bits=1, ret=0
+    for (int32_t type : {0, 1, 2}) {
+        uint16_t lens[19]{}, w1[19]{}, w2[19]{};
+        std::vector<uint8_t> t1(64, 0xee), t2(64, 0xee);
+        uint8_t *p1 = t1.data(), *p2 = t2.data();
+        uint32_t b1 = 7, b2 = 7;
+        assert(abi_fn(type, lens, 19, &p1, &b1, w1) == 0);
+        assert(call_rc(type, lens, 19, &p2, &b2, w2) == 0);
+        assert(b1 == 1 && b2 == 1);
+        assert(p1 - t1.data() == 8 && p2 - t2.data() == 8);
+        assert(t1 == t2 && t1[0] == 0x40 && t1[1] == 1 && t1[4] == 0x40 && t1[5] == 1);
+    }
+
+    // 2. Fixed deflate literal/length table (288 codes: 0..143=8, 144..255=9, 256..279=7, 280..287=8)
+    {
+        uint16_t lens[288]{}, w1[288]{}, w2[288]{};
+        for (int i = 0; i <= 143; ++i) lens[i] = 8;
+        for (int i = 144; i <= 255; ++i) lens[i] = 9;
+        for (int i = 256; i <= 279; ++i) lens[i] = 7;
+        for (int i = 280; i <= 287; ++i) lens[i] = 8;
+        std::vector<uint8_t> t1(4096, 0), t2(4096, 0);
+        uint8_t *p1 = t1.data(), *p2 = t2.data();
+        uint32_t b1 = 9, b2 = 9;
+        assert(abi_fn(1, lens, 288, &p1, &b1, w1) == 0);
+        assert(call_rc(1, lens, 288, &p2, &b2, w2) == 0);
+        assert(b1 == 9 && b2 == 9);
+        assert((p1 - t1.data()) == 512 * 4);
+        assert(t1 == t2);
+        // Spot check sym 256 (EOB, 7-bit code 0 -> slot 0): op=0x60, bits=7, val=0
+        assert(t1[0] == 0x60 && t1[1] == 7 && t1[2] == 0 && t1[3] == 0);
+        // LENS with *bits = 11 (> 10) must fail if max > 10!
+        uint16_t lens11[12]{};
+        for (int i = 0; i < 10; ++i) lens11[i] = static_cast<uint16_t>(i + 1);
+        lens11[10] = 11; lens11[11] = 11;
+        uint32_t b11 = 11;
+        p1 = t1.data();
+        assert(abi_fn(1, lens11, 12, &p1, &b11, w1) == 1);
+    }
+
+    // 3. Fixed deflate distance table (30 codes, all len 5)
+    {
+        uint16_t lens[32]{}, w1[32]{}, w2[32]{};
+        for (int i = 0; i < 32; ++i) lens[i] = 5;
+        std::vector<uint8_t> t1(1024, 0), t2(1024, 0);
+        uint8_t *p1 = t1.data(), *p2 = t2.data();
+        uint32_t b1 = 5, b2 = 5;
+        assert(abi_fn(2, lens, 32, &p1, &b1, w1) == 0);
+        assert(call_rc(2, lens, 32, &p2, &b2, w2) == 0);
+        assert(b1 == 5 && b2 == 5 && (p1 - t1.data()) == 32 * 4 && t1 == t2);
+        // Entry 0 (dist sym 0): op=16, bits=5, val=1
+        assert(t1[0] == 16 && t1[1] == 5 && t1[2] == 1 && t1[3] == 0);
+        // Entry for sym 30 (reverse 5-bit 30 = 15): op=64, bits=5, val=0
+        assert(t1[15 * 4] == 64 && t1[15 * 4 + 1] == 5);
+    }
+
+    // 4. CODES table with subtable (bits=2, max=4) + incomplete/oversubscribed checks
+    {
+        uint16_t lens[19] = {2, 2, 3, 3, 4, 4, 4, 4}; // 2/4 + 2/8 + 4/16 = 1.0
+        uint16_t w1[19]{}, w2[19]{};
+        std::vector<uint8_t> t1(1024, 0), t2(1024, 0);
+        uint8_t *p1 = t1.data(), *p2 = t2.data();
+        uint32_t b1 = 2, b2 = 2;
+        assert(abi_fn(0, lens, 8, &p1, &b1, w1) == 0);
+        assert(call_rc(0, lens, 8, &p2, &b2, w2) == 0);
+        assert(b1 == 2 && b2 == 2 && p1 - t1.data() == p2 - t2.data() && t1 == t2);
+        // Oversubscribed CODES returns -1
+        uint16_t over[4] = {1, 1, 1, 0};
+        p1 = t1.data(); b1 = 2;
+        assert(abi_fn(0, over, 3, &p1, &b1, w1) == -1);
+        // Incomplete CODES returns -1
+        uint16_t inc[4] = {1, 0, 0, 0};
+        p1 = t1.data(); b1 = 2;
+        assert(abi_fn(0, inc, 1, &p1, &b1, w1) == -1);
+        // Incomplete single len=1 LENS succeeds (special zlib case!)
+        p1 = t1.data(); b1 = 1;
+        assert(abi_fn(1, inc, 1, &p1, &b1, w1) == 0);
+        assert(t1[0] == 0 && t1[1] == 1 && t1[4] == 0x40 && t1[5] == 1);
+    }
+
+    // 5. ENOUGH_LENS (> 0x5af) failure check with valid deep Huffman tree & small root
+    {
+        uint16_t lens[286]{}, w1[286]{};
+        // Build a complete tree that causes > 1455 entries at root=1? Use 15-bit tail heavy tree.
+        for (int i = 0; i < 14; ++i) lens[i] = static_cast<uint16_t>(i + 1);
+        lens[14] = 15; lens[15] = 15;
+        std::vector<uint8_t> t1(16384, 0);
+        uint8_t *p1 = t1.data();
+        uint32_t b1 = 1;
+        // Root 1 + subtable of 14 bits = 2 + 16384 > 0x5af -> MUST return 1!
+        assert(abi_fn(1, lens, 16, &p1, &b1, w1) == 1);
+        // Same tree as DISTS (check_enough=0) succeeds
+        std::vector<uint8_t> t_big(20000 * 4, 0);
+        uint8_t *pb = t_big.data();
+        uint32_t bb = 1;
+        assert(abi_fn(2, lens, 16, &pb, &bb, w1) == 0);
+    }
+
+    runtime_zlib_native_set_test_base(0);
+    std::puts("PASS inflate_table (0x2069820: zero/CODES/LENS/DISTS/subtable/*bits<=10/ENOUGH_LENS)");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[2]{};
-    BbNativeRc rc_fns[2]{};
-    uint64_t offsets[2]{};
-    size_t sizes[2]{};
+    const void *native_fns[3]{};
+    BbNativeRc rc_fns[3]{};
+    uint64_t offsets[3]{};
+    size_t sizes[3]{};
     int count = 0;
-    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 2, &count);
-    assert(count == 2);
+    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 3, &count);
+    assert(count == 3);
     assert(offsets[0] == OFF_ADLER32 && sizes[0] == SZ_ADLER32);
     assert(offsets[1] == OFF_INFLATE_FAST && sizes[1] == SZ_INFLATE_FAST);
+    assert(offsets[2] == OFF_INFLATE_TABLE && sizes[2] == SZ_INFLATE_TABLE);
 
     test_adler32(reinterpret_cast<AdlerFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_inflate_fast(reinterpret_cast<InflateFastFn>(const_cast<void *>(native_fns[1])), rc_fns[1]);
+    test_inflate_table(reinterpret_cast<InflateTableFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
     runtime_zlib_native_report();
     return 0;
 }

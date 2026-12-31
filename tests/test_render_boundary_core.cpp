@@ -1706,18 +1706,21 @@ int main() {
         assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 1u, 1u << 5)); // dt_5c != 0
         assert(!DepthTargetNeedsHtileDecompress(0x08u, 0x00u, 1u, 0u, 0u));      // tile_surface_en == 0
 
-        // DirectRtDtHasPendingResolve: unused RT clear bits in om_188 must NOT reject
+        // DirectRtDtHasPendingResolve: OM::reset flags (om[0x147]=0x1c, om[0x188]=0xffc) must NOT
+        // reject; only real fast-clear-elim, HTILE decompress, and override bits 0..1 reject.
         assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0xfe0u, 0u, 0u));
         assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 0xff0u, 0u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0xffu, 0xffcu, 0x00u, 0x1cu));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 1u << 4, 0u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 2, 0u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 3, 0u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0u));
+        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0x04u));
         assert(DirectRtDtHasPendingResolve(true, false, 0x01u, 0u, 0u, 0u));
         assert(DirectRtDtHasPendingResolve(false, true, 0x01u, 0u, 0u, 0u));
-        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 1u << 4, 0u, 0u)); // active RT0 clear
-        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 2, 0u, 0u)); // depth clear bit
-        assert(DirectRtDtHasPendingResolve(false, false, 0x00u, 1u << 3, 0u, 0u)); // stencil clear bit
-        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x01u, 0u));   // override 0xff
-        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0u, 0x02u));   // override 0x147
-        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0u));   // XOR bits 2..4
-        assert(!DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x04u, 0x04u)); // matching bits 2..4
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0x01u, 0u)); // override 0xff bit 0
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0u, 0u, 0x02u)); // override 0x147 bit 1
+        assert(DirectRtDtHasPendingResolve(false, false, 0x01u, 0xffcu, 0x02u, 0x1cu));
 
         DirectStateCache<DirectRtDtSnapshot, 16> rtdt_cache;
         const std::uint64_t rtdt_key = HashDirectRtDt(rts);
@@ -2179,6 +2182,167 @@ int main() {
         assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
         st1[1] = st0[1]; o1[5] += 4u;
         assert(!shadow.MatchesVertexBuffersMasked(mask, p1, a1, s1, st1, o1));
+    }
+
+    // ---- Opt 3.1: depth_clear / stencil_clear propagation and CompareDirectDrawRegs ----
+    {
+        using BbRenderBoundaryCore::ApplyDirectDrawToView;
+        using BbRenderBoundaryCore::CompareDirectDrawRegs;
+        using BbRenderBoundaryCore::CopyDirectDrawStateSelective;
+        using BbRenderBoundaryCore::DirectDirty::RtDt;
+        using BbRenderBoundaryCore::DirectDrawCompareResult;
+        using BbRenderBoundaryCore::DirectDrawFlagHasClear;
+        using BbRenderBoundaryCore::DirectDrawState;
+        using BbRenderBoundaryCore::DirectField;
+        using BbRenderBoundaryCore::DirectRegView;
+
+        DirectDrawState src{};
+        src.flags = DirectDrawFlagHasClear;
+        src.dirty = RtDt;
+        src.depth_clear = 0.75f;
+        src.stencil_clear = 0xa5u;
+
+        DirectDrawState dst{};
+        CopyDirectDrawStateSelective(dst, src);
+        assert((dst.flags & DirectDrawFlagHasClear) != 0u);
+        assert(dst.depth_clear == 0.75f);
+        assert(dst.stencil_clear == 0xa5u);
+
+        DirectRegView view{};
+        view.depth_clear = 0.0f;
+        view.stencil_clear = 0x00u;
+        const std::uint32_t touched = ApplyDirectDrawToView(dst, view);
+        assert((touched & RtDt) != 0u);
+        assert(view.depth_clear == 0.75f);
+        assert(view.stencil_clear == 0xa5u);
+
+        const DirectDrawCompareResult ok = CompareDirectDrawRegs(dst, view, false, 0u, false);
+        assert(ok.Matched());
+        assert((ok.checked_mask & (1ull << static_cast<std::uint32_t>(DirectField::DepthClear))) != 0u);
+        assert((ok.checked_mask & (1ull << static_cast<std::uint32_t>(DirectField::StencilClear))) != 0u);
+
+        DirectRegView bad_dc = view;
+        bad_dc.depth_clear = 1.0f;
+        const DirectDrawCompareResult cmp_dc = CompareDirectDrawRegs(dst, bad_dc, false, 0u, false);
+        assert(!cmp_dc.Matched());
+        assert((cmp_dc.mismatch_mask & (1ull << static_cast<std::uint32_t>(DirectField::DepthClear))) != 0u);
+        assert((cmp_dc.mismatch_mask & (1ull << static_cast<std::uint32_t>(DirectField::StencilClear))) == 0u);
+
+        DirectRegView bad_sc = view;
+        bad_sc.stencil_clear = 0x5au;
+        const DirectDrawCompareResult cmp_sc = CompareDirectDrawRegs(dst, bad_sc, false, 0u, false);
+        assert(!cmp_sc.Matched());
+        assert((cmp_sc.mismatch_mask & (1ull << static_cast<std::uint32_t>(DirectField::StencilClear))) != 0u);
+        assert((cmp_sc.mismatch_mask & (1ull << static_cast<std::uint32_t>(DirectField::DepthClear))) == 0u);
+
+        // Clear-only change (RtDt not dirty) must still apply to DirectRegView and commit into shadow.
+        DirectDrawState clr_only{};
+        clr_only.flags = DirectDrawFlagHasClear;
+        clr_only.dirty = 0u;
+        clr_only.depth_clear = 0.25f;
+        clr_only.stencil_clear = 0x3cu;
+        DirectRegView view_clr{};
+        const std::uint32_t touched_clr = ApplyDirectDrawToView(clr_only, view_clr);
+        assert((touched_clr & RtDt) == 0u);
+        assert(view_clr.depth_clear == 0.25f);
+        assert(view_clr.stencil_clear == 0x3cu);
+        BbRenderBoundaryCore::DirectShadowState sh_clr{};
+        sh_clr.Commit(clr_only, 0u);
+        assert(sh_clr.depth_clear == 0.25f);
+        assert(sh_clr.stencil_clear == 0x3cu);
+    }
+
+    // ---- Opt 3.3 & 3.5: PlanOpKind::ConstSampler and ComputeOpsCoverTail / PrepareFlatBuffer ----
+    {
+        using BbRenderBoundaryCore::CompactFlatSnapshot;
+        using BbRenderBoundaryCore::CompactStageReady;
+        using BbRenderBoundaryCore::CompiledPlan;
+        using BbRenderBoundaryCore::ComputeOpsCoverTail;
+        using BbRenderBoundaryCore::ComputePlanOpContiguous;
+        using BbRenderBoundaryCore::FillFromCompact;
+        using BbRenderBoundaryCore::MatchCompactOpCandidates;
+        using BbRenderBoundaryCore::PlanOp;
+        using BbRenderBoundaryCore::PlanOpKind;
+        using BbRenderBoundaryCore::PrepareFlatBuffer;
+
+        CompiledPlan cplan{};
+        cplan.capture_id = 9001u;
+        cplan.flat_bufsize_dw = 20u;
+        cplan.expected_samplers = 1u;
+        cplan.fits_compact = true;
+        cplan.all_single_cand = true;
+        cplan.cap_tex_count = 0u;
+        cplan.cap_samp_count = 0u;
+        cplan.cap_cb_count = 0u;
+
+        PlanOp csop{};
+        csop.kind = PlanOpKind::ConstSampler;
+        csop.load_mask = 0xfu;
+        csop.dword_count = 4u;
+        csop.offsets[0] = 16u;
+        csop.offsets[1] = 17u;
+        csop.offsets[2] = 18u;
+        csop.offsets[3] = 19u;
+        csop.raw[0] = 0x00000892u;
+        csop.raw[1] = 0x00fff000u;
+        csop.raw[2] = 0x0a500000u;
+        csop.raw[3] = 0x00000000u;
+        csop.contiguous = ComputePlanOpContiguous(csop, cplan.flat_bufsize_dw);
+        assert(csop.contiguous);
+        cplan.ops.push_back(csop);
+        cplan.ops_cover_tail = ComputeOpsCoverTail(cplan, 16u);
+        assert(cplan.ops_cover_tail);
+
+        CompactFlatSnapshot csnap{};
+        csnap.plan_id[0] = 9001u;
+        assert(CompactStageReady(cplan, csnap, 0));
+
+        std::uint32_t matched = 0;
+        assert(MatchCompactOpCandidates(cplan, csop, csnap, 0, csop.raw, 0, 0,
+                                        [&](std::uint8_t) { ++matched; }) == 0u);
+        assert(matched == 0u);
+
+        const std::uint32_t ud[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        std::vector<std::uint32_t> flat;
+        assert(FillFromCompact(cplan, csnap, 0, ud, flat));
+        assert(flat.size() == 20u);
+        for (int i = 0; i < 4; ++i) {
+            assert(flat[16 + i] == csop.raw[i]);
+        }
+
+        // Fill again with dirty tail values: skip_tail_zero skips memset because ops cover [16, 20)
+        flat[16] = 0xdeadbeefu;
+        flat[17] = 0xdeadbeefu;
+        flat[18] = 0xdeadbeefu;
+        flat[19] = 0xdeadbeefu;
+        assert(FillFromCompact(cplan, csnap, 0, ud, flat));
+        for (int i = 0; i < 4; ++i) {
+            assert(flat[16 + i] == csop.raw[i]);
+        }
+
+        // Non-contiguous ConstSampler
+        CompiledPlan ncplan = cplan;
+        ncplan.flat_bufsize_dw = 22u;
+        ncplan.ops[0].offsets[2] = 20u;
+        ncplan.ops[0].offsets[3] = 21u;
+        ncplan.ops[0].contiguous = ComputePlanOpContiguous(ncplan.ops[0], ncplan.flat_bufsize_dw);
+        assert(!ncplan.ops[0].contiguous);
+        ncplan.ops_cover_tail = ComputeOpsCoverTail(ncplan, 16u);
+        assert(!ncplan.ops_cover_tail);
+        assert(FillFromCompact(ncplan, csnap, 0, ud, flat));
+        assert(flat[16] == csop.raw[0]);
+        assert(flat[17] == csop.raw[1]);
+        assert(flat[18] == 0u);
+        assert(flat[19] == 0u);
+        assert(flat[20] == csop.raw[2]);
+        assert(flat[21] == csop.raw[3]);
+
+        // PrepareFlatBuffer skips tail zeroing only when both skip_tail_zero and size matches
+        std::vector<std::uint32_t> keep_flat(20u, 0xaaaaaaaau);
+        assert(PrepareFlatBuffer(keep_flat, 20u, ud, true));
+        assert(keep_flat[16] == 0xaaaaaaaau);
+        assert(PrepareFlatBuffer(keep_flat, 20u, ud, false));
+        assert(keep_flat[16] == 0u);
     }
 
     std::puts("render-boundary-core test passed");

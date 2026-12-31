@@ -51,6 +51,17 @@
  *   0x0ec9ec0 (0x079 B,  121 B): CG::CullVolume::testSphere
  *     Pure NEON SIMD leaf kernel (zero guest calls); exact mulps + 2x haddps dot order.
  *
+ *   0x0ec9000 (0x34b B,  843 B): CG::CullVolume::testBox
+ *     Pure NEON SIMD leaf kernel (zero guest calls); exact cmpltps rejects, 8-corner re-bound,
+ *     2x haddps reduction order, and 0.0f - r signed-zero preservation.
+ *
+ *   0x2712bb0 (0x048 B,   72 B): ParamTable::lookupU32 (inlines verified tail 0x2714040)
+ *     16-wide NEON u32 key scan returning first match + leaf getter (zero guest calls).
+ *
+ *   0x2712ac0 (0x047 B,   71 B): ParamTable::lookupPtr3 (inlines verified tail 0x2713f70)
+ *     16-wide NEON u32 key scan returning first match + leaf getter with 32-bit zero-extended
+ *     offset*stride products (zero guest calls).
+ *
  * Intentionally NOT replaced (per soundness rule):
  *   0x1d6f9d0 (0x70c B, 1804 B): FD4::ModelInstance::submit
  *     - Calls 0x224df10 with 9 arguments (6 GPR + 3 stack args + xmm0), which cannot be
@@ -68,7 +79,7 @@
  *     - Contains a full 4x4 cofactor/adjugate inverse loop (0x21c8df0..0x21c906b) with `-0.0`
  *       lane sign masks (0x4920c80) whose edge behavior on singular/NaN matrices is high-risk.
  *
- * All thirteen installed functions (and their verified inlined helpers/leaves) have zero fs-relative
+ * All sixteen installed functions (and their verified inlined helpers/leaves) have zero fs-relative
  * TLS loads and zero lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit
  * hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse (0 ULP vs guest).
@@ -191,6 +202,19 @@ enum {
     ENG_CULL_SPHERE_OFFSET = 0x0ec9ec0u,
     ENG_CULL_SPHERE_SIZE = 0x079u, /* 121 bytes (ends at 0xec9f38 ret) */
 
+    ENG_CULL_BOX_OFFSET = 0x0ec9000u,
+    ENG_CULL_BOX_SIZE = 0x34bu, /* 843 bytes (ends at 0xec934a ret) */
+
+    ENG_PARAM_LOOKUP_U32_OFFSET = 0x2712bb0u,
+    ENG_PARAM_LOOKUP_U32_SIZE = 0x048u, /* 72 bytes (tail jmp 0x2714040) */
+    ENG_PARAM_GET_U32_OFFSET = 0x2714040u,
+    ENG_PARAM_GET_U32_SIZE = 0x028u, /* 40 bytes */
+
+    ENG_PARAM_LOOKUP_PTR3_OFFSET = 0x2712ac0u,
+    ENG_PARAM_LOOKUP_PTR3_SIZE = 0x047u, /* 71 bytes (tail jmp 0x2713f70) */
+    ENG_PARAM_GET_PTR3_OFFSET = 0x2713f70u,
+    ENG_PARAM_GET_PTR3_SIZE = 0x05cu, /* 92 bytes */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -221,6 +245,11 @@ static const uint64_t ENG_ALLOC_BUCKET_FNV1A = 0x51622928891dc63full;
 static const uint64_t ENG_FRUSTUM_AABB_FNV1A = 0xe629d658f9d2d3a4ull;
 static const uint64_t ENG_GPARAM_LOOKUP_FNV1A = 0x938690e783bc1243ull;
 static const uint64_t ENG_CULL_SPHERE_FNV1A = 0x59cfdaa27d6d8226ull;
+static const uint64_t ENG_CULL_BOX_FNV1A = 0x075bf972989e0e85ull;
+static const uint64_t ENG_PARAM_LOOKUP_U32_FNV1A = 0xce7bb1df74495950ull;
+static const uint64_t ENG_PARAM_GET_U32_FNV1A = 0x5ea800a675b21caeull;
+static const uint64_t ENG_PARAM_LOOKUP_PTR3_FNV1A = 0x11d9838049c08911ull;
+static const uint64_t ENG_PARAM_GET_PTR3_FNV1A = 0x9e37f8e911295690ull;
 
 static uint64_t g_engine_image_base = 0;
 static int g_has_upload_const = 0;
@@ -243,6 +272,9 @@ static _Atomic uint64_t g_alloc_bucket_calls = 0;
 static _Atomic uint64_t g_frustum_aabb_calls = 0;
 static _Atomic uint64_t g_gparam_lookup_calls = 0;
 static _Atomic uint64_t g_cull_sphere_calls = 0;
+static _Atomic uint64_t g_cull_box_calls = 0;
+static _Atomic uint64_t g_param_lookup_u32_calls = 0;
+static _Atomic uint64_t g_param_lookup_ptr3_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -1965,6 +1997,296 @@ static void native_cull_volume_test_sphere_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
+#if !defined(__ARM_NEON)
+static inline float eng_sse_minf(float a, float b) { return (a < b) ? a : b; }
+static inline float eng_sse_maxf(float a, float b) { return (a > b) ? a : b; }
+#endif
+
+#if defined(__ARM_NEON)
+static inline float32x4_t eng_sse_minps(float32x4_t a, float32x4_t b) {
+    return vbslq_f32(vcltq_f32(a, b), a, b);
+}
+
+static inline float32x4_t eng_sse_maxps(float32x4_t a, float32x4_t b) {
+    return vbslq_f32(vcgtq_f32(a, b), a, b);
+}
+
+static inline int eng_aabb_reject_xyz(float32x4_t lo_a, float32x4_t hi_a,
+                                      float32x4_t lo_b, float32x4_t hi_b) {
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const uint32x4_t sep = vorrq_u32(vcltq_f32(hi_a, lo_b), vcltq_f32(hi_b, lo_a));
+    return vmaxvq_u32(vandq_u32(sep, xyz_mask)) != 0u;
+}
+#endif
+
+/* Exact equivalent of 0x0ec9000 (CG::CullVolume::testBox).
+ * Returns 0 (outside), 1 (intersecting), or 2 (inside; also 2 when plane count <= 0).
+ * Matches coarse AABB reject, identity-multiplied center, 8-corner re-bound with SSE
+ * vminps/vmaxps semantics, second AABB reject, 2x haddps dot reductions, and 0.0f - r. */
+static uint32_t cull_volume_test_box_core(const uint8_t *vol, const uint8_t *box) {
+#if defined(__ARM_NEON)
+    const float32x4_t bmin = engine_load_f32x4(box + 0x00u);
+    const float32x4_t bmax = engine_load_f32x4(box + 0x10u);
+    const float32x4_t vmin = engine_load_f32x4(vol + 0xd0u);
+    const float32x4_t vmax = engine_load_f32x4(vol + 0xe0u);
+
+    if (eng_aabb_reject_xyz(bmin, bmax, vmin, vmax)) return 0u;
+
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t raw_c = vmulq_f32(vaddq_f32(bmax, bmin), half);
+    const float32x4_t e = vsubq_f32(bmax, raw_c);
+
+    const uint32x4_t xyz_mask = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0x0u};
+    const uint32x4_t w_mask = {0x0u, 0x0u, 0x0u, 0xffffffffu};
+    const float32x4_t w_one = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    /* Adding 0.0f preserves NaN/Inf/normal and normalizes -0.0f -> +0.0f, matching the
+     * binary's identity-column multiply-add. */
+    const float32x4_t c = vbslq_f32(xyz_mask, vaddq_f32(raw_c, zero), w_one);
+
+    const float32x4_t ex = vsetq_lane_f32(vgetq_lane_f32(e, 0), zero, 0);
+    const float32x4_t ey = vsetq_lane_f32(vgetq_lane_f32(e, 1), zero, 1);
+    const float32x4_t ez = vsetq_lane_f32(vgetq_lane_f32(e, 2), zero, 2);
+
+    float32x4_t rmin = {3.4028234663852886e+38f, 3.4028234663852886e+38f,
+                        3.4028234663852886e+38f, 1.0f};
+    float32x4_t rmax = {-3.4028234663852886e+38f, -3.4028234663852886e+38f,
+                        -3.4028234663852886e+38f, 1.0f};
+
+#define BB_CULL_UPDATE_CORNER(pt)                                              \
+    do {                                                                       \
+        const float32x4_t _p = (pt);                                           \
+        rmax = vbslq_f32(w_mask, w_one, eng_sse_maxps(rmax, _p));              \
+        rmin = vbslq_f32(w_mask, w_one, eng_sse_minps(rmin, _p));              \
+    } while (0)
+
+    const float32x4_t cp = vaddq_f32(ex, c);
+    const float32x4_t cpp = vaddq_f32(ey, cp);
+    BB_CULL_UPDATE_CORNER(vaddq_f32(ez, cpp));
+    BB_CULL_UPDATE_CORNER(vsubq_f32(cpp, ez));
+    const float32x4_t cpm = vsubq_f32(cp, ey);
+    BB_CULL_UPDATE_CORNER(vaddq_f32(ez, cpm));
+    BB_CULL_UPDATE_CORNER(vsubq_f32(cpm, ez));
+
+    const float32x4_t cm = vsubq_f32(c, ex);
+    const float32x4_t cmp = vaddq_f32(ey, cm);
+    BB_CULL_UPDATE_CORNER(vaddq_f32(ez, cmp));
+    BB_CULL_UPDATE_CORNER(vsubq_f32(cmp, ez));
+    const float32x4_t cmm = vsubq_f32(cm, ey);
+    BB_CULL_UPDATE_CORNER(vaddq_f32(ez, cmm));
+    BB_CULL_UPDATE_CORNER(vsubq_f32(cmm, ez));
+#undef BB_CULL_UPDATE_CORNER
+
+    if (eng_aabb_reject_xyz(rmin, rmax, vmin, vmax)) return 0u;
+
+    const int32_t count = engine_load_i32(vol + 0xf0u);
+    if (count <= 0) return 2u;
+
+    const float32x4_t abs_e = {
+        fabsf(vgetq_lane_f32(e, 0)),
+        fabsf(vgetq_lane_f32(e, 1)),
+        fabsf(vgetq_lane_f32(e, 2)),
+        0.0f,
+    };
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7fffffffu);
+    const uint8_t *plane_ptr = vol + 0x10u;
+    uint32_t intersect = 0u;
+    for (int32_t i = 0; i < count; ++i) {
+        const float32x4_t p = engine_load_f32x4(plane_ptr + (size_t)i * 0x10u);
+        const float32x4_t abs_p = vreinterpretq_f32_u32(
+            vandq_u32(vreinterpretq_u32_f32(p), abs_mask));
+        const float32x4_t rvec = vmulq_f32(abs_e, abs_p);
+        const float32x4_t rh1 = vpaddq_f32(rvec, rvec);
+        const float32x4_t rh2 = vpaddq_f32(rh1, rh1);
+        const float r = vgetq_lane_f32(rh2, 0);
+
+        const float32x4_t dvec = vmulq_f32(c, p);
+        const float32x4_t dh1 = vpaddq_f32(dvec, dvec);
+        const float32x4_t dh2 = vpaddq_f32(dh1, dh1);
+        const float d = vgetq_lane_f32(dh2, 0);
+
+        if (r < d) return 0u;
+        const float neg_r = 0.0f - r;
+        if (neg_r < d) intersect = 1u;
+    }
+    return intersect ? 1u : 2u;
+#else
+    float bmin[4], bmax[4], vmin[4], vmax[4];
+    memcpy(bmin, box + 0x00u, 16u);
+    memcpy(bmax, box + 0x10u, 16u);
+    memcpy(vmin, vol + 0xd0u, 16u);
+    memcpy(vmax, vol + 0xe0u, 16u);
+    for (int k = 0; k < 3; ++k) {
+        if (bmax[k] < vmin[k] || vmax[k] < bmin[k]) return 0u;
+    }
+
+    float raw_c[4], e[4], c[4];
+    for (int k = 0; k < 4; ++k) {
+        raw_c[k] = (bmax[k] + bmin[k]) * 0.5f;
+        e[k] = bmax[k] - raw_c[k];
+    }
+    c[0] = raw_c[0] + 0.0f;
+    c[1] = raw_c[1] + 0.0f;
+    c[2] = raw_c[2] + 0.0f;
+    c[3] = 1.0f;
+
+    float rmin[3] = {3.4028234663852886e+38f, 3.4028234663852886e+38f, 3.4028234663852886e+38f};
+    float rmax[3] = {-3.4028234663852886e+38f, -3.4028234663852886e+38f, -3.4028234663852886e+38f};
+    const float sx[8] = {1, 1, 1, 1, -1, -1, -1, -1};
+    const float sy[8] = {1, 1, -1, -1, 1, 1, -1, -1};
+    const float sz[8] = {1, -1, 1, -1, 1, -1, 1, -1};
+    for (int j = 0; j < 8; ++j) {
+        const float px = ((c[0] + sx[j] * e[0]) + 0.0f) + 0.0f;
+        const float py = ((c[1] + 0.0f) + sy[j] * e[1]) + 0.0f;
+        const float pz = ((c[2] + 0.0f) + 0.0f) + sz[j] * e[2];
+        rmax[0] = eng_sse_maxf(rmax[0], px); rmin[0] = eng_sse_minf(rmin[0], px);
+        rmax[1] = eng_sse_maxf(rmax[1], py); rmin[1] = eng_sse_minf(rmin[1], py);
+        rmax[2] = eng_sse_maxf(rmax[2], pz); rmin[2] = eng_sse_minf(rmin[2], pz);
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (rmax[k] < vmin[k] || vmax[k] < rmin[k]) return 0u;
+    }
+
+    const int32_t count = engine_load_i32(vol + 0xf0u);
+    if (count <= 0) return 2u;
+
+    uint32_t intersect = 0u;
+    for (int32_t i = 0; i < count; ++i) {
+        float p[4];
+        memcpy(p, vol + 0x10u + (size_t)i * 0x10u, 16u);
+        const float rx = fabsf(e[0] * p[0]);
+        const float ry = fabsf(e[1] * p[1]);
+        const float rz = fabsf(e[2] * p[2]);
+        const float r = (rx + ry) + (rz + 0.0f * fabsf(p[3]));
+        const float d = (c[0] * p[0] + c[1] * p[1]) + (c[2] * p[2] + c[3] * p[3]);
+        if (r < d) return 0u;
+        const float neg_r = 0.0f - r;
+        if (neg_r < d) intersect = 1u;
+    }
+    return intersect ? 1u : 2u;
+#endif
+}
+
+static ABI uint32_t native_cull_volume_test_box(const void *vol, const void *box) {
+    atomic_fetch_add_explicit(&g_cull_box_calls, 1u, memory_order_relaxed);
+    return cull_volume_test_box_core((const uint8_t *)vol, (const uint8_t *)box);
+}
+
+static void native_cull_volume_test_box_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_cull_box_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)cull_volume_test_box_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                     (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+/* Linear u32 key scan returning FIRST match index (or -1). 16-wide NEON fast path. */
+static inline int32_t param_scan_key_u32(const uint32_t *keys, int32_t count, uint32_t key) {
+    int32_t i = 0;
+#if defined(__ARM_NEON)
+    const uint32x4_t vkey = vdupq_n_u32(key);
+    for (; i <= count - 16; i += 16) {
+        const uint32x4_t m0 = vceqq_u32(vld1q_u32(keys + i + 0), vkey);
+        const uint32x4_t m1 = vceqq_u32(vld1q_u32(keys + i + 4), vkey);
+        const uint32x4_t m2 = vceqq_u32(vld1q_u32(keys + i + 8), vkey);
+        const uint32x4_t m3 = vceqq_u32(vld1q_u32(keys + i + 12), vkey);
+        const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+        if (vmaxvq_u32(any) != 0u) {
+            for (int32_t j = 0; j < 16; ++j) {
+                if (keys[i + j] == key) return i + j;
+            }
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        if (keys[i] == key) return i;
+    }
+    return -1;
+}
+
+/* Exact equivalent of 0x2712bb0 (with inlined tail 0x2714040). */
+static uint32_t param_lookup_u32_core(const uint8_t *self, uint32_t key, uint32_t *out_val) {
+    const uint8_t *table = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x98u);
+    if (!table) return 0u;
+    const int32_t count = engine_load_i32(self + 0xa8u);
+    int32_t idx = -1;
+    if (count > 0) {
+        const uint32_t *keys = (const uint32_t *)(uintptr_t)engine_load_u64(self + 0xa0u);
+        idx = param_scan_key_u32(keys, count, key);
+    }
+    const uint32_t num_rows = engine_load_u32(table + 0x18u);
+    if (num_rows <= (uint32_t)idx) return 0u;
+    const uint8_t *row_meta = (const uint8_t *)(uintptr_t)engine_load_u64(table + 0x10u);
+    const uint8_t *entries = (const uint8_t *)(uintptr_t)engine_load_u64(table + 0x20u);
+    const int64_t entry_idx = (int64_t)engine_load_i32(row_meta + (int64_t)idx * 20);
+    *out_val = engine_load_u32(entries + entry_idx * 0x38 + 0x30);
+    return 1u;
+}
+
+static ABI uint32_t native_param_lookup_u32(const void *self, uint32_t key, uint32_t *out_val) {
+    atomic_fetch_add_explicit(&g_param_lookup_u32_calls, 1u, memory_order_relaxed);
+    return param_lookup_u32_core((const uint8_t *)self, key, out_val);
+}
+
+static void native_param_lookup_u32_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_param_lookup_u32_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)param_lookup_u32_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                 (uint32_t)regs->r[6],
+                                                 (uint32_t *)(uintptr_t)regs->r[2]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+/* Exact equivalent of 0x2712ac0 (with inlined tail 0x2713f70). */
+static uint32_t param_lookup_ptr3_core(const uint8_t *self, uint32_t key,
+                                       uint64_t *out0, uint64_t *out1, uint64_t *out2) {
+    const uint8_t *table = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x98u);
+    if (!table) return 0u;
+    const int32_t count = engine_load_i32(self + 0xa8u);
+    int32_t idx = -1;
+    if (count > 0) {
+        const uint32_t *keys = (const uint32_t *)(uintptr_t)engine_load_u64(self + 0xa0u);
+        idx = param_scan_key_u32(keys, count, key);
+    }
+    const uint32_t num_rows = engine_load_u32(table + 0x18u);
+    if (num_rows <= (uint32_t)idx) return 0u;
+    const uint8_t *row_meta = (const uint8_t *)(uintptr_t)engine_load_u64(table + 0x10u);
+    const uint8_t *entries = (const uint8_t *)(uintptr_t)engine_load_u64(table + 0x20u);
+    const uint8_t *meta = row_meta + (int64_t)idx * 20;
+    const int64_t entry_idx = (int64_t)engine_load_i32(meta + 0x00u);
+    const uint64_t base_ptr = engine_load_u64(entries + entry_idx * 0x38);
+    if (!base_ptr) return 0u;
+    const uint32_t stride = engine_load_u32(table + 0x30u);
+    if (!stride) return 0u;
+    const uint32_t off0 = engine_load_u32(meta + 0x08u);
+    const uint32_t off1 = engine_load_u32(meta + 0x0cu);
+    const uint32_t off2 = engine_load_u32(meta + 0x10u);
+    *out0 = base_ptr + (uint64_t)(uint32_t)(off0 * stride);
+    *out1 = base_ptr + (uint64_t)(uint32_t)(off1 * stride);
+    *out2 = base_ptr + (uint64_t)(uint32_t)(off2 * stride);
+    return 1u;
+}
+
+static ABI uint32_t native_param_lookup_ptr3(const void *self, uint32_t key,
+                                             uint64_t *out0, uint64_t *out1, uint64_t *out2) {
+    atomic_fetch_add_explicit(&g_param_lookup_ptr3_calls, 1u, memory_order_relaxed);
+    return param_lookup_ptr3_core((const uint8_t *)self, key, out0, out1, out2);
+}
+
+static void native_param_lookup_ptr3_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_param_lookup_ptr3_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)param_lookup_ptr3_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                                  (uint32_t)regs->r[6],
+                                                  (uint64_t *)(uintptr_t)regs->r[2],
+                                                  (uint64_t *)(uintptr_t)regs->r[1],
+                                                  (uint64_t *)(uintptr_t)regs->r[8]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
 static int engine_verify_hash(uint64_t image_base, uint32_t offset, uint32_t size,
                               uint64_t expected_hash) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -2084,6 +2406,28 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_CULL_SPHERE_FNV1A,
                                       (const void *)native_cull_volume_test_sphere,
                                       native_cull_volume_test_sphere_rc);
+    const int cbv = engine_install_one(image_base, ENG_CULL_BOX_OFFSET, ENG_CULL_BOX_SIZE,
+                                       ENG_CULL_BOX_FNV1A,
+                                       (const void *)native_cull_volume_test_box,
+                                       native_cull_volume_test_box_rc);
+    const int plu_helper_ok = engine_verify_hash(image_base, ENG_PARAM_GET_U32_OFFSET,
+                                                 ENG_PARAM_GET_U32_SIZE,
+                                                 ENG_PARAM_GET_U32_FNV1A);
+    const int plu = plu_helper_ok
+        ? engine_install_one(image_base, ENG_PARAM_LOOKUP_U32_OFFSET, ENG_PARAM_LOOKUP_U32_SIZE,
+                             ENG_PARAM_LOOKUP_U32_FNV1A,
+                             (const void *)native_param_lookup_u32,
+                             native_param_lookup_u32_rc)
+        : 0;
+    const int plp_helper_ok = engine_verify_hash(image_base, ENG_PARAM_GET_PTR3_OFFSET,
+                                                 ENG_PARAM_GET_PTR3_SIZE,
+                                                 ENG_PARAM_GET_PTR3_FNV1A);
+    const int plp = plp_helper_ok
+        ? engine_install_one(image_base, ENG_PARAM_LOOKUP_PTR3_OFFSET, ENG_PARAM_LOOKUP_PTR3_SIZE,
+                             ENG_PARAM_LOOKUP_PTR3_FNV1A,
+                             (const void *)native_param_lookup_ptr3,
+                             native_param_lookup_ptr3_rc)
+        : 0;
 
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
@@ -2110,17 +2454,29 @@ void runtime_engine_native_load(uint64_t image_base) {
     if (!fa) printf("Engine native: unexpected frustumTestAABB (0x22928a0), left to the game\n");
     if (!gl) printf("Engine native: unexpected gparamTableLookup (0x22e7140), left to the game\n");
     if (!cs) printf("Engine native: unexpected cullVolumeTestSphere (0xec9ec0), left to the game\n");
+    if (!cbv) printf("Engine native: unexpected cullVolumeTestBox (0xec9000), left to the game\n");
+    if (!plu) {
+        printf("Engine native: unexpected paramLookupU32 (0x2712bb0%s), left to the game\n",
+               plu_helper_ok ? "" : "/tail 0x2714040");
+    }
+    if (!plp) {
+        printf("Engine native: unexpected paramLookupPtr3 (0x2712ac0%s), left to the game\n",
+               plp_helper_ok ? "" : "/tail 0x2713f70");
+    }
 
-    const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl + cs;
+    const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl + cs +
+                      cbv + plu + plp;
     if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 13 kernels enabled "
+        printf("Engine native: %d of 16 kernels enabled "
                "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
                "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
                "occUpdateQueryState=%d, gparamBlendWorker=%d[lerp=0x%02x], allocBucket=%d, "
-               "frustumTestAABB=%d, gparamTableLookup=%d, cullVolumeTestSphere=%d; "
+               "frustumTestAABB=%d, gparamTableLookup=%d, cullVolumeTestSphere=%d, "
+               "cullVolumeTestBox=%d, paramLookupU32=%d, paramLookupPtr3=%d; "
                "0x1d6f9d0/0x21c8c50 left to recomp)\n",
-               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs);
+               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs,
+               cbv, plu, plp);
     }
 }
 
@@ -2139,16 +2495,21 @@ void runtime_engine_native_report(void) {
     const uint64_t fa = atomic_load_explicit(&g_frustum_aabb_calls, memory_order_relaxed);
     const uint64_t gl = atomic_load_explicit(&g_gparam_lookup_calls, memory_order_relaxed);
     const uint64_t cs = atomic_load_explicit(&g_cull_sphere_calls, memory_order_relaxed);
+    const uint64_t cbv = atomic_load_explicit(&g_cull_box_calls, memory_order_relaxed);
+    const uint64_t plu = atomic_load_explicit(&g_param_lookup_u32_calls, memory_order_relaxed);
+    const uint64_t plp = atomic_load_explicit(&g_param_lookup_ptr3_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
            "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
            "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu, "
-           "cullVolumeTestSphere=%llu\n",
+           "cullVolumeTestSphere=%llu, cullVolumeTestBox=%llu, paramLookupU32=%llu, "
+           "paramLookupPtr3=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
            (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
            (unsigned long long)ab, (unsigned long long)fa, (unsigned long long)gl,
-           (unsigned long long)cs);
+           (unsigned long long)cs, (unsigned long long)cbv, (unsigned long long)plu,
+           (unsigned long long)plp);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -2179,7 +2540,7 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[13] = {
+    const struct Entry entries[16] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
@@ -2206,8 +2567,14 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
          (const void *)native_gparam_table_lookup, native_gparam_table_lookup_rc},
         {ENG_CULL_SPHERE_OFFSET, ENG_CULL_SPHERE_SIZE,
          (const void *)native_cull_volume_test_sphere, native_cull_volume_test_sphere_rc},
+        {ENG_CULL_BOX_OFFSET, ENG_CULL_BOX_SIZE,
+         (const void *)native_cull_volume_test_box, native_cull_volume_test_box_rc},
+        {ENG_PARAM_LOOKUP_U32_OFFSET, ENG_PARAM_LOOKUP_U32_SIZE,
+         (const void *)native_param_lookup_u32, native_param_lookup_u32_rc},
+        {ENG_PARAM_LOOKUP_PTR3_OFFSET, ENG_PARAM_LOOKUP_PTR3_SIZE,
+         (const void *)native_param_lookup_ptr3, native_param_lookup_ptr3_rc},
     };
-    const int n = max_count < 13 ? max_count : 13;
+    const int n = max_count < 16 ? max_count : 16;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

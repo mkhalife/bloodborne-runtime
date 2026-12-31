@@ -2,12 +2,13 @@
  *
  *   0x261e1d0 (0x3a9 B,  937 B): adler32       (0 calls, NEON-accelerated 16-byte inner loop)
  *   0x26219d0 (0xad8 B, 2776 B): inflate_fast  (0 calls, exact C + memset/memcpy/memmove RLE)
+ *   0x2069820 (0x5ae B, 1454 B): inflate_table (0 calls, pure integer leaf; CODES/LENS/DISTS)
  *
- * Both functions are pure leaves with zero external calls, zero fs-relative TLS loads, and zero
+ * All three functions are pure leaves with zero external calls, zero fs-relative TLS loads, and zero
  * lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) for consistency with all native modules.
  *
- * Opt-out env var: BB_NATIVE_ZLIB=0 leaves both functions to the game's code (default enabled).
+ * Opt-out env var: BB_NATIVE_ZLIB=0 leaves all three functions to the game's code (default enabled).
  *
  * Adapted (altered version) from zlib by Jean-loup Gailly and Mark Adler (zlib license):
  * inflate_fast_core mirrors zlib's inffast.c control flow and adler32 mirrors zlib's mod-65521
@@ -39,6 +40,15 @@ enum {
     ZLIB_INFLATE_FAST_OFFSET = 0x26219d0u,
     ZLIB_INFLATE_FAST_SIZE = 0xad8u, /* 2776 bytes */
 
+    ZLIB_INFLATE_TABLE_OFFSET = 0x2069820u,
+    ZLIB_INFLATE_TABLE_SIZE = 0x5aeu, /* 1454 bytes */
+
+    ZLIB_LBASE_OFFSET = 0x4737a6eu, /* pre-adjusted by -257 */
+    ZLIB_LEXT_OFFSET = 0x4737aaeu,  /* pre-adjusted by -257 */
+    ZLIB_DBASE_OFFSET = 0x4737cf0u,
+    ZLIB_DEXT_OFFSET = 0x4737d30u,
+    ZLIB_ENOUGH_LENS_LIMIT = 0x5afu,
+
     ZLIB_BASE = 65521u,
     ZLIB_NMAX = 5552u, /* largest multiple-of-16 chunk without u32 overflow for s1,s2 < BASE */
 
@@ -52,10 +62,12 @@ enum {
 
 static const uint64_t ZLIB_ADLER32_FNV1A = 0x009a5297ab00d6deull;
 static const uint64_t ZLIB_INFLATE_FAST_FNV1A = 0x0ea843c2e118ff44ull;
+static const uint64_t ZLIB_INFLATE_TABLE_FNV1A = 0xf89c411667fe6c45ull;
 
 static uint64_t g_zlib_image_base = 0;
 static _Atomic uint64_t g_adler32_calls = 0;
 static _Atomic uint64_t g_inflate_fast_calls = 0;
+static _Atomic uint64_t g_inflate_table_calls = 0;
 static int g_zlib_enabled = 0;
 
 static uint64_t zlib_fnv1a_64(const uint8_t *data, size_t len) {
@@ -437,6 +449,202 @@ static void inflate_fast_core(uint8_t *strm, uint32_t start) {
     zlib_store_u32(state + 0x50, bits);
 }
 
+/* Exact C equivalent of zlib's inflate_table at 0x2069820.
+ *
+ * Code entry layout (4 bytes): { uint8_t op; uint8_t bits; uint16_t val; }.
+ * Uses the guest's pre-adjusted LENS tables (base=B+0x4737a6e, extra=B+0x4737aae) and DISTS
+ * tables (base=B+0x4737cf0, extra=B+0x4737d30), ENOUGH_LENS limit 0x5af, and *bits <= 10 check
+ * for LENS. */
+static int32_t inflate_table_core(int32_t type, const uint16_t *lens, uint32_t codes,
+                                  uint8_t **table, uint32_t *bits, uint16_t *work) {
+    uint16_t count[16];
+    uint16_t offs[16];
+    memset(count, 0, sizeof(count));
+
+    for (uint32_t sym = 0; sym < codes; ++sym) {
+        count[lens[sym]]++;
+    }
+
+    uint32_t root = *bits;
+    uint32_t max = 15u;
+    while (max >= 1u) {
+        if (count[max] != 0u) break;
+        --max;
+    }
+    if (max == 0u) {
+        uint8_t *next = *table;
+        next[0] = 0x40u;
+        next[1] = 0x01u;
+        next[2] = 0x00u;
+        next[3] = 0x00u;
+        next += 4;
+        next[0] = 0x40u;
+        next[1] = 0x01u;
+        next[2] = 0x00u;
+        next[3] = 0x00u;
+        next += 4;
+        *table = next;
+        *bits = 1u;
+        return 0;
+    }
+
+    if (root > max) root = max;
+    uint32_t min = 1u;
+    while (min < 16u) {
+        if (count[min] != 0u) break;
+        ++min;
+    }
+    if (root < min) root = min;
+
+    int32_t left = 1;
+    for (uint32_t len = 1u; len <= 15u; ++len) {
+        left <<= 1;
+        left -= (int32_t)count[len];
+        if (left < 0) return -1;
+    }
+    if (left > 0 && (type == 0 || max != 1u)) return -1;
+
+    offs[1] = 0u;
+    for (uint32_t len = 1u; len < 15u; ++len) {
+        offs[len + 1u] = (uint16_t)(offs[len] + count[len]);
+    }
+
+    for (uint32_t sym = 0; sym < codes; ++sym) {
+        const uint16_t l = lens[sym];
+        if (l != 0u) {
+            work[offs[l]++] = (uint16_t)sym;
+        }
+    }
+
+    const uint16_t *base = NULL;
+    const uint16_t *extra = NULL;
+    int32_t end = 0;
+    int check_enough = 0;
+    if (type == 0) {
+        base = work;
+        extra = work;
+        end = 19;
+    } else if (type == 1) {
+        if (root > 10u) return 1;
+        base = (const uint16_t *)(uintptr_t)(g_zlib_image_base + ZLIB_LBASE_OFFSET);
+        extra = (const uint16_t *)(uintptr_t)(g_zlib_image_base + ZLIB_LEXT_OFFSET);
+        end = 256;
+        check_enough = 1;
+    } else {
+        base = (const uint16_t *)(uintptr_t)(g_zlib_image_base + ZLIB_DBASE_OFFSET);
+        extra = (const uint16_t *)(uintptr_t)(g_zlib_image_base + ZLIB_DEXT_OFFSET);
+        end = -1;
+    }
+
+    uint32_t huff = 0u;
+    uint32_t sym = 0u;
+    uint32_t len = min;
+    uint8_t *next = *table;
+    uint32_t curr = root;
+    uint32_t drop = 0u;
+    uint32_t low = 0xffffffffu;
+    uint32_t used = 1u << root;
+    const uint32_t mask = used - 1u;
+
+    for (;;) {
+        const uint8_t hbits = (uint8_t)(len - drop);
+        const uint16_t ws = work[sym];
+        uint8_t op;
+        uint16_t val;
+        if ((int32_t)ws < end) {
+            op = 0u;
+            val = ws;
+        } else if ((int32_t)ws > end) {
+            op = ((const uint8_t *)extra)[(size_t)ws * 2u];
+            val = base[ws];
+        } else {
+            op = 0x60u;
+            val = 0u;
+        }
+
+        const uint32_t incr = 1u << (len - drop);
+        uint32_t fill = 1u << curr;
+        const uint32_t idx_base = (huff >> drop) - incr;
+        do {
+            const uint32_t slot = idx_base + fill;
+            uint8_t *entry = next + (size_t)slot * 4u;
+            entry[0] = op;
+            entry[1] = hbits;
+            memcpy(entry + 2, &val, sizeof(val));
+            fill -= incr;
+        } while (fill != 0u);
+
+        uint32_t incr2 = 1u << (len - 1u);
+        while (huff & incr2) {
+            incr2 >>= 1;
+        }
+        if (incr2 != 0u) {
+            huff &= incr2 - 1u;
+            huff += incr2;
+        } else {
+            huff = 0u;
+        }
+
+        ++sym;
+        if (--count[len] == 0u) {
+            if (len == max) break;
+            len = lens[work[sym]];
+        }
+
+        if (len > root && (huff & mask) != low) {
+            if (drop == 0u) drop = root;
+            next += (size_t)(1u << curr) * 4u;
+            curr = len - drop;
+            int32_t cleft = 1 << curr;
+            while (curr + drop < max) {
+                cleft -= (int32_t)count[curr + drop];
+                if (cleft <= 0) break;
+                ++curr;
+                cleft <<= 1;
+            }
+            used += 1u << curr;
+            if (check_enough && used > ZLIB_ENOUGH_LENS_LIMIT) return 1;
+
+            low = huff & mask;
+            uint8_t *root_entry = *table + (size_t)low * 4u;
+            root_entry[0] = (uint8_t)curr;
+            root_entry[1] = (uint8_t)root;
+            const uint16_t rel = (uint16_t)(((uint32_t)(uintptr_t)next -
+                                             (uint32_t)(uintptr_t)(*table)) >> 2);
+            memcpy(root_entry + 2, &rel, sizeof(rel));
+        }
+    }
+
+    while (huff != 0u) {
+        if (drop != 0u && (huff & mask) != low) {
+            drop = 0u;
+            len = root;
+            next = *table;
+            curr = root;
+        }
+        uint8_t *entry = next + (size_t)(huff >> drop) * 4u;
+        entry[0] = 0x40u;
+        entry[1] = (uint8_t)(len - drop);
+        entry[2] = 0x00u;
+        entry[3] = 0x00u;
+
+        uint32_t incr2 = 1u << (len - 1u);
+        while (huff & incr2) {
+            incr2 >>= 1;
+        }
+        if (incr2 != 0u) {
+            huff &= incr2 - 1u;
+            huff += incr2;
+        } else {
+            huff = 0u;
+        }
+    }
+
+    *table += (size_t)used * 4u;
+    *bits = root;
+    return 0;
+}
+
 static ABI uint64_t native_adler32(uint64_t adler, const uint8_t *buf, uint32_t len) {
     atomic_fetch_add_explicit(&g_adler32_calls, 1u, memory_order_relaxed);
     return adler32_core(adler, buf, len);
@@ -461,6 +669,24 @@ static void native_inflate_fast_rc(BbCpu *cpu) {
     bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_inflate_fast_calls, 1u, memory_order_relaxed);
     inflate_fast_core((uint8_t *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6]);
+    regs->rip = zlib_pop_ret_rc(regs);
+}
+
+static ABI int32_t native_inflate_table(int32_t type, const uint16_t *lens, uint32_t codes,
+                                        uint8_t **table, uint32_t *bits, uint16_t *work) {
+    atomic_fetch_add_explicit(&g_inflate_table_calls, 1u, memory_order_relaxed);
+    return inflate_table_core(type, lens, codes, table, bits, work);
+}
+
+static void native_inflate_table_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_inflate_table_calls, 1u, memory_order_relaxed);
+    const int32_t ret = inflate_table_core(
+        (int32_t)regs->r[7], (const uint16_t *)(uintptr_t)regs->r[6], (uint32_t)regs->r[2],
+        (uint8_t **)(uintptr_t)regs->r[1], (uint32_t *)(uintptr_t)regs->r[8],
+        (uint16_t *)(uintptr_t)regs->r[9]);
+    regs->r[0] = (uint64_t)(uint32_t)ret;
     regs->rip = zlib_pop_ret_rc(regs);
 }
 
@@ -490,12 +716,17 @@ void runtime_zlib_native_load(uint64_t image_base) {
     const int f = zlib_install_one(image_base, ZLIB_INFLATE_FAST_OFFSET, ZLIB_INFLATE_FAST_SIZE,
                                    ZLIB_INFLATE_FAST_FNV1A, (const void *)native_inflate_fast,
                                    native_inflate_fast_rc);
+    const int t = zlib_install_one(image_base, ZLIB_INFLATE_TABLE_OFFSET, ZLIB_INFLATE_TABLE_SIZE,
+                                   ZLIB_INFLATE_TABLE_FNV1A, (const void *)native_inflate_table,
+                                   native_inflate_table_rc);
     if (!a) printf("Zlib native: unexpected adler32 (0x261e1d0), left to the game\n");
     if (!f) printf("Zlib native: unexpected inflate_fast (0x26219d0), left to the game\n");
-    if (a || f) {
+    if (!t) printf("Zlib native: unexpected inflate_table (0x2069820), left to the game\n");
+    if (a || f || t) {
         g_zlib_enabled = 1;
-        printf("Zlib native: %d of 2 kernels enabled (adler32=%d, inflate_fast=%d)\n",
-               a + f, a, f);
+        printf("Zlib native: %d of 3 kernels enabled (adler32=%d, inflate_fast=%d, "
+               "inflate_table=%d)\n",
+               a + f + t, a, f, t);
     }
 }
 
@@ -503,8 +734,9 @@ void runtime_zlib_native_report(void) {
     if (!g_zlib_enabled) return;
     const uint64_t a = atomic_load_explicit(&g_adler32_calls, memory_order_relaxed);
     const uint64_t f = atomic_load_explicit(&g_inflate_fast_calls, memory_order_relaxed);
-    printf("Zlib native: adler32=%llu, inflate_fast=%llu\n",
-           (unsigned long long)a, (unsigned long long)f);
+    const uint64_t t = atomic_load_explicit(&g_inflate_table_calls, memory_order_relaxed);
+    printf("Zlib native: adler32=%llu, inflate_fast=%llu, inflate_table=%llu\n",
+           (unsigned long long)a, (unsigned long long)f, (unsigned long long)t);
 }
 
 #ifdef BB_ZLIB_NATIVE_TEST_EXPORTS
@@ -521,13 +753,15 @@ void runtime_zlib_native_get_test_hooks(const void **out_native, BbNativeRc *out
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[2] = {
+    const struct Entry entries[3] = {
         {ZLIB_ADLER32_OFFSET, ZLIB_ADLER32_SIZE,
          (const void *)native_adler32, native_adler32_rc},
         {ZLIB_INFLATE_FAST_OFFSET, ZLIB_INFLATE_FAST_SIZE,
          (const void *)native_inflate_fast, native_inflate_fast_rc},
+        {ZLIB_INFLATE_TABLE_OFFSET, ZLIB_INFLATE_TABLE_SIZE,
+         (const void *)native_inflate_table, native_inflate_table_rc},
     };
-    const int n = max_count < 2 ? max_count : 2;
+    const int n = max_count < 3 ? max_count : 3;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

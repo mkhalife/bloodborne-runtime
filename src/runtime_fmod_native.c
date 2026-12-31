@@ -12,13 +12,15 @@
  *   0xd921e0 (0xb03 B, 2819 B): 2-pole cascaded one-pole lowpass filter
  *   0xd88290 (0xce2 B, 3298 B): Echo int16 ring-buffer DSP
  *   0xe106d0 (0xd87 B, 3463 B): 8-line FDN SFXReverb core (inlines helper 0xe11460)
+ *   0xdc7480 (0x29b B,  667 B): Resampler_Linear_Int16_Mono
+ *   0xdc7720 (0x251 B,  593 B): Resampler_Linear_Int16_Stereo
  *
- * All twelve functions are hash-verified against eboot.elf via FNV-1a (the eleven mixer/DSP
+ * All fourteen functions are hash-verified against eboot.elf via FNV-1a (the thirteen mixer/DSP
  * functions contain zero fs-relative TLS loads, so raw and post-patch_fs_loads hashes match).
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse, preserving exact
  * IEEE-754 operation order and rounding (0 ULP vs guest code).
  *
- * The eleven mixer/DSP kernels register bbcpu_set_native, bbcpu_set_native_rc, and
+ * The thirteen mixer/DSP kernels register bbcpu_set_native, bbcpu_set_native_rc, and
  * bbcpu_recomp_exclude. SFXReverb uses bbcpu_set_native + bbcpu_recomp_exclude (no RcFn since
  * xmm1 carries drylevel and SFXReverb runs once per mix block).
  *
@@ -74,6 +76,11 @@ enum {
     FMOD_DOWNMIX_OFFSET = 0xe11460u,
     FMOD_DOWNMIX_SIZE = 0x221u, /* 545 bytes */
 
+    FMOD_RESAMPLE_MONO_S16_OFFSET = 0xdc7480u,
+    FMOD_RESAMPLE_MONO_S16_SIZE = 0x29bu, /* 667 bytes */
+    FMOD_RESAMPLE_STEREO_S16_OFFSET = 0xdc7720u,
+    FMOD_RESAMPLE_STEREO_S16_SIZE = 0x251u, /* 593 bytes */
+
     /* Mutable anti-denormal DC bias global used by 0xd921e0 (0x1e3ce508 initial value). */
     FMOD_DENORM_BIAS_OFFSET = 0x511d1a4u,
 
@@ -95,6 +102,11 @@ static const uint64_t FMOD_LOWPASS_FNV1A = 0x40721f52802ee252ull;
 static const uint64_t FMOD_ECHO_FNV1A = 0xb9c546e047277b86ull;
 static const uint64_t FMOD_SFX_REVERB_FNV1A = 0xf741033c10df2dfeull;
 static const uint64_t FMOD_DOWNMIX_FNV1A = 0xc6a711c2bb66f710ull;
+static const uint64_t FMOD_RESAMPLE_MONO_S16_FNV1A = 0x0e405bae54c24526ull;
+static const uint64_t FMOD_RESAMPLE_STEREO_S16_FNV1A = 0x8b86013c5b9e183aull;
+
+static const float FMOD_RESAMPLE_K_FRAC = 4.656612873077392578125e-10f; /* 0x30000000 = 2^-31 */
+static const float FMOD_RESAMPLE_K_S16 = 3.0517578125e-5f;              /* 0x38000000 = 2^-15 */
 
 /* Anti-denormal alternating DC bias constants (0x26901d7d / 0xa6901d7d). */
 static const float FMOD_DENORM_POS = 1.0000000036274937e-15f;
@@ -2346,6 +2358,151 @@ static void native_fmod_echo_rc(BbCpu *cpu) {
     regs->rip = fmod_pop_ret_rc(regs);
 }
 
+static void fmod_resample_mono_s16_core(float *out, int32_t length, const int16_t *in,
+                                        uint64_t *phase_ptr, const uint64_t *speed_ptr) {
+    uint64_t phase = *phase_ptr;
+    const uint64_t speed = *speed_ptr;
+    int32_t i = 0;
+#if BB_FMOD_NEON
+    const float32x4_t v_kfrac = vdupq_n_f32(FMOD_RESAMPLE_K_FRAC);
+    const float32x4_t v_ks16 = vdupq_n_f32(FMOD_RESAMPLE_K_S16);
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    for (; i + 3 < length; i += 4) {
+        const uint64_t p0 = phase;
+        const uint64_t p1 = phase + speed;
+        const uint64_t p2 = p1 + speed;
+        const uint64_t p3 = p2 + speed;
+        phase = p3 + speed;
+
+        const uint32_t fbits[4] = {
+            (uint32_t)p0 >> 1, (uint32_t)p1 >> 1,
+            (uint32_t)p2 >> 1, (uint32_t)p3 >> 1,
+        };
+        const float32x4_t frac = vmulq_f32(vcvtq_f32_u32(vld1q_u32(fbits)), v_kfrac);
+
+        const int64_t idx0 = (int64_t)(int32_t)(p0 >> 32);
+        const int64_t idx1 = (int64_t)(int32_t)(p1 >> 32);
+        const int64_t idx2 = (int64_t)(int32_t)(p2 >> 32);
+        const int64_t idx3 = (int64_t)(int32_t)(p3 >> 32);
+
+        const int32_t s0i[4] = {
+            (int32_t)in[idx0], (int32_t)in[idx1],
+            (int32_t)in[idx2], (int32_t)in[idx3],
+        };
+        const int32_t s1i[4] = {
+            (int32_t)in[idx0 + 1], (int32_t)in[idx1 + 1],
+            (int32_t)in[idx2 + 1], (int32_t)in[idx3 + 1],
+        };
+
+        const float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0i)), v_ks16);
+        const float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s1i)), v_ks16);
+        const float32x4_t hi = vmulq_f32(frac, s1);
+        const float32x4_t lo = vmulq_f32(vsubq_f32(v_one, frac), s0);
+        vst1q_f32(out + i, vaddq_f32(lo, hi));
+    }
+#endif
+    *phase_ptr = phase;
+    for (; i < length; ++i) {
+        const float frac = (float)((uint32_t)phase >> 1) * FMOD_RESAMPLE_K_FRAC;
+        const int64_t idx = (int64_t)(int32_t)(phase >> 32);
+        const float s0 = (float)in[idx] * FMOD_RESAMPLE_K_S16;
+        const float s1 = (float)in[idx + 1] * FMOD_RESAMPLE_K_S16;
+        const float lo = s0 * (1.0f - frac);
+        const float hi = frac * s1;
+        out[i] = lo + hi;
+        phase += speed;
+        *phase_ptr = phase;
+    }
+}
+
+static ABI void native_fmod_resample_mono_s16(float *out, int32_t length, const int16_t *in,
+                                              uint64_t *phase_ptr, const uint64_t *speed_ptr) {
+    fmod_resample_mono_s16_core(out, length, in, phase_ptr, speed_ptr);
+}
+
+static void native_fmod_resample_mono_s16_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    fmod_resample_mono_s16_core(
+        (float *)(uintptr_t)regs->r[7], (int32_t)regs->r[6],
+        (const int16_t *)(uintptr_t)regs->r[2], (uint64_t *)(uintptr_t)regs->r[1],
+        (const uint64_t *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static void fmod_resample_stereo_s16_core(float *out, int32_t length, const int16_t *in,
+                                          uint64_t *phase_ptr, const uint64_t *speed_ptr) {
+    uint64_t phase = *phase_ptr;
+    const uint64_t speed = *speed_ptr;
+    int32_t i = 0;
+#if BB_FMOD_NEON
+    const float32x4_t v_kfrac = vdupq_n_f32(FMOD_RESAMPLE_K_FRAC);
+    const float32x4_t v_ks16 = vdupq_n_f32(FMOD_RESAMPLE_K_S16);
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    for (; i + 1 < length; i += 2) {
+        const uint64_t p0 = phase;
+        const uint64_t p1 = phase + speed;
+        phase = p1 + speed;
+
+        const uint32_t f0 = (uint32_t)p0 >> 1;
+        const uint32_t f1 = (uint32_t)p1 >> 1;
+        const uint32_t fbits[4] = {f0, f0, f1, f1};
+        const float32x4_t frac = vmulq_f32(vcvtq_f32_u32(vld1q_u32(fbits)), v_kfrac);
+
+        const int64_t idx0 = (int64_t)(int32_t)(((uint32_t)(p0 >> 32)) << 1);
+        const int64_t idx1 = (int64_t)(int32_t)(((uint32_t)(p1 >> 32)) << 1);
+
+        const int32_t s0i[4] = {
+            (int32_t)in[idx0 + 0], (int32_t)in[idx0 + 1],
+            (int32_t)in[idx1 + 0], (int32_t)in[idx1 + 1],
+        };
+        const int32_t s1i[4] = {
+            (int32_t)in[idx0 + 2], (int32_t)in[idx0 + 3],
+            (int32_t)in[idx1 + 2], (int32_t)in[idx1 + 3],
+        };
+
+        const float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0i)), v_ks16);
+        const float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s1i)), v_ks16);
+        const float32x4_t hi = vmulq_f32(frac, s1);
+        const float32x4_t lo = vmulq_f32(vsubq_f32(v_one, frac), s0);
+        vst1q_f32(out + (size_t)i * 2u, vaddq_f32(lo, hi));
+    }
+#endif
+    *phase_ptr = phase;
+    for (; i < length; ++i) {
+        const float frac = (float)((uint32_t)phase >> 1) * FMOD_RESAMPLE_K_FRAC;
+        const float inv = 1.0f - frac;
+        const int64_t idx = (int64_t)(int32_t)(((uint32_t)(phase >> 32)) << 1);
+        const float s0l = (float)in[idx + 0] * FMOD_RESAMPLE_K_S16;
+        const float s0r = (float)in[idx + 1] * FMOD_RESAMPLE_K_S16;
+        const float s1l = (float)in[idx + 2] * FMOD_RESAMPLE_K_S16;
+        const float s1r = (float)in[idx + 3] * FMOD_RESAMPLE_K_S16;
+        const float lo_l = s0l * inv;
+        const float hi_l = frac * s1l;
+        const float lo_r = inv * s0r;
+        const float hi_r = frac * s1r;
+        out[(size_t)i * 2u + 0u] = lo_l + hi_l;
+        out[(size_t)i * 2u + 1u] = lo_r + hi_r;
+        phase += speed;
+        *phase_ptr = phase;
+    }
+}
+
+static ABI void native_fmod_resample_stereo_s16(float *out, int32_t length, const int16_t *in,
+                                                uint64_t *phase_ptr, const uint64_t *speed_ptr) {
+    fmod_resample_stereo_s16_core(out, length, in, phase_ptr, speed_ptr);
+}
+
+static void native_fmod_resample_stereo_s16_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    fmod_resample_stereo_s16_core(
+        (float *)(uintptr_t)regs->r[7], (int32_t)regs->r[6],
+        (const int16_t *)(uintptr_t)regs->r[2], (uint64_t *)(uintptr_t)regs->r[1],
+        (const uint64_t *)(uintptr_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -2389,6 +2546,14 @@ void runtime_fmod_native_load(uint64_t image_base) {
     }
     const int ec = install_one(image_base, FMOD_ECHO_OFFSET, FMOD_ECHO_SIZE, FMOD_ECHO_FNV1A,
                                (const void *)native_fmod_echo, native_fmod_echo_rc);
+    const int rm = install_one(image_base, FMOD_RESAMPLE_MONO_S16_OFFSET,
+                               FMOD_RESAMPLE_MONO_S16_SIZE, FMOD_RESAMPLE_MONO_S16_FNV1A,
+                               (const void *)native_fmod_resample_mono_s16,
+                               native_fmod_resample_mono_s16_rc);
+    const int rs = install_one(image_base, FMOD_RESAMPLE_STEREO_S16_OFFSET,
+                               FMOD_RESAMPLE_STEREO_S16_SIZE, FMOD_RESAMPLE_STEREO_S16_FNV1A,
+                               (const void *)native_fmod_resample_stereo_s16,
+                               native_fmod_resample_stereo_s16_rc);
 
     int rev = 0;
     const uint8_t *rev_code = (const uint8_t *)(uintptr_t)(image_base + FMOD_SFX_REVERB_OFFSET);
@@ -2408,14 +2573,16 @@ void runtime_fmod_native_load(uint64_t image_base) {
     if (!mm) printf("FMOD: unexpected MixMatrix (0xd82910) code, left to the game\n");
     if (!lp) printf("FMOD: unexpected Lowpass (0xd921e0) code, left to the game\n");
     if (!ec) printf("FMOD: unexpected Echo (0xd88290) code, left to the game\n");
+    if (!rm) printf("FMOD: unexpected ResampleMonoS16 (0xdc7480) code, left to the game\n");
+    if (!rs) printf("FMOD: unexpected ResampleStereoS16 (0xdc7720) code, left to the game\n");
     if (!rev) printf("FMOD: unexpected SFXReverb (0xe106d0) code, left to the game\n");
 
-    const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev;
+    const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev + rm + rs;
     if (total > 0) {
-        printf("FMOD: %d of 12 native kernels enabled "
+        printf("FMOD: %d of 14 native kernels enabled "
                "(dc5=%d/%d/%d/%d/%d/%d/%d, mixRamp=%d, mixMatrix=%d, lowpass=%d, echo=%d, "
-               "reverb=%d)\n",
-               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev);
+               "reverb=%d, resampM=%d, resampS=%d)\n",
+               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs);
     }
 }
 
@@ -2429,7 +2596,7 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[11] = {
+    const struct Entry entries[13] = {
         {FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, (const void *)native_fmod_dc54a0,
          native_fmod_dc54a0_rc},
         {FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, (const void *)native_fmod_dc5560,
@@ -2451,8 +2618,12 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
         {FMOD_LOWPASS_OFFSET, FMOD_LOWPASS_SIZE, (const void *)native_fmod_lowpass,
          native_fmod_lowpass_rc},
         {FMOD_ECHO_OFFSET, FMOD_ECHO_SIZE, (const void *)native_fmod_echo, native_fmod_echo_rc},
+        {FMOD_RESAMPLE_MONO_S16_OFFSET, FMOD_RESAMPLE_MONO_S16_SIZE,
+         (const void *)native_fmod_resample_mono_s16, native_fmod_resample_mono_s16_rc},
+        {FMOD_RESAMPLE_STEREO_S16_OFFSET, FMOD_RESAMPLE_STEREO_S16_SIZE,
+         (const void *)native_fmod_resample_stereo_s16, native_fmod_resample_stereo_s16_rc},
     };
-    const int n = max_count < 11 ? max_count : 11;
+    const int n = max_count < 13 ? max_count : 13;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

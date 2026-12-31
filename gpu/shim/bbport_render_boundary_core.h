@@ -468,10 +468,11 @@ inline bool ReadFlatOverflow(const FlatOverflowSlot* ring, std::uint64_t key,
 // ---- Precompiled flat POD plan ops ----
 
 enum class PlanOpKind : std::uint8_t {
-    Image = 0,       // 8 dwords from texture[slot] + 0x10 (or writable[slot - 128] + 0x10)
-    Sampler = 1,     // 4 dwords from sampler[slot]
-    ConstBuffer = 2, // 4 dwords from raw template + cb_addr[slot] + (cb_size[slot] + 15) / 16
-    WritableBuf = 3, // 4 dwords from writable[slot] + 0x10
+    Image = 0,        // 8 dwords from texture[slot] + 0x10 (or writable[slot - 128] + 0x10)
+    Sampler = 1,      // 4 dwords from sampler[slot]
+    ConstBuffer = 2,  // 4 dwords from raw template + cb_addr[slot] + (cb_size[slot] + 15) / 16
+    WritableBuf = 3,  // 4 dwords from writable[slot] + 0x10
+    ConstSampler = 4, // 4 constant dwords from op.raw (no guest S# slot needed)
 };
 
 struct PlanOp {
@@ -523,6 +524,7 @@ struct CompiledPlan {
     bool safe_to_bypass = false;
     bool safe_for_direct = false;
     bool all_single_cand = false;
+    bool ops_cover_tail = false;
     std::uint8_t cap_tex_count = 0;
     std::uint8_t cap_samp_count = 0;
     std::uint8_t cap_cb_count = 0;
@@ -547,6 +549,7 @@ struct CompiledPlan {
           safe_to_bypass(o.safe_to_bypass),
           safe_for_direct(o.safe_for_direct),
           all_single_cand(o.all_single_cand),
+          ops_cover_tail(o.ops_cover_tail),
           cap_tex_count(o.cap_tex_count),
           cap_samp_count(o.cap_samp_count),
           cap_cb_count(o.cap_cb_count),
@@ -571,6 +574,7 @@ struct CompiledPlan {
         safe_to_bypass = o.safe_to_bypass;
         safe_for_direct = o.safe_for_direct;
         all_single_cand = o.all_single_cand;
+        ops_cover_tail = o.ops_cover_tail;
         cap_tex_count = o.cap_tex_count;
         cap_samp_count = o.cap_samp_count;
         cap_cb_count = o.cap_cb_count;
@@ -745,6 +749,7 @@ inline std::uint32_t MatchCompactOpCandidates(const CompiledPlan& plan,
             break;
         }
         case PlanOpKind::WritableBuf:
+        case PlanOpKind::ConstSampler:
             return 0u;
         }
         if (ok) {
@@ -879,6 +884,8 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         }
         case PlanOpKind::WritableBuf:
             return fail(StageNotReadyReason::WritableBuf);
+        case PlanOpKind::ConstSampler:
+            break;
         }
     }
     return true;
@@ -956,18 +963,72 @@ inline bool CanPackTwoStages(const CompiledPlan& s0, const CompiledPlan& s1) {
     return values <= MaxCompactValues && cb_sizes <= MaxCompactCbSizes;
 }
 
+inline bool ComputeOpsCoverTail(const CompiledPlan& plan, std::uint32_t ud_size = 16u) {
+    const std::uint32_t total = plan.flat_bufsize_dw;
+    if (total <= ud_size) {
+        return true;
+    }
+    const std::uint32_t tail = total - ud_size;
+    std::uint64_t mask_lo = 0;
+    std::uint64_t mask_hi = 0;
+    std::vector<std::uint8_t> covered;
+    if (tail > 128u) {
+        covered.assign(tail, 0u);
+    }
+    std::uint32_t remaining = tail;
+    for (const PlanOp& op : plan.ops) {
+        if (op.kind == PlanOpKind::WritableBuf) {
+            return false;
+        }
+        const std::uint32_t mask = op.load_mask;
+        for (std::uint32_t i = 0; i < op.dword_count; ++i) {
+            if (!(mask & (1u << i))) {
+                continue;
+            }
+            const std::uint32_t off = op.offsets[i];
+            if (off < ud_size || off >= total) {
+                continue;
+            }
+            const std::uint32_t rel = off - ud_size;
+            if (tail <= 128u) {
+                if (rel < 64u) {
+                    const std::uint64_t bit = 1ull << rel;
+                    if (!(mask_lo & bit)) {
+                        mask_lo |= bit;
+                        --remaining;
+                    }
+                } else {
+                    const std::uint64_t bit = 1ull << (rel - 64u);
+                    if (!(mask_hi & bit)) {
+                        mask_hi |= bit;
+                        --remaining;
+                    }
+                }
+            } else if (!covered[rel]) {
+                covered[rel] = 1u;
+                --remaining;
+            }
+        }
+    }
+    return remaining == 0u;
+}
+
 inline bool PrepareFlatBuffer(std::vector<std::uint32_t>& flat,
                               std::uint32_t flat_bufsize_dw,
-                              std::span<const std::uint32_t> user_data) {
+                              std::span<const std::uint32_t> user_data,
+                              bool skip_tail_zero = false) {
     if (flat_bufsize_dw < user_data.size()) {
         return false;
     }
-    flat.resize(flat_bufsize_dw);
+    const bool size_matches = flat.size() == flat_bufsize_dw;
+    if (!size_matches) {
+        flat.resize(flat_bufsize_dw);
+    }
     const std::size_t ud_n = user_data.size();
     if (ud_n) {
         std::memcpy(flat.data(), user_data.data(), ud_n * sizeof(std::uint32_t));
     }
-    if (flat_bufsize_dw > ud_n) {
+    if (flat_bufsize_dw > ud_n && !(skip_tail_zero && size_matches)) {
         std::memset(flat.data() + ud_n, 0, (flat_bufsize_dw - ud_n) * sizeof(std::uint32_t));
     }
     return true;
@@ -1037,7 +1098,8 @@ inline bool FillFromCompact(const CompiledPlan& plan,
         cb_size_base + plan.cap_cb_count > snap.cb_size_total) {
         return false;
     }
-    if (!PrepareFlatBuffer(flat, plan.flat_bufsize_dw, user_data)) {
+    if (!PrepareFlatBuffer(flat, plan.flat_bufsize_dw, user_data,
+                           plan.ops_cover_tail && user_data.size() >= 16u)) {
         return false;
     }
     for (const PlanOp& op : plan.ops) {
@@ -1145,6 +1207,15 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                 std::uint32_t dwords[4];
                 PackConstBufferDwords(op.raw, addr, size, dwords);
                 ScatterPlanDwords(op, dwords, flat);
+            }
+            break;
+        }
+        case PlanOpKind::ConstSampler: {
+            if (op.contiguous && op.dword_count <= 4u &&
+                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], op.raw, std::size_t(op.dword_count) * 4u);
+            } else {
+                ScatterPlanDwords(op, op.raw, flat);
             }
             break;
         }
@@ -1468,18 +1539,20 @@ inline bool DepthTargetNeedsHtileDecompress(std::uint8_t meta_3b, std::uint8_t m
 /// Fast-clear / resolve check derived from CG::OutputMergerState::apply (0x26d2230):
 /// - any changed old ColorTarget needing fast-clear eliminate (0x26b5a70)
 /// - changed old DepthTarget needing HTILE decompress (0x26b6810)
-/// - OM+0x188 pending clear-word bits for active RT slots (bits 4+i) or depth/stencil (0x0c)
-/// - OM+0xff / OM+0x147 override bits 0..1 or mismatch in bits 2..4.
+/// - OM+0xff / OM+0x147 override bits 0..1.
+/// OM+0x188 pending clear-word bits (consumed by OM::apply 0x26d1f80/0x26d2bba) and OM+0xff/0x147
+/// bits 2..4 are intentionally excluded: real resolves are guarded by any_rt_fast_clear_elim and
+/// dt_htile_decompress, while depth_clear/stencil_clear propagate via DirectDrawState.
 inline bool DirectRtDtHasPendingResolve(bool any_rt_fast_clear_elim,
                                         bool dt_htile_decompress,
                                         std::uint8_t active_rt_mask,
                                         std::uint32_t om_flags_188 = 0u,
                                         std::uint8_t om_override_ff = 0u,
                                         std::uint8_t om_override_147 = 0u) {
-    const std::uint32_t clear_mask = (static_cast<std::uint32_t>(active_rt_mask) << 4) | 0x0cu;
+    (void)active_rt_mask;
+    (void)om_flags_188;
     return any_rt_fast_clear_elim || dt_htile_decompress ||
-           (om_flags_188 & clear_mask) != 0u || (om_override_ff & 0x03u) != 0u ||
-           (om_override_147 & 0x03u) != 0u || ((om_override_ff ^ om_override_147) & 0x1cu) != 0u;
+           ((om_override_ff | om_override_147) & 0x03u) != 0u;
 }
 
 inline std::uint8_t ComputeDirectRtDtSamples(const DirectRtDtSnapshot& s) {
@@ -1727,6 +1800,7 @@ constexpr std::uint32_t DirectDrawFlagHasPrimRestart = 1u << 9;
 constexpr std::uint32_t DirectDrawFlagHasBaseVertex = 1u << 10;
 constexpr std::uint32_t DirectDrawFlagHasVbDirect = 1u << 11;
 constexpr std::uint32_t DirectDrawFlagHasVbTable = 1u << 12;
+constexpr std::uint32_t DirectDrawFlagHasClear = 1u << 13;
 
 constexpr std::uint32_t DirectDispatchFlagIndirect = 1u << 0;
 constexpr std::uint32_t DirectDispatchFlagHasCompact = 1u << 1;
@@ -1791,6 +1865,8 @@ struct DirectDrawState {
     std::uint8_t vb_table_reg = 0xffu;
     std::uint8_t vb_direct_count = 0;
     std::uint8_t vb_direct_reg[MaxDirectVbDirect] = {};
+    float depth_clear = 0.0f;
+    std::uint8_t stencil_clear = 0u;
     std::uint32_t vb_direct[MaxDirectVbDirect][4] = {};
     std::uint32_t vb_table[MaxDirectVbDescs][4] = {};
     // Embedded compact flat resource snapshot
@@ -2072,6 +2148,8 @@ struct DirectShadowState {
     std::uint32_t cb_extent[8] = {};
     std::uint64_t depth_base = 0;
     std::uint32_t db_extent = 0;
+    float depth_clear = 0.0f;
+    std::uint8_t stencil_clear = 0u;
 
     std::uint32_t ComputeDirty(const DirectDrawState& next) const {
         if (!initialized) {
@@ -2197,6 +2275,10 @@ struct DirectShadowState {
             std::memcpy(cb_extent, next.cb_extent, sizeof(cb_extent));
             depth_base = next.depth_base;
             db_extent = next.db_extent;
+        }
+        if (next.flags & DirectDrawFlagHasClear) {
+            depth_clear = next.depth_clear;
+            stencil_clear = next.stencil_clear;
         }
         if (dirty_mask & DirectDirty::BlendColor) {
             std::memcpy(blend_constants, next.blend_constants, sizeof(blend_constants));
@@ -2448,10 +2530,12 @@ enum class DirectField : std::uint8_t {
     DepthInfo = 29,
     DepthLayout = 30,
     DepthHtile = 31,
-    FieldCount = 32,
+    DepthClear = 32,
+    StencilClear = 33,
+    FieldCount = 34,
 };
-static_assert(static_cast<std::size_t>(DirectField::FieldCount) <= 32u,
-              "DirectField must fit in uint32_t bitmask");
+static_assert(static_cast<std::size_t>(DirectField::FieldCount) <= 64u,
+              "DirectField must fit in uint64_t bitmask");
 
 inline const char* DirectFieldName(DirectField f) {
     static constexpr const char* kNames[static_cast<std::size_t>(DirectField::FieldCount)] = {
@@ -2461,7 +2545,7 @@ inline const char* DirectFieldName(DirectField f) {
         "target_mask", "blend_consts",   "depth_ctrl",   "depth_bounds",    "stencil_ctrl",
         "stencil_ref", "color_base",     "color_extent", "depth_base",      "depth_extent",
         "color_info",  "color_attrib",   "color_cmask",  "color_fmask",     "depth_info",
-        "depth_layout","depth_htile",
+        "depth_layout","depth_htile",    "depth_clear",  "stencil_clear",
     };
     const auto idx = static_cast<std::size_t>(f);
     return idx < static_cast<std::size_t>(DirectField::FieldCount) ? kNames[idx] : "unknown";
@@ -2503,6 +2587,8 @@ struct DirectRegView {
     std::uint32_t cb_extent[8] = {};
     std::uint64_t depth_base = 0;
     std::uint32_t db_extent = 0;
+    float depth_clear = 0.0f;
+    std::uint8_t stencil_clear = 0u;
 };
 
 struct DirectFieldMismatch {
@@ -2513,15 +2599,15 @@ struct DirectFieldMismatch {
 
 struct DirectDrawCompareResult {
     static constexpr std::size_t MaxDetails = 8u;
-    std::uint32_t checked_mask = 0;
-    std::uint32_t mismatch_mask = 0;
+    std::uint64_t checked_mask = 0;
+    std::uint64_t mismatch_mask = 0;
     std::uint32_t detail_count = 0;
     DirectFieldMismatch details[MaxDetails] = {};
 
     bool Matched() const { return mismatch_mask == 0u; }
 
     void Record(DirectField f, bool ok, std::uint64_t expected, std::uint64_t actual) {
-        const std::uint32_t bit = 1u << static_cast<std::uint32_t>(f);
+        const std::uint64_t bit = 1ull << static_cast<std::uint32_t>(f);
         checked_mask |= bit;
         if (!ok) {
             if (!(mismatch_mask & bit) && detail_count < MaxDetails) {
@@ -2680,6 +2766,15 @@ inline DirectDrawCompareResult CompareDirectDrawRegs(const DirectDrawState& rec,
                    regs.depth_base);
         res.Record(DirectField::DepthExtent, rec.db_extent == regs.db_extent, rec.db_extent,
                    regs.db_extent);
+    }
+
+    if (rec.flags & DirectDrawFlagHasClear) {
+        std::uint32_t exp_dc = 0, act_dc = 0;
+        std::memcpy(&exp_dc, &rec.depth_clear, sizeof(exp_dc));
+        std::memcpy(&act_dc, &regs.depth_clear, sizeof(act_dc));
+        res.Record(DirectField::DepthClear, exp_dc == act_dc, exp_dc, act_dc);
+        res.Record(DirectField::StencilClear, rec.stencil_clear == regs.stencil_clear,
+                   rec.stencil_clear, regs.stencil_clear);
     }
 
     return res;
@@ -2848,6 +2943,10 @@ inline std::uint32_t ApplyDirectDrawToView(const DirectDrawState& rec, DirectReg
         view.depth_base = rec.dt_valid ? rec.depth_base : 0ull;
         view.db_extent = rec.dt_valid ? rec.db_extent : 0u;
         touched |= DirectDirty::RtDt;
+    }
+    if (rec.flags & DirectDrawFlagHasClear) {
+        view.depth_clear = rec.depth_clear;
+        view.stencil_clear = rec.stencil_clear;
     }
     return touched;
 }

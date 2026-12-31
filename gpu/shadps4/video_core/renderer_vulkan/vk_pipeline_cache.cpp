@@ -3166,16 +3166,25 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     VideoCore::Backend::ShaderHandle module{};
 
     // bbport: consecutive draws of a program almost always use the same permutation.
-    auto it = program->last_used < program->modules.size() &&
-                      program->modules[program->last_used].spec.Matches(
-                          info, runtime_info, profile, binding, fetch, out_sharps)
-                  ? program->modules.begin() + program->last_used
-                  : std::ranges::find_if(program->modules, [&](const Program::Module& m) {
-                        return m.spec.Matches(info, runtime_info, profile, binding, fetch,
-                                              out_sharps);
-                    });
-    if (it != program->modules.end()) {
-        program->last_used = std::distance(program->modules.begin(), it);
+    // Skip re-testing last_used inside the fallback scan when it already failed.
+    const size_t prev_used = program->last_used;
+    auto it = program->modules.end();
+    if (prev_used < program->modules.size() &&
+        program->modules[prev_used].spec.Matches(info, runtime_info, profile, binding, fetch,
+                                                 out_sharps)) {
+        it = program->modules.begin() + prev_used;
+    } else {
+        for (size_t i = 0; i < program->modules.size(); ++i) {
+            if (i == prev_used) {
+                continue;
+            }
+            if (program->modules[i].spec.Matches(info, runtime_info, profile, binding, fetch,
+                                                 out_sharps)) {
+                it = program->modules.begin() + i;
+                program->last_used = i;
+                break;
+            }
+        }
     }
     if (it == program->modules.end()) {
         auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding,

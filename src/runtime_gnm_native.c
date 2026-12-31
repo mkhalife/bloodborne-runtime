@@ -18,15 +18,23 @@
  *    BB_NATIVE_SURFACE_OPS_FILL). Replaces the dword-copy/fill compute shader dispatches with
  *    direct Memory->Memory and Data->Memory PM4 DMA_DATA packets, eliminating ResourceBinder
  *    churn, staging-table alloc/free, and compute shader dispatches while preserving stream order
- *    via RunDmaData -> Rasterizer::{CopyBuffer, FillBuffer}. */
+ *    via RunDmaData -> Rasterizer::{CopyBuffer, FillBuffer}.
+ *
+ * 4. Yebis/GnmShim GPU flush wait (0x11d7030, 150 bytes):
+ *    Hash-verified default-enabled replacement (BB_NATIVE_FLUSH_WAIT=0 opts out) that preserves
+ *    the stall log (logged once after >= 5s elapsed) while replacing the hot spin loop with
+ *    yield/sched_yield/usleep backoff so GPU and worker threads are not starved. */
 #include "runtime.h"
 #include "cpu/bbcpu.h"
 
+#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifdef BB_HAVE_BBCPU
 enum {
@@ -53,6 +61,9 @@ enum {
 
     SURFACE_FILL_BUFFER_OFFSET = 0x26b5380,
     SURFACE_FILL_BUFFER_SIZE = 0x21b, /* 539 bytes */
+
+    GPU_FLUSH_WAIT_OFFSET = 0x11d7030,
+    GPU_FLUSH_WAIT_SIZE = 0x96, /* 150 bytes */
 };
 
 static const uint64_t PREFETCH_FNV1A = 0x3e576291e92e57a1ull;
@@ -63,6 +74,7 @@ static const uint64_t SURFACE_COPY_BUFFER_FNV1A = 0x3bedf9b7c87e9f13ull;
 static const uint64_t SURFACE_COPY_BUFFERS_FNV1A = 0xd454e44f1673c98aull;
 static const uint64_t SURFACE_COPY_BUFFER_BY_COMPUTE_FNV1A = 0x74fa3ef9e83483faull;
 static const uint64_t SURFACE_FILL_BUFFER_FNV1A = 0x2baf6f607be87207ull;
+static const uint64_t GPU_FLUSH_WAIT_FNV1A = 0x23ebff7442a57beaull;
 
 typedef struct {
     uint64_t dst;
@@ -148,6 +160,63 @@ static void native_prefetch_into_l2_nop_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
     bbcpu_note_native_call_cpu(cpu);
     regs->rip = pop_ret_rc(regs);
+}
+
+static inline void gpu_flush_wait_impl(void *ctx) {
+    uint64_t flush = 0;
+    memcpy(&flush, (const uint8_t *)ctx + 0x3400, sizeof(flush));
+    if (flush == 0) return;
+    const uint64_t target = flush - 1u;
+    uint32_t iters = 0;
+    int stall_started = 0;
+    int stall_logged = 0;
+    struct timespec t0;
+    for (;;) {
+        const uint64_t label_addr =
+            __atomic_load_n((const uint64_t *)((const uint8_t *)ctx + 0xc30), __ATOMIC_ACQUIRE);
+        uint64_t cur = 0;
+        if ((label_addr & 7u) == 0u) {
+            cur = __atomic_load_n((const uint64_t *)(uintptr_t)label_addr, __ATOMIC_ACQUIRE);
+        } else {
+            memcpy(&cur, (const void *)(uintptr_t)label_addr, sizeof(cur));
+        }
+        if (cur >= target) return;
+        ++iters;
+        if (iters <= 128u) {
+#if defined(__aarch64__)
+            __builtin_arm_yield();
+#endif
+        } else if (iters <= 512u) {
+            sched_yield();
+        } else {
+            if (!stall_logged) {
+                struct timespec now;
+                if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+                    if (!stall_started) {
+                        t0 = now;
+                        stall_started = 1;
+                    } else if ((now.tv_sec - t0.tv_sec) * 1000000000LL +
+                                   (now.tv_nsec - t0.tv_nsec) >= 5000000000LL) {
+                        printf("== Stall during rendering at flush %lu\n", (unsigned long)target);
+                        stall_logged = 1;
+                    }
+                }
+            }
+            usleep(50);
+        }
+    }
+}
+
+static ABI void native_gpu_flush_wait(void *ctx) {
+    gpu_flush_wait_impl(ctx);
+}
+
+static void native_gpu_flush_wait_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint64_t ret = pop_ret_rc(regs);
+    gpu_flush_wait_impl((void *)(uintptr_t)regs->r[7]);
+    regs->rip = ret;
 }
 
 static inline void draw_index_auto_impl(void *cmdbuf, uint32_t index_count,
@@ -475,6 +544,19 @@ void runtime_gnm_native_load(uint64_t image_base) {
             bbcpu_set_native_rc(image_base + PREFETCH_OFFSET, native_prefetch_into_l2_nop_rc);
             bbcpu_recomp_exclude(image_base + PREFETCH_OFFSET, PREFETCH_SIZE);
             printf("GNM native: prefetchIntoL2 no-op enabled\n");
+        }
+    }
+
+    const char *fw_env = getenv("BB_NATIVE_FLUSH_WAIT");
+    if (!fw_env || *fw_env != '0') {
+        const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + GPU_FLUSH_WAIT_OFFSET);
+        if (fnv1a_bytes(code, GPU_FLUSH_WAIT_SIZE) != GPU_FLUSH_WAIT_FNV1A) {
+            printf("GNM native: unexpected gpuFlushWait (0x11d7030) code, left to the game\n");
+        } else {
+            bbcpu_set_native(image_base + GPU_FLUSH_WAIT_OFFSET, (const void *)native_gpu_flush_wait);
+            bbcpu_set_native_rc(image_base + GPU_FLUSH_WAIT_OFFSET, native_gpu_flush_wait_rc);
+            bbcpu_recomp_exclude(image_base + GPU_FLUSH_WAIT_OFFSET, GPU_FLUSH_WAIT_SIZE);
+            printf("GNM native: gpuFlushWait (0x11d7030) backoff enabled\n");
         }
     }
 

@@ -14,6 +14,9 @@
  *   - 0x07164b0 (1008 B): "TtOutput Conversion"
  *   - 0x0710100 (936 B):  "TtInput Conversion"
  *   - 0x0772ea0 (2595 B): hkCloth SAP particle-vs-triangle impulse solver
+ *   - 0x071ac50 (270 B):  "TtSolve Stretch Links"
+ *   - 0x0446a00 (47 B):   hkString::memClear16
+ *   - 0x24c5c40 (216 B):  hkStringMap::getWithDefault
  *
  * Links against runtime_havok_native.c compiled as strict C11 with mocked bbcpu registration
  * hooks, testing both ABI and _rc entrypoints plus real eboot.elf raw & patched FNV-1a hashes
@@ -145,7 +148,18 @@ enum : uint64_t {
     OFF_SOLVE_TRI_IMPULSES = 0x0772ea0u,
     SIZE_SOLVE_TRI_IMPULSES = 0xa23u,
 
+    OFF_SOLVE_STRETCH_LINKS = 0x071ac50u,
+    SIZE_SOLVE_STRETCH_LINKS = 0x10eu,
+
+    OFF_MEM_CLEAR16 = 0x0446a00u,
+    SIZE_MEM_CLEAR16 = 0x02fu,
+
+    OFF_STRING_MAP_GET = 0x24c5c40u,
+    SIZE_STRING_MAP_GET = 0x0d8u,
+
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
+    STR_SOLVE_STRETCH_BEGIN = 0x47af18cu,
+    STR_SOLVE_STRETCH_END = 0x47af1a2u,
     STR_MESH_DEFORM_BEGIN = 0x47b2f61u,
     STR_MESH_DEFORM_END = 0x47b2f74u,
     STR_BUILD_TRI_XFORM_BEGIN = 0x47b2f77u,
@@ -628,7 +642,7 @@ void test_eboot_hashes(const char *path) {
     runtime_havok_native_load(base);
     assert(g_hooks.empty());
 
-    // 1) Raw eboot.elf bytes must verify & register all 15 tested kernels.
+    // 1) Raw eboot.elf bytes must verify & register all 18 tested kernels.
     setenv("BB_NATIVE_HAVOK", "1", 1);
     g_hooks.clear();
     runtime_havok_native_load(base);
@@ -637,6 +651,7 @@ void test_eboot_hashes(const char *path) {
         OFF_TRI_NORM, OFF_TRI_RCP, OFF_TRI_RAW, OFF_CONVEX_CLOSEST, OFF_CONVEX_GET_AABB,
         OFF_ROT_FROM_QUAT, OFF_MAT3_MUL, OFF_MAT4_SET_TRANSFORM,
         OFF_OUTPUT_CONV, OFF_INPUT_CONV, OFF_SOLVE_TRI_IMPULSES,
+        OFF_SOLVE_STRETCH_LINKS, OFF_MEM_CLEAR16, OFF_STRING_MAP_GET,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -657,6 +672,9 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_OUTPUT_CONV].excl_size == SIZE_OUTPUT_CONV);
     assert(g_hooks[base + OFF_INPUT_CONV].excl_size == SIZE_INPUT_CONV);
     assert(g_hooks[base + OFF_SOLVE_TRI_IMPULSES].excl_size == SIZE_SOLVE_TRI_IMPULSES);
+    assert(g_hooks[base + OFF_SOLVE_STRETCH_LINKS].excl_size == SIZE_SOLVE_STRETCH_LINKS);
+    assert(g_hooks[base + OFF_MEM_CLEAR16].excl_size == SIZE_MEM_CLEAR16);
+    assert(g_hooks[base + OFF_STRING_MAP_GET].excl_size == SIZE_STRING_MAP_GET);
 
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
@@ -667,7 +685,7 @@ void test_eboot_hashes(const char *path) {
             ++fs_patches;
         }
     }
-    assert(fs_patches >= 14);
+    assert(fs_patches >= 15);
     g_hooks.clear();
     runtime_havok_native_load(base);
     for (uint64_t off : kTested) {
@@ -685,7 +703,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (15/15 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (18/18 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1940,13 +1958,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[15] = {};
-        BbNativeRc rc_fns[15] = {};
-        uint64_t offsets[15] = {};
-        size_t sizes[15] = {};
+        const void *native_fns[18] = {};
+        BbNativeRc rc_fns[18] = {};
+        uint64_t offsets[18] = {};
+        size_t sizes[18] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 15, &count);
-        assert(count == 15);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 18, &count);
+        assert(count == 18);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -1971,6 +1989,176 @@ int main() {
     test_input_conversion();
     test_solve_tri_impulses();
     test_monitor_stream();
+
+    // Test 0x71ac50: TtSolve Stretch Links
+    {
+        auto hook = g_hooks.at(OFF_SOLVE_STRETCH_LINKS);
+        using Fn = void (*)(const void *, const void *, float);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        auto ref_solve = [](const uint8_t *cs, const uint8_t *ctx, float factor) {
+            if (!(factor > 0.0f)) return;
+            uint8_t *pos = nullptr;
+            std::memcpy(&pos, ctx + 0x18, 8);
+            int32_t n = 0;
+            std::memcpy(&n, cs + 0x28, 4);
+            const uint8_t *links = nullptr;
+            std::memcpy(&links, cs + 0x20, 8);
+            for (int32_t i = 0; i < n; ++i) {
+                const uint8_t *lk = links + static_cast<size_t>(i) * 12u;
+                uint16_t ib = 0, ia = 0;
+                float max_d = 0.0f, stiff = 0.0f;
+                std::memcpy(&ib, lk + 0, 2);
+                std::memcpy(&ia, lk + 2, 2);
+                std::memcpy(&max_d, lk + 4, 4);
+                std::memcpy(&stiff, lk + 8, 4);
+                float pa[4], pb[4];
+                std::memcpy(pa, pos + static_cast<size_t>(ia) * 16u, 16);
+                std::memcpy(pb, pos + static_cast<size_t>(ib) * 16u, 16);
+                float d[4];
+                for (int k = 0; k < 4; ++k) d[k] = pa[k] - pb[k];
+                float dot = (d[0] * d[0] + d[1] * d[1]) + (d[2] * d[2] + 0.0f);
+                float inv = (dot <= 0.0f) ? 0.0f : (1.0f / std::sqrt(dot));
+                float len = dot * inv;
+                float err = max_d - len;
+                float clamped = (err < 0.0f) ? err : 0.0f;
+                float scaled = factor * (stiff * clamped);
+                for (int k = 0; k < 4; ++k) pa[k] = pa[k] + scaled * (d[k] * inv);
+                std::memcpy(pos + static_cast<size_t>(ia) * 16u, pa, 16);
+            }
+        };
+        struct Link { uint16_t idxB, idxA; float maxDist, stiffness; };
+        static_assert(sizeof(Link) == 12);
+        std::vector<Link> links = {
+            {0, 1, 1.0f, 0.5f},
+            {1, 2, 2.5f, 1.0f}, // slack (len < maxDist -> clamped = 0)
+            {2, 2, 0.0f, 0.8f}, // self-link (dot = 0 -> inv = 0)
+            {0, 3, 0.5f, 0.25f},
+            {3, 4, std::numeric_limits<float>::quiet_NaN(), 0.5f}, // NaN maxDist -> vminps picks 0
+        };
+        std::vector<float> init_pos = {
+            0.0f, 0.0f, 0.0f, 1.0f,
+            3.0f, 4.0f, 0.0f, 2.0f,
+            3.5f, 4.0f, 0.5f, 3.0f,
+            -1.0f, 2.0f, 2.0f, -4.0f,
+            1.0f, 1.0f, 1.0f, 5.0f,
+        };
+        for (float factor : {0.0f, -0.5f, std::numeric_limits<float>::quiet_NaN(), 0.75f, 1.0f}) {
+            std::vector<float> p_ref = init_pos, p_abi = init_pos, p_rc = init_pos;
+            alignas(16) uint8_t cs[0x30]{}, ctx_ref[0x20]{}, ctx_abi[0x20]{}, ctx_rc[0x20]{};
+            uint64_t lptr = reinterpret_cast<uint64_t>(links.data());
+            int32_t nl = static_cast<int32_t>(links.size());
+            std::memcpy(cs + 0x20, &lptr, 8);
+            std::memcpy(cs + 0x28, &nl, 4);
+            uint64_t pr = reinterpret_cast<uint64_t>(p_ref.data());
+            uint64_t pa = reinterpret_cast<uint64_t>(p_abi.data());
+            uint64_t pc = reinterpret_cast<uint64_t>(p_rc.data());
+            std::memcpy(ctx_ref + 0x18, &pr, 8);
+            std::memcpy(ctx_abi + 0x18, &pa, 8);
+            std::memcpy(ctx_rc + 0x18, &pc, 8);
+            ref_solve(cs, ctx_ref, factor);
+            fn(cs, ctx_abi, factor);
+            uint64_t stk[2] = {0xfeed01234567ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(cs);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(ctx_rc);
+            std::memcpy(reinterpret_cast<uint8_t *>(&cpu) + 0x90u, &factor, 4);
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0xfeed01234567ull);
+            for (size_t i = 0; i < p_ref.size(); ++i) {
+                assert(f32_bits(p_abi[i]) == f32_bits(p_ref[i]));
+                assert(f32_bits(p_rc[i]) == f32_bits(p_ref[i]));
+            }
+        }
+        std::printf("  PASS solveStretchLinks (0x71ac50: early-exit, slack, self, NaN, w-lane)\n");
+    }
+
+    // Test 0x446a00: hkString::memClear16
+    {
+        auto hook = g_hooks.at(OFF_MEM_CLEAR16);
+        using Fn = void (*)(void *, int32_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        for (int32_t sz : {INT32_MIN, -32, -1, 0, 1, 15, 16, 17, 31, 32, 47, 64, 127}) {
+            std::vector<uint8_t> b_ref(160, 0xa5), b_abi(160, 0xa5), b_rc(160, 0xa5);
+            const int32_t n = sz >> 4;
+            if (n > 0) std::memset(b_ref.data(), 0, static_cast<size_t>(n) << 4);
+            fn(b_abi.data(), sz);
+            uint64_t stk[2] = {0xcafe00112233ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(b_rc.data());
+            cpu.regs.r[6] = static_cast<uint64_t>(static_cast<uint32_t>(sz));
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0xcafe00112233ull);
+            assert(b_abi == b_ref);
+            assert(b_rc == b_ref);
+        }
+        std::printf("  PASS memClear16 (0x446a00: neg/INT32_MIN/<16/non-mult16/exact)\n");
+    }
+
+    // Test 0x24c5c40: hkStringMap::getWithDefault
+    {
+        auto hook = g_hooks.at(OFF_STRING_MAP_GET);
+        using Fn = uint64_t (*)(const void *, const char *, uint64_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        struct Entry { uint64_t hash; const char *key; uint64_t val; };
+        static_assert(sizeof(Entry) == 24);
+        auto hk_hash = [](const char *s) -> uint64_t {
+            if (!*s) return 0;
+            uint64_t h = 0;
+            for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s); *p; ++p) {
+                h = h * 31ull + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(*p)));
+            }
+            return h & 0x7fffffffffffffffull;
+        };
+        std::vector<Entry> slots(8, {UINT64_MAX, nullptr, 0});
+        auto insert = [&](const char *k, uint64_t v) {
+            uint64_t h = hk_hash(k);
+            size_t idx = h & 7u;
+            while (slots[idx].hash != UINT64_MAX) idx = (idx + 1u) & 7u;
+            slots[idx] = {h, k, v};
+        };
+        // Build clean map for exact checks
+        slots.assign(8, {UINT64_MAX, nullptr, 0});
+        insert("", 111);
+        insert("alpha", 222);
+        insert("\xff\x80hi", 333);
+        insert("bone_root", 444);
+        // Synthetic same-hash collision (forces strcmp to skip first match)
+        uint64_t ha = hk_hash("coll_a");
+        size_t pos = ha & 7u;
+        while (slots[pos].hash != UINT64_MAX) pos = (pos + 1u) & 7u;
+        slots[pos] = {ha, "coll_wrong", 777};
+        pos = (pos + 1u) & 7u;
+        while (slots[pos].hash != UINT64_MAX) pos = (pos + 1u) & 7u;
+        slots[pos] = {ha, "coll_a", 888};
+
+        uint8_t map_obj[0x10]{};
+        uint64_t items_ptr = reinterpret_cast<uint64_t>(slots.data());
+        int32_t mask = 7;
+        std::memcpy(map_obj + 0x00, &items_ptr, 8);
+        std::memcpy(map_obj + 0x0c, &mask, 4);
+
+        auto check = [&](const char *k, uint64_t defv, uint64_t want) {
+            assert(fn(map_obj, k, defv) == want);
+            uint64_t stk[2] = {0xbeef98765432ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(map_obj);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(k);
+            cpu.regs.r[2] = defv;
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0xbeef98765432ull);
+            assert(cpu.regs.r[0] == want);
+        };
+        check("", 55, 111);
+        check("alpha", 55, 222);
+        check("\xff\x80hi", 55, 333);
+        check("bone_root", 55, 444);
+        check("coll_a", 55, 888);
+        check("missing", 123456789ull, 123456789ull);
+        std::printf("  PASS stringMapGet (0x24c5c40: empty, signed-byte, collision, wrap, default)\n");
+    }
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);
     return 0;

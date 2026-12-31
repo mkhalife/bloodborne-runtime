@@ -590,6 +590,36 @@ GpuWriteTicks& ReadTicks() {
     static GpuWriteTicks read_ticks{false};
     return read_ticks;
 }
+void NoteReadTick(u64 address, u64 size, u64 tick) {
+    if (size == 0) {
+        return;
+    }
+    struct Entry {
+        u64 addr = 0;
+        u64 size = 0;
+        u64 tick = 0;
+    };
+    struct Memo {
+        u64 cur_tick = ~0ULL;
+        u8 next = 0;
+        std::array<Entry, 8> entries{};
+    };
+    thread_local Memo memo{};
+    if (memo.cur_tick != tick) {
+        memo.cur_tick = tick;
+        memo.next = 0;
+        memo.entries = {};
+    } else {
+        for (const auto& e : memo.entries) {
+            if (e.tick == tick && e.addr == address && e.size == size) {
+                return;
+            }
+        }
+    }
+    ReadTicks().Note(address, size, tick);
+    memo.entries[memo.next & 7u] = {address, size, tick};
+    ++memo.next;
+}
 std::atomic<u64> g_unified_stream_epoch{0};
 
 // Notifications can be before or after a host write; this measures unfinished GPU work,
@@ -1635,7 +1665,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         // shared buffer at most once per submission tick.
         if (!is_written && !is_texel_buffer && size > STREAM_THRESHOLD &&
             size <= unified_stream_max && !IsRegionGpuModified(device_addr, size)) {
-            struct UnifiedStreamMemo {
+            struct UnifiedStreamMemoEntry {
                 u64 tick = ~0ULL;
                 u64 epoch = ~0ULL;
                 u64 wrap = ~0ULL;
@@ -1643,26 +1673,30 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 u64 offset = 0;
                 u32 size = 0;
             };
-            static constexpr size_t kMemoSlots = 64;
-            thread_local std::array<UnifiedStreamMemo, kMemoSlots> memo{};
-            thread_local u64 memo_tick = ~0ULL;
-            thread_local u64 memo_epoch = ~0ULL;
-            thread_local u64 memo_wrap = ~0ULL;
+            static constexpr size_t kMemoSlots = 128;
+            struct UnifiedStreamMemoState {
+                u64 tick = ~0ULL;
+                u64 epoch = ~0ULL;
+                u64 wrap = ~0ULL;
+                StreamRegionCache region_cache{};
+                std::array<UnifiedStreamMemoEntry, kMemoSlots> entries{};
+            };
+            thread_local UnifiedStreamMemoState state{};
             const u64 cur_tick = device.CurrentTick();
             const u64 cur_epoch = g_unified_stream_epoch.load(std::memory_order_acquire);
             const u64 cur_wrap = stream_buffer.WrapCount();
-            if (memo_tick != cur_tick || memo_epoch != cur_epoch || memo_wrap != cur_wrap) {
-                memo_tick = cur_tick;
-                memo_epoch = cur_epoch;
-                memo_wrap = cur_wrap;
-                for (auto& e : memo) {
+            if (state.tick != cur_tick || state.epoch != cur_epoch || state.wrap != cur_wrap) {
+                state.tick = cur_tick;
+                state.epoch = cur_epoch;
+                state.wrap = cur_wrap;
+                for (auto& e : state.entries) {
                     e.tick = ~0ULL;
                     e.epoch = ~0ULL;
                     e.wrap = ~0ULL;
                 }
             }
             const size_t slot = ((device_addr >> 6) ^ (size >> 4)) & (kMemoSlots - 1);
-            auto& entry = memo[slot];
+            auto& entry = state.entries[slot];
             if (entry.tick == cur_tick && entry.epoch == cur_epoch && entry.wrap == cur_wrap &&
                 entry.addr == device_addr && entry.size == size) {
                 return {&stream_buffer, entry.offset};
@@ -1671,25 +1705,51 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             if (!stream_buffer.WouldWrapIntoCurrentTick(size, align)) {
                 const auto [data, offset] = stream_buffer.Map(size, align);
                 if (data) {
-                    int prot = 0, vma_type = -1;
-                    uintptr_t vma_end = 0;
-                    if (runtime_memory_vma_info(device_addr, &prot, &vma_type, &vma_end) &&
-                        (prot & 0x1) && vma_end > device_addr && size <= vma_end - device_addr) {
+                    static const uint64_t* const gen_ptr = runtime_memory_generation();
+                    const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+                    auto& rc = state.region_cache;
+                    bool copied = false;
+                    if (__builtin_expect(!(gen & 1) && rc.generation == gen &&
+                                             device_addr >= rc.start && device_addr < rc.end &&
+                                             size <= rc.end - device_addr,
+                                         1)) {
                         std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                        copied = true;
                     } else {
+                        int prot = 0, vma_type = -1;
+                        uintptr_t vma_end = 0;
+                        if (runtime_memory_vma_info(device_addr, &prot, &vma_type, &vma_end) &&
+                            (prot & 0x1) && vma_end > device_addr && size <= vma_end - device_addr) {
+                            if (!(gen & 1)) {
+                                uintptr_t reg_start = 0, reg_end = 0;
+                                int mapped = 0;
+                                if (runtime_memory_region(device_addr, &reg_start, &reg_end,
+                                                          &mapped) &&
+                                    mapped && reg_start <= device_addr && vma_end <= reg_end) {
+                                    const u64 post_gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+                                    if (post_gen == gen) {
+                                        rc = {post_gen, device_addr, vma_end};
+                                    }
+                                }
+                            }
+                            std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                            copied = true;
+                        }
+                    }
+                    if (!copied) {
                         memory->CopySparseMemory(device_addr, data, size);
                     }
                     stream_buffer.Commit();
                     const u64 post_wrap = stream_buffer.WrapCount();
                     if (post_wrap != cur_wrap) {
-                        memo_wrap = post_wrap;
-                        for (auto& e : memo) {
+                        state.wrap = post_wrap;
+                        for (auto& e : state.entries) {
                             e.tick = ~0ULL;
                             e.epoch = ~0ULL;
                             e.wrap = ~0ULL;
                         }
                     }
-                    memo[slot] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
+                    state.entries[slot] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
                     return {&stream_buffer, offset};
                 }
             }
@@ -1699,7 +1759,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 if (is_written) {
                     NoteWriteTick(device_addr, size);
                 } else {
-                    ReadTicks().Note(device_addr, size, device.CurrentTick());
+                    NoteReadTick(device_addr, size, device.CurrentTick());
                     if (is_texel_buffer) {
                         SynchronizeMemoryFromImage(range->first, range->second, device_addr, size);
                     }
@@ -1976,7 +2036,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             CheckUnifiedOverwrites(device);
         }
         if (const auto range = UnifiedRange(device_addr, size)) {
-            ReadTicks().Note(device_addr, size, device.CurrentTick());
+            NoteReadTick(device_addr, size, device.CurrentTick());
             if (UnifiedOverwriteCheckEnabled()) {
                 RecordUnifiedOverwrite(device, device_addr, size, 3);
             }

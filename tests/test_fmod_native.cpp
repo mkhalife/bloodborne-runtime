@@ -10,6 +10,8 @@
  *   - 0xd82910 (6146 B): MixMatrix processor
  *   - 0xd921e0 (2819 B): 2-pole cascaded one-pole lowpass filter
  *   - 0xd88290 (3298 B): Echo int16 ring-buffer DSP
+ *   - 0xdc7480 (667 B):  Resampler_Linear_Int16_Mono
+ *   - 0xdc7720 (593 B):  Resampler_Linear_Int16_Stereo
  *
  * Links against runtime_fmod_native.c compiled as strict C11 with mocked bbcpu registration
  * hooks, testing both ABI and _rc entrypoints plus real eboot.elf FNV-1a hashes when available.
@@ -84,6 +86,7 @@ void bbcpu_set_native(uint64_t address, const void *fn) { g_hooks[address].nativ
 void bbcpu_set_native_rc(uint64_t address, BbNativeRc fn) { g_hooks[address].rc_fn = fn; }
 void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl_size = size; }
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
+void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
 }
 
@@ -104,6 +107,8 @@ enum : uint64_t {
     OFF_SFX_REVERB = 0xe106d0u,
     OFF_DOWNMIX = 0xe11460u,
     OFF_DENORM_BIAS = 0x511d1a4u,
+    OFF_RESAMPLE_MONO = 0xdc7480u,
+    OFF_RESAMPLE_STEREO = 0xdc7720u,
 
     SIZE_DC54A0 = 0x0b7u,
     SIZE_DC5560 = 0x0a8u,
@@ -118,6 +123,8 @@ enum : uint64_t {
     SIZE_ECHO = 0xce2u,
     SIZE_SFX_REVERB = 0xd87u,
     SIZE_DOWNMIX = 0x221u,
+    SIZE_RESAMPLE_MONO = 0x29bu,
+    SIZE_RESAMPLE_STEREO = 0x251u,
 };
 
 constexpr float kMixEps = 1.9999999494757503e-5f;
@@ -223,7 +230,7 @@ HookTable load_test_hooks() {
     size_t szs[16] = {};
     int count = 0;
     runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 16, &count);
-    assert(count == 11);
+    assert(count == 13);
     for (int i = 0; i < count; ++i) {
         t.native[offs[i]] = nfn[i];
         t.rc[offs[i]] = rfn[i];
@@ -1161,7 +1168,7 @@ void test_eboot_hashes() {
     runtime_fmod_native_load(base);
     assert(g_hooks.empty());
 
-    // Verify BB_NATIVE_FMOD=1 installs all 12 verified hooks.
+    // Verify BB_NATIVE_FMOD=1 installs all 14 verified hooks.
     setenv("BB_NATIVE_FMOD", "1", 1);
     g_hooks.clear();
     runtime_fmod_native_load(base);
@@ -1172,7 +1179,8 @@ void test_eboot_hashes() {
         {OFF_DC5870, SIZE_DC5870}, {OFF_DC5990, SIZE_DC5990},
         {OFF_DC5AF0, SIZE_DC5AF0}, {OFF_MIX_RAMP, SIZE_MIX_RAMP},
         {OFF_MIX_MATRIX, SIZE_MIX_MATRIX}, {OFF_LOWPASS, SIZE_LOWPASS},
-        {OFF_ECHO, SIZE_ECHO},
+        {OFF_ECHO, SIZE_ECHO}, {OFF_RESAMPLE_MONO, SIZE_RESAMPLE_MONO},
+        {OFF_RESAMPLE_STEREO, SIZE_RESAMPLE_STEREO},
     };
     for (const auto &p : with_rc) {
         const auto it = g_hooks.find(base + p.first);
@@ -1198,7 +1206,117 @@ void test_eboot_hashes() {
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
     runtime_fmod_native_set_denorm_ptr(nullptr);
 #endif
-    std::printf("PASS: eboot.elf FNV-1a verification (12/12 installed, mismatch rejected)\n");
+    std::printf("PASS: eboot.elf FNV-1a verification (14/14 installed, mismatch rejected)\n");
+}
+
+void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
+    using ResampFn = void (*)(float *, int32_t, const int16_t *, uint64_t *, const uint64_t *);
+    auto mono_abi = reinterpret_cast<ResampFn>(const_cast<void *>(hooks.native.at(OFF_RESAMPLE_MONO)));
+    auto mono_rc = hooks.rc.at(OFF_RESAMPLE_MONO);
+    auto st_abi = reinterpret_cast<ResampFn>(const_cast<void *>(hooks.native.at(OFF_RESAMPLE_STEREO)));
+    auto st_rc = hooks.rc.at(OFF_RESAMPLE_STEREO);
+
+    constexpr float kFrac = 4.656612873077392578125e-10f; // 2^-31
+    constexpr float kS16 = 3.0517578125e-5f;              // 2^-15
+
+    auto call_rc = [](BbNativeRc fn, float *out, int32_t len, const int16_t *in,
+                      uint64_t *phase_ptr, const uint64_t *speed_ptr) {
+        uint64_t stk[2] = {0x9876543210ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(out);
+        cpu.regs.r[6] = static_cast<uint64_t>(static_cast<uint32_t>(len));
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(in);
+        cpu.regs.r[1] = reinterpret_cast<uint64_t>(phase_ptr);
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(speed_ptr);
+        fn(&cpu);
+        assert(cpu.regs.rip == 0x9876543210ull);
+    };
+
+    std::vector<int16_t> src(1024);
+    for (auto &s : src) s = static_cast<int16_t>(rng() & 0xffffu);
+    src[0] = -32768; src[1] = 32767; src[2] = 0; src[3] = -1;
+
+    // Include negative index test (guarded by offset pointer into middle of buffer)
+    const int16_t *mid = src.data() + 256;
+    src[256 + 10] = -32768; src[256 + 11] = 32767; src[256 + 12] = 0; src[256 + 13] = -1;
+
+    const int32_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64};
+    const uint64_t speeds[] = {
+        0ull,
+        1ull << 31,                  // 0.5x
+        1ull << 32,                  // 1.0x
+        (1ull << 32) + 0x55555555u,  // 1.333x
+        (2ull << 32) + 0xffffffffu,  // ~3.0x
+        static_cast<uint64_t>(-static_cast<int64_t>(1ull << 31)), // -0.5x reverse!
+    };
+    for (int32_t len : lengths) {
+        for (uint64_t spd : speeds) {
+            const uint64_t init_phase = (static_cast<int64_t>(spd) < 0)
+                ? (120ull << 32) | 0xdeadbeefu
+                : (10ull << 32) | (rng() & 0xffffffffu);
+            // Mono
+            {
+                std::vector<float> ref(len, 0.0f), abi(len, 0.0f), rc(len, 0.0f);
+                uint64_t pr = init_phase, pa = init_phase, pc = init_phase;
+                for (int32_t i = 0; i < len; ++i) {
+                    float f = static_cast<float>(static_cast<uint32_t>(pr) >> 1) * kFrac;
+                    int64_t idx = static_cast<int64_t>(static_cast<int32_t>(pr >> 32));
+                    float s0 = static_cast<float>(mid[idx]) * kS16;
+                    float s1 = static_cast<float>(mid[idx + 1]) * kS16;
+                    ref[i] = (s0 * (1.0f - f)) + (f * s1);
+                    pr += spd;
+                }
+                mono_abi(abi.data(), len, mid, &pa, &spd);
+                call_rc(mono_rc, rc.data(), len, mid, &pc, &spd);
+                assert(pa == pr && pc == pr);
+                assert_buf_exact(abi, ref, "resample_mono_abi");
+                assert_buf_exact(rc, ref, "resample_mono_rc");
+            }
+            // Stereo
+            {
+                std::vector<float> ref(len * 2, 0.0f), abi(len * 2, 0.0f), rc(len * 2, 0.0f);
+                uint64_t pr = init_phase, pa = init_phase, pc = init_phase;
+                for (int32_t i = 0; i < len; ++i) {
+                    float f = static_cast<float>(static_cast<uint32_t>(pr) >> 1) * kFrac;
+                    int64_t idx = static_cast<int64_t>(
+                        static_cast<int32_t>(static_cast<uint32_t>(pr >> 32) << 1));
+                    float s0l = static_cast<float>(mid[idx + 0]) * kS16;
+                    float s0r = static_cast<float>(mid[idx + 1]) * kS16;
+                    float s1l = static_cast<float>(mid[idx + 2]) * kS16;
+                    float s1r = static_cast<float>(mid[idx + 3]) * kS16;
+                    ref[i * 2 + 0] = (s0l * (1.0f - f)) + (f * s1l);
+                    ref[i * 2 + 1] = ((1.0f - f) * s0r) + (f * s1r);
+                    pr += spd;
+                }
+                st_abi(abi.data(), len, mid, &pa, &spd);
+                call_rc(st_rc, rc.data(), len, mid, &pc, &spd);
+                assert(pa == pr && pc == pr);
+                assert_buf_exact(abi, ref, "resample_stereo_abi");
+                assert_buf_exact(rc, ref, "resample_stereo_rc");
+            }
+        }
+    }
+    // Explicit negative sign-extended index test (-2)
+    {
+        uint64_t neg_phase = (static_cast<uint64_t>(static_cast<uint32_t>(-2)) << 32) | 0x40000000u;
+        uint64_t spd = 1ull << 32;
+        std::vector<float> ref(4), abi(4), rc(4);
+        uint64_t pr = neg_phase, pa = neg_phase, pc = neg_phase;
+        for (int i = 0; i < 4; ++i) {
+            float f = static_cast<float>(static_cast<uint32_t>(pr) >> 1) * kFrac;
+            int64_t idx = static_cast<int64_t>(static_cast<int32_t>(pr >> 32));
+            ref[i] = (static_cast<float>(mid[idx]) * kS16) * (1.0f - f) +
+                     f * (static_cast<float>(mid[idx + 1]) * kS16);
+            pr += spd;
+        }
+        mono_abi(abi.data(), 4, mid, &pa, &spd);
+        call_rc(mono_rc, rc.data(), 4, mid, &pc, &spd);
+        assert(pa == pr && pc == pr);
+        assert_buf_exact(abi, ref, "resample_mono_neg_abi");
+        assert_buf_exact(rc, ref, "resample_mono_neg_rc");
+    }
+    std::printf("PASS: Resampler_Linear_Int16_Mono/Stereo (0xdc7480 / 0xdc7720, 0-ULP exact)\n");
 }
 
 } // namespace
@@ -1211,6 +1329,7 @@ int main() {
     test_mix_matrix(hooks, rng);
     test_lowpass(hooks, rng);
     test_echo(hooks, rng);
+    test_resamplers_s16(hooks, rng);
     test_eboot_hashes();
     std::printf("ALL FMOD NATIVE TESTS PASSED\n");
     return 0;

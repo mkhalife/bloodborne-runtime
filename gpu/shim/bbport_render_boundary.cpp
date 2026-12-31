@@ -231,6 +231,7 @@ using BbRenderBoundaryCore::DirectDispatchState;
 using BbRenderBoundaryCore::DirectDrawCompareResult;
 using BbRenderBoundaryCore::DirectDrawFlagHasBaseVertex;
 using BbRenderBoundaryCore::DirectDrawFlagHasBlend;
+using BbRenderBoundaryCore::DirectDrawFlagHasClear;
 using BbRenderBoundaryCore::DirectDrawFlagHasCompact;
 using BbRenderBoundaryCore::DirectDrawFlagHasDepthStencil;
 using BbRenderBoundaryCore::DirectDrawFlagHasRast;
@@ -709,6 +710,12 @@ T Read(u64 address) {
     T value;
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
     return value;
+}
+
+inline void ReadOmClearValues(u64 ctx, float& out_depth_clear, u8& out_stencil_clear) {
+    const u64 om = ctx + CtxOmState;
+    out_depth_clear = Read<float>(om + 0xf8u);
+    out_stencil_clear = Read<u8>(om + 0xfcu);
 }
 
 u64 Hash(const void* data, std::size_t size) {
@@ -1263,6 +1270,8 @@ void __attribute__((sysv_abi)) OnMethod(u64 tag, const Core::GuestRegisterSnapsh
             ds.depth_base = u64(Read<u32>(dt + GnmTarget + DepthReadBase)) << 8;
             ds.db_extent = Read<u32>(dt + GnmTarget + DepthTargetExtent);
         }
+        ReadOmClearValues(r->rdi, ds.depth_clear, ds.stencil_clear);
+        ds.flags |= DirectDrawFlagHasClear;
         // Snapshot full CB/DB register blocks for direct-check equivalence verification.
         tl_direct.pending.direct_rt_dt = DirectRtDtSnapshot{};
         tl_direct.pending.direct_rt_dt.rt_valid_mask = ds.rt_valid_mask;
@@ -1984,6 +1993,9 @@ struct SlotMap {
     u8 diag_samp_load_mask = 0;
     u32 diag_samp_raw[4] = {};
     u64 diag_r_samplers[16] = {};
+    std::vector<std::array<u32, 4>> sampler_const;
+    std::vector<bool> sampler_const_seen;
+    std::vector<bool> sampler_const_valid;
 };
 
 inline const Shader::Info* StageShaderInfo(const Vulkan::Program* prog) {
@@ -2272,6 +2284,21 @@ void LearnStage(const Vulkan::PreparedStage& p, const Record& d, int s,
         if (Narrow(map.samplers, k, candidates, map.started)) {
             map.plan_dirty = true;
         }
+        if (map.sampler_const.size() <= k) {
+            map.sampler_const.resize(k + 1);
+            map.sampler_const_seen.resize(k + 1, false);
+            map.sampler_const_valid.resize(k + 1, false);
+        }
+        std::array<u32, 4> cur_s{};
+        std::memcpy(cur_s.data(), &sampler_src[k], sizeof(cur_s));
+        if (!map.sampler_const_seen[k]) {
+            map.sampler_const[k] = cur_s;
+            map.sampler_const_seen[k] = true;
+            map.sampler_const_valid[k] = true;
+        } else if (map.sampler_const_valid[k] && map.sampler_const[k] != cur_s) {
+            map.sampler_const_valid[k] = false;
+            map.plan_dirty = true;
+        }
         if ((candidates.none() || map.samplers[k].none()) && !map.has_sampler_diag && sinfo &&
             k < sinfo->samplers.size()) {
             map.has_sampler_diag = true;
@@ -2473,7 +2500,8 @@ void ReportSlotMaps() {
 // with several candidates (slots that held the same sharp in every draw so far, the engine's
 // default samplers) is filled only while its candidates still agree: the right slot is always
 // among them, so then any gives its sharp.
-constexpr u64 PlanDraws = 256;
+constexpr u64 PlanDraws = 32;
+constexpr u64 ConstSamplerMinDraws = 256;
 using Plans = std::unordered_map<const void*, const CompiledPlan*>;
 std::mutex plans_mutex;
 // Immutable CompiledPlan objects owned for the lifetime of the process so Program::flat_plan_ptr
@@ -2655,6 +2683,23 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
             continue; // immediate sampler: no guest S# slot needed
         }
         const auto& bits = map.samplers[k];
+        if (bits.none()) {
+            if (map.draws < ConstSamplerMinDraws ||
+                k >= map.sampler_const_valid.size() || !map.sampler_const_valid[k]) {
+                return nullptr;
+            }
+            PlanOp op{};
+            op.kind = PlanOpKind::ConstSampler;
+            op.res_idx = u16(k);
+            if (!FillOpOffsets(info.samplers[k].sharp_fetch, 4u, flat_size, op)) {
+                return nullptr;
+            }
+            std::memcpy(op.raw, map.sampler_const[k].data(), sizeof(op.raw));
+            op.cand_offset = 0;
+            op.cand_count = 0;
+            plan->ops.push_back(op);
+            continue;
+        }
         PlanOp op{};
         op.kind = PlanOpKind::Sampler;
         op.res_idx = u16(k);
@@ -2771,12 +2816,13 @@ std::unique_ptr<CompiledPlan> CompilePlan(const Vulkan::Program* prog, const Slo
     }
     bool all_single = true;
     for (const PlanOp& op : plan->ops) {
-        if (op.cand_count != 1) {
+        if (op.kind != PlanOpKind::ConstSampler && op.cand_count != 1) {
             all_single = false;
             break;
         }
     }
     plan->all_single_cand = all_single;
+    plan->ops_cover_tail = BbRenderBoundaryCore::ComputeOpsCoverTail(*plan, 16u);
     bool has_flatbuf_special = false;
     for (const auto& b : info.buffers) {
         if (b.IsSpecial() && b.buffer_type == Shader::BufferType::Flatbuf) {
@@ -2837,7 +2883,10 @@ void PublishPlans() {
         for (u32 k = 0; k < map.samplers.size(); ++k) {
             const bool is_imm = sinfo && k < sinfo->samplers.size() &&
                                 sinfo->samplers[k].sharp_fetch.load_mask == 0;
-            if (is_imm) {
+            const bool is_const = map.draws >= ConstSamplerMinDraws &&
+                                  k < map.sampler_const_valid.size() &&
+                                  map.sampler_const_valid[k];
+            if (is_imm || (map.samplers[k].none() && is_const)) {
                 continue;
             }
             samplers = samplers && map.samplers[k].any();
@@ -3004,7 +3053,8 @@ bool FillFromCompiled(const CompiledPlan& plan, const Record::Resources& r,
     }
     if (!BbRenderBoundaryCore::PrepareFlatBuffer(
             flat, plan.flat_bufsize_dw,
-            std::span<const u32>(info.user_data.data(), info.user_data.size()))) {
+            std::span<const u32>(info.user_data.data(), info.user_data.size()),
+            plan.ops_cover_tail && info.user_data.size() >= 16u)) {
         return false;
     }
     for (const PlanOp& op : plan.ops) {
@@ -3111,6 +3161,10 @@ bool FillFromCompiled(const CompiledPlan& plan, const Record::Resources& r,
                 return false;
             }
             BbRenderBoundaryCore::ScatterPlanDwords(op, dwords, flat);
+            break;
+        }
+        case PlanOpKind::ConstSampler: {
+            BbRenderBoundaryCore::ScatterPlanDwords(op, op.raw, flat);
             break;
         }
         }
@@ -4292,6 +4346,14 @@ inline bool TryEmitDirectDraw(DirectTls& tls, u64 ctx, u64 state, Method method,
     if (direct_force_full_sync.exchange(false, std::memory_order_acq_rel)) {
         dirty = All;
     }
+    ReadOmClearValues(ctx, ds.depth_clear, ds.stencil_clear);
+    std::uint32_t new_dc_bits = 0, old_dc_bits = 0;
+    std::memcpy(&new_dc_bits, &ds.depth_clear, sizeof(new_dc_bits));
+    std::memcpy(&old_dc_bits, &tls.shadow.depth_clear, sizeof(old_dc_bits));
+    if (rtdt_cache_hit || (dirty & BbRenderBoundaryCore::DirectDirty::RtDt) != 0u ||
+        new_dc_bits != old_dc_bits || ds.stencil_clear != tls.shadow.stencil_clear) {
+        ds.flags |= DirectDrawFlagHasClear;
+    }
     const bool vb_changed = !tls.shadow.MatchesVertexBuffersMasked(
         active_vb_mask, vb_ptr, vb_addr, vb_size, vb_stride, vb_offset);
     if (vb_changed) {
@@ -4492,7 +4554,9 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
     BbGuest::CallAbi<void>(image_base + BinderAfterDraw, binder, ctx);
     BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
 
-    if (HasTessOrGs(state) || Read<u64>(state + StateMultiVpPtr) != 0) {
+    const bool multi_vp = Read<u64>(state + StateMultiVpPtr) != 0;
+    const bool tess_or_gs = HasTessOrGs(state);
+    if (multi_vp) {
         tls.shadow.OnModeSwitch();
     } else {
         DirectDrawState ds{};
@@ -4502,7 +4566,7 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
         ReadDirectDrawStateFromGuest(state, method, count, instances, first_index, base_vertex,
                                      ind_addr, data_offset, ind_loc, ds, managed_index,
                                      managed_index_offset);
-        if (ds.vs_code) {
+        if (!tess_or_gs && ds.vs_code) {
             ComputeDirectStateKeys(state, ds.vs_code, ds.ps_code,
                                    ds.prog_key, ds.rast_key, ds.blend_key, ds.ds_key);
             if (!direct_vb_map_cache.Has(ds.prog_key)) {
@@ -4519,8 +4583,13 @@ inline void RunDirectDrawFallback(DirectTls& tls, u64 ctx, u64 state, Method met
         }
         // Always mark Index dirty after a fallback draw: the shadow stores index_base with
         // first_index * elem_size added while the fallback GPU register holds only the buffer base.
+        ReadOmClearValues(ctx, ds.depth_clear, ds.stencil_clear);
+        ds.flags |= DirectDrawFlagHasClear;
         tls.shadow.Commit(ds, All & ~BbRenderBoundaryCore::DirectDirty::Index);
         tls.shadow.MarkDirty(BbRenderBoundaryCore::DirectDirty::Index);
+        if (tess_or_gs) {
+            tls.shadow.MarkDirty(All);
+        }
         tls.shadow.context = ctx;
         tls.shadow.ClearContextDirty(ctx);
         tls.shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin),
@@ -4914,6 +4983,12 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
             }
             db_extent_raw = rec.dt_valid ? rec.db_extent : 0u;
         }
+    }
+    if (rec.flags & DirectDrawFlagHasClear) {
+        regs.depth_clear = rec.depth_clear;
+        regs.stencil_clear = u32(rec.stencil_clear);
+        pipe_dirty.MarkField(regs, regs.depth_clear);
+        pipe_dirty.MarkField(regs, regs.stencil_clear);
     }
 
     gpu_has_record = true;
@@ -5411,7 +5486,9 @@ void LearnPrepared(const Record& d, const AmdGpu::Regs& regs, const Vulkan::Prep
         }
         LearnStage(p, d, s, learn_samplers);
         auto it = slot_maps.find({p.program, 0});
-        if (it != slot_maps.end() && it->second.draws >= PlanDraws && !it->second.has_plan) {
+        if (it != slot_maps.end() &&
+            ((it->second.draws >= PlanDraws && !it->second.has_plan) ||
+             it->second.draws == ConstSamplerMinDraws)) {
             it->second.has_plan = true;
             plans_dirty.store(true, std::memory_order_release);
         }
@@ -5549,6 +5626,7 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
                     break;
                 }
                 case PlanOpKind::WritableBuf:
+                case PlanOpKind::ConstSampler:
                     break;
                 }
             }
@@ -5640,7 +5718,9 @@ void LearnGpuStage(const void* program, Shader::Info& info, Shader::HwStage stag
     p.num_buffers = u32(buffers.size());
     LearnStage(p, *rec, s);
     auto it = slot_maps.find({p.program, 0});
-    if (it != slot_maps.end() && it->second.draws >= PlanDraws && !it->second.has_plan) {
+    if (it != slot_maps.end() &&
+        ((it->second.draws >= PlanDraws && !it->second.has_plan) ||
+         it->second.draws == ConstSamplerMinDraws)) {
         it->second.has_plan = true;
         plans_dirty.store(true, std::memory_order_release);
     }
@@ -5722,6 +5802,8 @@ void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32
             actual.stencil_ref_front = u8(regs.stencil_ref_front.stencil_test_val);
             actual.depth_base = regs.depth_buffer.DepthAddress();
             actual.db_extent = db_extent_raw;
+            actual.depth_clear = regs.depth_clear;
+            actual.stencil_clear = u8(regs.stencil_clear);
 
             DirectDrawCompareResult cmp =
                 BbRenderBoundaryCore::CompareDirectDrawRegs(rec, actual, indexed, index_offset,
@@ -5775,7 +5857,7 @@ void ObserveDraw(const void* packet, const AmdGpu::Regs& regs, bool indexed, u32
                 }
             }
             for (std::size_t i = 0; i < DirectFieldCount; ++i) {
-                const u32 bit = 1u << u32(i);
+                const u64 bit = 1ull << u32(i);
                 if (cmp.checked_mask & bit) {
                     ++direct_tally.field_compared[i];
                 }

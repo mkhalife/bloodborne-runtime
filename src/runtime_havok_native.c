@@ -20,8 +20,11 @@
  *   0x07164b0 (0x3f0 B, 1008 B): "TtOutput Conversion" (stream format converter leaf)
  *   0x0710100 (0x3a8 B,  936 B): "TtInput Conversion"  (stream format converter leaf)
  *   0x0772ea0 (0xa23 B, 2595 B): hkCloth SAP particle-vs-triangle impulse solver (NEON leaf)
+ *   0x071ac50 (0x10e B,  270 B): "TtSolve Stretch Links" (NEON distance constraint solver)
+ *   0x0446a00 (0x02f B,   47 B): hkString::memClear16 (16-byte truncated memset zero)
+ *   0x24c5c40 (0x0d8 B,  216 B): hkStringMap::getWithDefault (signed-byte *31 hash + linear probe)
  *
- * All twenty are self-contained math functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * All twenty-three are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
  * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
  * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
  * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
@@ -124,6 +127,15 @@ enum {
     SOLVE_TRI_IMPULSES_OFFSET = 0x0772ea0u,
     SOLVE_TRI_IMPULSES_SIZE = 0xa23u,
 
+    SOLVE_STRETCH_LINKS_OFFSET = 0x071ac50u,
+    SOLVE_STRETCH_LINKS_SIZE = 0x10eu,
+
+    MEM_CLEAR16_OFFSET = 0x0446a00u,
+    MEM_CLEAR16_SIZE = 0x02fu,
+
+    STRING_MAP_GET_OFFSET = 0x24c5c40u,
+    STRING_MAP_GET_SIZE = 0x0d8u,
+
     /* BSS clamp upper bound for normal distance in 0x0772ea0. */
     SOLVE_TRI_MAX_DIST_SLOT = 0x54435b0u,
 
@@ -133,6 +145,8 @@ enum {
     STR_INPUT_CONV_END = 0x47ae4bau,
     STR_OUTPUT_CONV_BEGIN = 0x47aec38u,
     STR_OUTPUT_CONV_END = 0x47aec4cu,
+    STR_SOLVE_STRETCH_BEGIN = 0x47af18cu,
+    STR_SOLVE_STRETCH_END = 0x47af1a2u,
     STR_SOLVE_LINKS_BEGIN = 0x47b1ce0u,
     STR_SOLVE_LINKS_END = 0x47b1ceeu,
     STR_SOLVE_BEND_BEGIN = 0x47b1e70u,
@@ -183,6 +197,10 @@ static const uint64_t OUTPUT_CONV_FNV1A_PATCHED = 0x421b7ae3ad64dfc1ull;
 static const uint64_t INPUT_CONV_FNV1A_RAW = 0xd7a9f96f0d2765d0ull;
 static const uint64_t INPUT_CONV_FNV1A_PATCHED = 0x407b6ce7d39a261eull;
 static const uint64_t SOLVE_TRI_IMPULSES_FNV1A = 0xa5bbfdbbd042d2d9ull;
+static const uint64_t SOLVE_STRETCH_LINKS_FNV1A_RAW = 0xdb864b129bf508c9ull;
+static const uint64_t SOLVE_STRETCH_LINKS_FNV1A_PATCHED = 0x7848347f81ea4ddeull;
+static const uint64_t MEM_CLEAR16_FNV1A = 0x7f90502495bcf28cull;
+static const uint64_t STRING_MAP_GET_FNV1A = 0x6a731c621ff2e5a2ull;
 
 static uint64_t g_image_base = 0;
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
@@ -353,6 +371,12 @@ static inline float sse_safe_rsqrt(float dot) {
 static inline float sse_maxss(float a, float b) {
     return (a > b) ? a : b;
 }
+
+#if !BB_HAVOK_NEON
+static inline float sse_minss(float a, float b) {
+    return (a < b) ? a : b;
+}
+#endif
 
 static inline float sse_rcp_nr(float x) {
     const float r0 = 1.0f / x;
@@ -2551,6 +2575,148 @@ static void native_solve_tri_impulses_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+/* 0x071ac50: "TtSolve Stretch Links" (one-sided pull constraint onto pos[idxA]). */
+static void solve_stretch_links_core(const uint8_t *constraint_set, const uint8_t *context,
+                                     float factor, uint64_t fs_base) {
+    if (!(factor > 0.0f)) return;
+
+    uint8_t *positions = (uint8_t *)(uintptr_t)load_u64(context + 0x18);
+    const uint64_t stream = havok_monitor_stream(fs_base);
+    havok_monitor_push(stream, STR_SOLVE_STRETCH_BEGIN);
+
+    const int32_t num_links = load_i32(constraint_set + 0x28);
+    if (num_links > 0) {
+        const uint8_t *links = (const uint8_t *)(uintptr_t)load_u64(constraint_set + 0x20);
+#if BB_HAVOK_NEON
+        const float32x4_t v_factor = vdupq_n_f32(factor);
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        for (int32_t i = 0; i < num_links; ++i) {
+            const uint8_t *link = links + (size_t)i * 0x0cu;
+            const size_t off_b = (size_t)load_u16(link + 0x00) << 4;
+            const size_t off_a = (size_t)load_u16(link + 0x02) << 4;
+            const float32x4_t v_max_dist = vdupq_n_f32(load_f32(link + 0x04));
+            const float32x4_t v_stiff = vdupq_n_f32(load_f32(link + 0x08));
+
+            const float32x4_t pa = load_f32x4(positions + off_a);
+            const float32x4_t pb = load_f32x4(positions + off_b);
+            const float32x4_t diff = vsubq_f32(pa, pb);
+            const float32x4_t v_dot = neon_dot3_bcast(diff);
+            const float32x4_t v_inv_len = neon_safe_rsqrt_scalar_bcast(vgetq_lane_f32(v_dot, 0));
+            const float32x4_t dir = vmulq_f32(diff, v_inv_len);
+            const float32x4_t v_len = vmulq_f32(v_dot, v_inv_len);
+            const float32x4_t err = vsubq_f32(v_max_dist, v_len);
+            /* Match SSE vminps(err, 0.0f): picks second operand on equal signed zero or NaN. */
+            const float32x4_t clamped = vbslq_f32(vcltq_f32(err, v_zero), err, v_zero);
+            const float32x4_t scaled = vmulq_f32(v_factor, vmulq_f32(v_stiff, clamped));
+            store_f32x4(positions + off_a, vaddq_f32(pa, vmulq_f32(scaled, dir)));
+        }
+#else
+        for (int32_t i = 0; i < num_links; ++i) {
+            const uint8_t *link = links + (size_t)i * 0x0cu;
+            const size_t off_b = (size_t)load_u16(link + 0x00) << 4;
+            const size_t off_a = (size_t)load_u16(link + 0x02) << 4;
+            const float max_dist = load_f32(link + 0x04);
+            const float stiff = load_f32(link + 0x08);
+
+            float pa[4], pb[4];
+            memcpy(pa, positions + off_a, sizeof(pa));
+            memcpy(pb, positions + off_b, sizeof(pb));
+            float diff[4];
+            for (int k = 0; k < 4; ++k) diff[k] = pa[k] - pb[k];
+            const float dot = sse_dot3(diff[0], diff[1], diff[2]);
+            const float inv_len = sse_safe_rsqrt(dot);
+            const float len = dot * inv_len;
+            const float clamped = sse_minss(max_dist - len, 0.0f);
+            const float scaled = factor * (stiff * clamped);
+            for (int k = 0; k < 4; ++k) {
+                pa[k] = pa[k] + scaled * (diff[k] * inv_len);
+            }
+            memcpy(positions + off_a, pa, sizeof(pa));
+        }
+#endif
+    }
+
+    havok_monitor_push(stream, STR_SOLVE_STRETCH_END);
+}
+
+static ABI void native_solve_stretch_links(const void *constraint_set, const void *context,
+                                           float factor) {
+    solve_stretch_links_core((const uint8_t *)constraint_set, (const uint8_t *)context,
+                             factor, 0);
+}
+
+static void native_solve_stretch_links_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    solve_stretch_links_core((const uint8_t *)(uintptr_t)regs->r[7],
+                             (const uint8_t *)(uintptr_t)regs->r[6],
+                             cpu_read_xmm0_f32(cpu), cpu_read_fs_base(cpu));
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x0446a00: hkString::memClear16 (exact arithmetic right shift; clears floor(size/16)*16 B). */
+static void mem_clear16_core(void *dst, int32_t byte_size) {
+    if (byte_size >= 16) {
+        const uint32_t n = (uint32_t)byte_size >> 4;
+        memset(dst, 0, (size_t)n << 4);
+    }
+}
+
+static ABI void native_mem_clear16(void *dst, int32_t byte_size) {
+    mem_clear16_core(dst, byte_size);
+}
+
+static void native_mem_clear16_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    mem_clear16_core((void *)(uintptr_t)regs->r[7], (int32_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x24c5c40: hkStringMap::getWithDefault (signed-byte *31 hash, linear probe, host strcmp). */
+static uint64_t string_map_get_core(const uint8_t *self, const char *key, uint64_t default_val) {
+    uint64_t hash = 0;
+    const uint8_t *p = (const uint8_t *)key;
+    if (*p != 0u) {
+        do {
+            hash = hash * 31ull + (uint64_t)(int64_t)(int8_t)(*p++);
+        } while (*p != 0u);
+        hash &= 0x7fffffffffffffffull;
+    }
+
+    const int32_t mask = load_i32(self + 0x0c);
+    const uint64_t mask64 = (uint64_t)(int64_t)mask;
+    const uint8_t *items = (const uint8_t *)(uintptr_t)load_u64(self + 0x00);
+    uint64_t idx = hash & mask64;
+    for (;;) {
+        const uint8_t *slot = items + idx * 24u;
+        const uint64_t h = load_u64(slot + 0x00);
+        if (h == UINT64_MAX) {
+            return default_val;
+        }
+        if (h == hash) {
+            const char *entry_key = (const char *)(uintptr_t)load_u64(slot + 0x08);
+            if (strcmp(key, entry_key) == 0) {
+                return load_u64(slot + 0x10);
+            }
+        }
+        idx = (idx + 1ull) & mask64;
+    }
+}
+
+static ABI uint64_t native_string_map_get(const void *self, const char *key,
+                                          uint64_t default_val) {
+    return string_map_get_core((const uint8_t *)self, key, default_val);
+}
+
+static void native_string_map_get_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = string_map_get_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                     (const char *)(uintptr_t)regs->r[6], regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -2663,6 +2829,18 @@ void runtime_havok_native_load(uint64_t image_base) {
                                SOLVE_TRI_IMPULSES_FNV1A, SOLVE_TRI_IMPULSES_FNV1A,
                                (const void *)native_solve_tri_impulses,
                                native_solve_tri_impulses_rc);
+    const int ssl = install_one(image_base, SOLVE_STRETCH_LINKS_OFFSET, SOLVE_STRETCH_LINKS_SIZE,
+                                SOLVE_STRETCH_LINKS_FNV1A_PATCHED, SOLVE_STRETCH_LINKS_FNV1A_RAW,
+                                (const void *)native_solve_stretch_links,
+                                native_solve_stretch_links_rc);
+    const int mc = install_one(image_base, MEM_CLEAR16_OFFSET, MEM_CLEAR16_SIZE,
+                               MEM_CLEAR16_FNV1A, MEM_CLEAR16_FNV1A,
+                               (const void *)native_mem_clear16,
+                               native_mem_clear16_rc);
+    const int sm = install_one(image_base, STRING_MAP_GET_OFFSET, STRING_MAP_GET_SIZE,
+                               STRING_MAP_GET_FNV1A, STRING_MAP_GET_FNV1A,
+                               (const void *)native_string_map_get,
+                               native_string_map_get_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -2683,16 +2861,20 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!oc) printf("Havok native: unexpected outputConv (0x7164b0), left to the game\n");
     if (!ic) printf("Havok native: unexpected inputConv (0x710100), left to the game\n");
     if (!ti) printf("Havok native: unexpected solveTriImpulses (0x772ea0), left to the game\n");
+    if (!ssl) printf("Havok native: unexpected solveStretchLinks (0x71ac50), left to the game\n");
+    if (!mc) printf("Havok native: unexpected memClear16 (0x446a00), left to the game\n");
+    if (!sm) printf("Havok native: unexpected stringMapGet (0x24c5c40), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
-                      rq + m3 + m4 + oc + ic + ti;
+                      rq + m3 + m4 + oc + ic + ti + ssl + mc + sm;
     if (total > 0) {
-        printf("Havok native: %d of 20 kernels enabled "
+        printf("Havok native: %d of 23 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
-               "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d)\n",
+               "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d, "
+               "stretchLinks=%d, memClear16=%d, strMapGet=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
-               rq, m3, m4, oc, ic, ti);
+               rq, m3, m4, oc, ic, ti, ssl, mc, sm);
     }
 }
 
@@ -2701,7 +2883,7 @@ void runtime_havok_native_set_test_solver_max_dist(const float *ptr) {
     g_test_solver_max_dist_ptr = ptr;
 }
 
-/* Test-only accessors for the 15 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the 18 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -2711,7 +2893,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[15] = {
+    const struct Entry entries[18] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -2742,8 +2924,14 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_input_conversion, native_input_conversion_rc},
         {SOLVE_TRI_IMPULSES_OFFSET, SOLVE_TRI_IMPULSES_SIZE,
          (const void *)native_solve_tri_impulses, native_solve_tri_impulses_rc},
+        {SOLVE_STRETCH_LINKS_OFFSET, SOLVE_STRETCH_LINKS_SIZE,
+         (const void *)native_solve_stretch_links, native_solve_stretch_links_rc},
+        {MEM_CLEAR16_OFFSET, MEM_CLEAR16_SIZE,
+         (const void *)native_mem_clear16, native_mem_clear16_rc},
+        {STRING_MAP_GET_OFFSET, STRING_MAP_GET_SIZE,
+         (const void *)native_string_map_get, native_string_map_get_rc},
     };
-    const int n = max_count < 15 ? max_count : 15;
+    const int n = max_count < 18 ? max_count : 18;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

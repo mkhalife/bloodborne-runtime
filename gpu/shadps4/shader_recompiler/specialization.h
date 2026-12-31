@@ -230,13 +230,45 @@ struct StageSpecialization {
         if (!Valid()) {
             return false;
         }
+        if (buffers.size() != info_.buffers.size() || images.size() != info_.images.size() ||
+            samplers.size() != info_.samplers.size() || fmasks.size() != info_.fmasks.size()) {
+            return false;
+        }
+        if (bitset.any() && start != start_) {
+            return false;
+        }
         if (info_.sw_stage == SwStage::TessellationControl ||
             info_.sw_stage == SwStage::TessellationEval) {
             TessellationDataConstantBuffer tess_constants{};
             info_.ReadTessConstantBuffer(tess_constants);
             runtime_info_.InitFromTessConstants(tess_constants);
         }
-        if (runtime_info != runtime_info_) {
+        if (runtime_info.hw_stage == HwStage::Fragment &&
+            runtime_info_.hw_stage == HwStage::Fragment) {
+            const auto& a = runtime_info.hw.fs;
+            const auto& b = runtime_info_.hw.fs;
+            static_assert(sizeof(HwFragmentRuntimeInfo::PsInput) == 4);
+            if (runtime_info.sw_stage != runtime_info_.sw_stage ||
+                runtime_info.fixed_quad_vertex != runtime_info_.fixed_quad_vertex ||
+                runtime_info.fixed_quad_vertex_count != runtime_info_.fixed_quad_vertex_count ||
+                !(runtime_info.props == runtime_info_.props) ||
+                a.num_inputs != b.num_inputs ||
+                a.en_flags != b.en_flags ||
+                a.addr_flags != b.addr_flags ||
+                a.z_export_format != b.z_export_format ||
+                a.num_samples != b.num_samples ||
+                a.mrtz_mask != b.mrtz_mask ||
+                a.front_face_all_bits != b.front_face_all_bits ||
+                a.dual_source_blending != b.dual_source_blending ||
+                a.clip_distance_emulation != b.clip_distance_emulation ||
+                a.motion_vectors != b.motion_vectors ||
+                !std::ranges::equal(a.color_buffers, b.color_buffers) ||
+                (a.num_inputs &&
+                 std::memcmp(a.inputs.data(), b.inputs.data(),
+                             a.num_inputs * sizeof(HwFragmentRuntimeInfo::PsInput)) != 0)) {
+                return false;
+            }
+        } else if (runtime_info != runtime_info_) {
             return false;
         }
         if (fetch_shader_data != fetch_) {
@@ -259,9 +291,6 @@ struct StageSpecialization {
         } else if (!vs_attribs.empty()) {
             return false;
         }
-        if (fmasks.size() != info_.fmasks.size()) {
-            return false;
-        }
         bool any_bound = false;
         for (size_t i = 0; i < info_.fmasks.size(); ++i) {
             const auto sharp = info_.fmasks[i].GetSharp(info_);
@@ -273,10 +302,6 @@ struct StageSpecialization {
             if (fmasks[i] != spec) {
                 return false;
             }
-        }
-        if (buffers.size() != info_.buffers.size() || images.size() != info_.images.size() ||
-            samplers.size() != info_.samplers.size()) {
-            return false;
         }
         const bool cache_sharps = out_sharps && info_.buffers.size() <= NUM_BUFFERS &&
                                   info_.images.size() <= NUM_IMAGES &&
