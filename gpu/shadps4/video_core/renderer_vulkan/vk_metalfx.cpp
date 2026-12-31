@@ -359,16 +359,21 @@ bool MetalFxUpscaler::Run(const Frame& frame) {
     }
 #if BB_METAL_BACKEND
     if (MetalLayer::FrameEnabled()) {
+        {
+            std::scoped_lock lock{deferred_mutex};
+            if (!deferred_error.empty()) {
+                Fail(std::exchange(deferred_error, {}), true);
+                return false;
+            }
+        }
         if (!EnsureNativeResources(frame)) {
             return false;
         }
-        auto cmd = scheduler.CommandBuffer();
-        const BbMetalFx::Textures textures{
-            .color = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(frame.color.image))),
-            .depth = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(frame.depth.image))),
-            .motion = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(frame.motion.image))),
-            .output = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(frame.output))),
-        };
+        BbMetalFx::Scaler* const raw_scaler = scaler.get();
+        const vk::Image color_img = frame.color.image;
+        const vk::Image depth_img = frame.depth.image;
+        const vk::Image motion_img = frame.motion.image;
+        const vk::Image output_img = frame.output;
         const BbMetalFx::Frame metal{
             .jitter_x = frame.jitter[0],
             .jitter_y = frame.jitter[1],
@@ -377,13 +382,28 @@ bool MetalFxUpscaler::Run(const Frame& frame) {
             .reset = frame.reset,
             .depth_reversed = false,
         };
-        std::string error;
-        if (!scaler->EncodeNative(metal,
-                                  MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
-                                  textures, error)) {
-            Fail(error, true);
-            return false;
-        }
+        scheduler.Record([this, raw_scaler, color_img, depth_img, motion_img, output_img,
+                          metal](vk::CommandBuffer cmd) {
+            const BbMetalFx::Textures textures{
+                .color = MetalLayer::MetalImageTexture(
+                    reinterpret_cast<void*>(static_cast<VkImage>(color_img))),
+                .depth = MetalLayer::MetalImageTexture(
+                    reinterpret_cast<void*>(static_cast<VkImage>(depth_img))),
+                .motion = MetalLayer::MetalImageTexture(
+                    reinterpret_cast<void*>(static_cast<VkImage>(motion_img))),
+                .output = MetalLayer::MetalImageTexture(
+                    reinterpret_cast<void*>(static_cast<VkImage>(output_img))),
+            };
+            std::string error;
+            if (!raw_scaler->EncodeNative(
+                    metal, MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
+                    textures, error)) {
+                std::scoped_lock lock{deferred_mutex};
+                if (deferred_error.empty()) {
+                    deferred_error = std::move(error);
+                }
+            }
+        });
         return true;
     }
 #endif

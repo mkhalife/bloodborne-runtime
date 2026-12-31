@@ -1208,7 +1208,6 @@ void TemporalUpscaler::Run() {
         input_color_view = NativeImageView(c.view);
         input_depth_view = NativeImageView(d.view);
     }
-    auto cmdbuf = scheduler.CommandBuffer();
     const auto own_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
                                  vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                                  vk::ImageLayout new_layout, vk::PipelineStageFlags2 dst_stage,
@@ -1223,18 +1222,18 @@ void TemporalUpscaler::Run() {
             .image = image,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         };
-        ActiveStreamEncoder().Barrier(cmdbuf, {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        scheduler.Record([barrier](vk::CommandBuffer cmd) {
+            ActiveStreamEncoder().Barrier(
+                cmd, {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        });
     };
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
     bool dispatched = false;
     const bool use_metalfx = UseMetalFx();
-    bool metal_pending = false;
-    bool has_reactive = false; // debug-view block below reads it (bbport: MetalFX port hoist)
-    {
-    // bbport: the crumb must end on the command buffer MetalFX submits (it flushes it), so the
-    // MetalFX dispatch itself runs after this scope closes, on the new command buffer.
-    const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "TAA"};
+    const bool native_metalfx = use_metalfx && MetalFrameOn();
+    const bool use_taa = BbSettings::Get().upscaler == BbSettings::UpscalerTaa;
+
     // Previous contents are not needed: the layouts start from undefined every frame.
     own_barrier(vk::Image(motion_image), vk::ImageLayout::eUndefined, all,
                 vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
@@ -1247,7 +1246,7 @@ void TemporalUpscaler::Run() {
                 vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
                 vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
-    has_reactive = mask_ready || RecordReactive(input_color_view);
+    const bool has_reactive = mask_ready || RecordReactive(input_color_view);
 
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
@@ -1256,109 +1255,116 @@ void TemporalUpscaler::Run() {
     }
     last_frame = now;
 
-    if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
+    if (use_taa) {
         RecordTaa(input_color_view, input_depth_view);
         dispatched = true;
-    } else if (UseFsr4()) {
-        dispatched = RecordFsr4(cmdbuf, {input_color, input_color_view, w, h},
-                                {input_depth, input_depth_view, w, h}, w, h, ow, oh, frame_ms);
-        // FSR 4.1.1 on Metal (vk_fsr4_metal) submits the frame so far.
-        cmdbuf = scheduler.CommandBuffer();
-        if (dispatched && has_reactive) {
-            RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
-        }
-    } else if (UseDlss()) {
-        dispatched = RecordDlss(
-            cmdbuf,
-            {input_color, input_color_view, ToVk(color.info.pixel_format), vk::ImageAspectFlagBits::eColor, w, h},
-            {input_depth, input_depth_view, depth_format, vk::ImageAspectFlagBits::eDepth, w, h}, w, h,
-            ow, oh, frame_ms, true);
-    } else if (use_metalfx) {
-        // bbport: MetalFX submits the frame recorded so far (its copies must reach the GPU
-        // before MetalFX reads them), so the dispatch runs after the crumb scope closes: the
-        // crumb must end on this command buffer, not on the new one the copy back goes into.
-        metal_pending = true;
-    } else {
-#if BB_FSR
-        FfxVkPortableUpscaleDispatchInfo info{};
-        info.structSize = sizeof(info);
-        info.commandBuffer = cmdbuf;
-        info.color = Describe(input_color, ToVk(color.info.pixel_format), w, h,
-                              color.usage_flags, vk::ImageAspectFlagBits::eColor,
-                              FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-        info.depth = Describe(input_depth, depth_format, w, h, depth.usage_flags,
-                              vk::ImageAspectFlagBits::eDepth,
-                              FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-        info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
-                                      vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-                                      vk::ImageAspectFlagBits::eColor,
-                                      FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-        info.output = Describe(vk::Image(output_image), vk::Format::eR16G16B16A16Sfloat, ow, oh,
-                               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                                   vk::ImageUsageFlagBits::eTransferSrc,
-                               vk::ImageAspectFlagBits::eColor,
-                               FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
-        // Optional inputs, absent: a described but null image.
-        info.exposure.structSize = sizeof(info.exposure);
-        info.reactiveMask.structSize = sizeof(info.reactiveMask);
-        if (has_reactive) {
-            info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, w, h,
-                                         vk::ImageUsageFlagBits::eStorage |
-                                             vk::ImageUsageFlagBits::eSampled,
-                                         vk::ImageAspectFlagBits::eColor,
-                                         FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-        }
-        info.transparencyAndCompositionMask.structSize = sizeof(info.transparencyAndCompositionMask);
-        // Toggle 1 << 26 (tests): the opposite sign convention for FSR.
-        const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
-        info.jitterOffset = {sign * jitter[0], sign * jitter[1]};
-        info.motionVectorScale = {1.0f, 1.0f};
-        info.renderSize = {w, h};
-        info.outputSize = {ow, oh};
-        info.frameTimeMilliseconds = frame_ms;
-        info.preExposure = 1.0f;
-        info.cameraNear = camera_motion.Near();
-        info.cameraFar = 3000.0f;
-        info.cameraVerticalFovRadians = camera_motion.VerticalFov();
-        info.viewSpaceToMeters = 1.0f;
-        // RCAS strength 0..1 (menu, BB_FSR_SHARPNESS); jitter at 1:1 softens the image slightly.
-        // AMD's RCAS ends at 1; ExtraSharpen adds the rest of the menu's 0..2.
-        info.sharpness = std::min(BbSettings::Get().sharpness.load(), 1.0f);
-        info.enableSharpening = BbSettings::Get().sharpen ? VK_TRUE : VK_FALSE;
-        info.reset = reset ? VK_TRUE : VK_FALSE;
-        info.frameId = frame_id++;
-    
-        FfxVkPortableUpscaleCreateInfo create_info{};
-        create_info.structSize = sizeof(create_info);
-        create_info.flags = FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT | FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
-        create_info.maxRenderSize = {w, h};
-        create_info.maxOutputSize = {ow, oh};
-        if (const u64 issues = ffxVkPortableValidateUpscaleDispatchInfo(&create_info, &info)) {
-            static bool printed = false;
-            if (!printed) {
-                printed = true;
-                PrintIssues("dispatch", issues);
-            }
-            failed = true;
-        } else if (ffxVkPortableUpscaleContextRecordDispatch(context, &info) !=
-                   FFX_VK_PORTABLE_OK) {
-            std::printf("Upscaler: FSR 3 dispatch failed\n");
-            failed = true;
-        } else {
-            dispatched = true;
-        }
-#else
-        failed = true; // FSR 3 is not in this build
-#endif
-    }
-    }
-    if (metal_pending) {
-        // The crumb ended on the command buffer MetalFX submits; continue on the new one.
+    } else if (native_metalfx) {
         dispatched = RecordMetalFx({input_color, ToVk(color.info.pixel_format),
                                     vk::ImageAspectFlagBits::eColor},
                                    {input_depth, depth_format, vk::ImageAspectFlagBits::eDepth}, w,
                                    h, ow, oh, true);
-        cmdbuf = scheduler.CommandBuffer();
+    } else if (use_metalfx) {
+        // Non-native MoltenVK MetalFX submits the frame recorded so far and continues on a new
+        // command buffer.
+        dispatched = RecordMetalFx({input_color, ToVk(color.info.pixel_format),
+                                    vk::ImageAspectFlagBits::eColor},
+                                   {input_depth, depth_format, vk::ImageAspectFlagBits::eDepth}, w,
+                                   h, ow, oh, true);
+    } else {
+        auto cmdbuf = scheduler.CommandBuffer();
+        const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "TAA"};
+        if (UseFsr4()) {
+            dispatched = RecordFsr4(cmdbuf, {input_color, input_color_view, w, h},
+                                    {input_depth, input_depth_view, w, h}, w, h, ow, oh, frame_ms);
+            // FSR 4.1.1 on Metal (vk_fsr4_metal) submits the frame so far.
+            cmdbuf = scheduler.CommandBuffer();
+            if (dispatched && has_reactive) {
+                RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
+            }
+        } else if (UseDlss()) {
+            dispatched = RecordDlss(
+                cmdbuf,
+                {input_color, input_color_view, ToVk(color.info.pixel_format),
+                 vk::ImageAspectFlagBits::eColor, w, h},
+                {input_depth, input_depth_view, depth_format, vk::ImageAspectFlagBits::eDepth, w,
+                 h},
+                w, h, ow, oh, frame_ms, true);
+        } else {
+#if BB_FSR
+            FfxVkPortableUpscaleDispatchInfo info{};
+            info.structSize = sizeof(info);
+            info.commandBuffer = cmdbuf;
+            info.color = Describe(input_color, ToVk(color.info.pixel_format), w, h,
+                                  color.usage_flags, vk::ImageAspectFlagBits::eColor,
+                                  FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+            info.depth = Describe(input_depth, depth_format, w, h, depth.usage_flags,
+                                  vk::ImageAspectFlagBits::eDepth,
+                                  FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+            info.motionVectors = Describe(
+                vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
+                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+            info.output = Describe(vk::Image(output_image), vk::Format::eR16G16B16A16Sfloat, ow, oh,
+                                   vk::ImageUsageFlagBits::eStorage |
+                                       vk::ImageUsageFlagBits::eSampled |
+                                       vk::ImageUsageFlagBits::eTransferSrc,
+                                   vk::ImageAspectFlagBits::eColor,
+                                   FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
+            // Optional inputs, absent: a described but null image.
+            info.exposure.structSize = sizeof(info.exposure);
+            info.reactiveMask.structSize = sizeof(info.reactiveMask);
+            if (has_reactive) {
+                info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, w, h,
+                                             vk::ImageUsageFlagBits::eStorage |
+                                                 vk::ImageUsageFlagBits::eSampled,
+                                             vk::ImageAspectFlagBits::eColor,
+                                             FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+            }
+            info.transparencyAndCompositionMask.structSize =
+                sizeof(info.transparencyAndCompositionMask);
+            // Toggle 1 << 26 (tests): the opposite sign convention for FSR.
+            const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
+            info.jitterOffset = {sign * jitter[0], sign * jitter[1]};
+            info.motionVectorScale = {1.0f, 1.0f};
+            info.renderSize = {w, h};
+            info.outputSize = {ow, oh};
+            info.frameTimeMilliseconds = frame_ms;
+            info.preExposure = 1.0f;
+            info.cameraNear = camera_motion.Near();
+            info.cameraFar = 3000.0f;
+            info.cameraVerticalFovRadians = camera_motion.VerticalFov();
+            info.viewSpaceToMeters = 1.0f;
+            // RCAS strength 0..1 (menu, BB_FSR_SHARPNESS); jitter at 1:1 softens the image
+            // slightly. AMD's RCAS ends at 1; ExtraSharpen adds the rest of the menu's 0..2.
+            info.sharpness = std::min(BbSettings::Get().sharpness.load(), 1.0f);
+            info.enableSharpening = BbSettings::Get().sharpen ? VK_TRUE : VK_FALSE;
+            info.reset = reset ? VK_TRUE : VK_FALSE;
+            info.frameId = frame_id++;
+
+            FfxVkPortableUpscaleCreateInfo create_info{};
+            create_info.structSize = sizeof(create_info);
+            create_info.flags = FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
+                                FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
+            create_info.maxRenderSize = {w, h};
+            create_info.maxOutputSize = {ow, oh};
+            if (const u64 issues = ffxVkPortableValidateUpscaleDispatchInfo(&create_info, &info)) {
+                static bool printed = false;
+                if (!printed) {
+                    printed = true;
+                    PrintIssues("dispatch", issues);
+                }
+                failed = true;
+            } else if (ffxVkPortableUpscaleContextRecordDispatch(context, &info) !=
+                       FFX_VK_PORTABLE_OK) {
+                std::printf("Upscaler: FSR 3 dispatch failed\n");
+                failed = true;
+            } else {
+                dispatched = true;
+            }
+#else
+            failed = true; // FSR 3 is not in this build
+#endif
+        }
     }
     if (dispatched) {
         reset = false;
@@ -1369,22 +1375,23 @@ void TemporalUpscaler::Run() {
         // bbport: BB_DUMP_TRIGGER on this (HDR scene color) path too: the upscaler's inputs and
         // its result, for ghosting and history checks (tools/dump_view.py).
         if (const int dump = DumpFrame(); dump >= 0) {
+            auto dump_cmd = scheduler.CommandBuffer();
             camera_motion.PrintState(dump);
             const vk::Format format = ToVk(color.info.pixel_format);
             const bool rgba16f = format == vk::Format::eR16G16B16A16Sfloat;
             const bool r11g11b10 = format == vk::Format::eB10G11R11UfloatPack32;
             if (rgba16f || r11g11b10) {
-                DumpImages(instance, scheduler, cmdbuf, dump,
+                DumpImages(instance, scheduler, dump_cmd, dump,
                            {{input_color, w, h, rgba16f ? 8u : 4u, "input",
                              rgba16f ? "rgba16f" : "r11g11b10f"}});
             }
-            DumpImages(instance, scheduler, cmdbuf, dump,
+            DumpImages(instance, scheduler, dump_cmd, dump,
                        {{vk::Image(motion_image), w, h, 4, "motion", "rg16f"},
                         {vk::Image(output_image), ow, oh, 8, "output", "rgba16f"}});
-            DumpImages(instance, scheduler, cmdbuf, dump,
+            DumpImages(instance, scheduler, dump_cmd, dump,
                        {{input_depth, w, h, 4, "depth", "f32", vk::ImageAspectFlagBits::eDepth}});
             if (const auto object = NativeImage(camera_motion.ObjectMotionImage(w, h)); object) {
-                DumpImages(instance, scheduler, cmdbuf, dump,
+                DumpImages(instance, scheduler, dump_cmd, dump,
                            {{object, w, h, 16, "objects", "rgba32f"}});
             }
         }
@@ -1871,8 +1878,6 @@ void TemporalUpscaler::RunScaled() {
     // UI image. MetalFX also submits the frame so far and continues in a new command buffer.
     const bool use_metalfx = UseMetalFx();
     if (UseFsr4() || UseDlss() || use_metalfx || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
-        // bbport: not const: MetalFX submits the frame so far and continues in a new command buffer.
-        auto cmdbuf = scheduler.CommandBuffer(); // after the commands recorded above
         barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
                 vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
                 vk::ImageLayout::eGeneral, all, rw);
@@ -1884,8 +1889,8 @@ void TemporalUpscaler::RunScaled() {
                                  vk::ImageAspectFlagBits::eColor},
                                 {depth_image, depth_format, vk::ImageAspectFlagBits::eDepth}, w, h,
                                 ow, oh, false);
-            cmdbuf = scheduler.CommandBuffer();
         } else if (UseDlss()) {
+            auto cmdbuf = scheduler.CommandBuffer();
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
                              {color_image, color_view, ToVk(color.info.pixel_format),
@@ -1894,6 +1899,7 @@ void TemporalUpscaler::RunScaled() {
                               source_width, source_height},
                              w, h, ow, oh, frame_ms, false);
         } else {
+            auto cmdbuf = scheduler.CommandBuffer(); // after the commands recorded above
             // bbport: FSR 4 treats its colour as linear light; this frame is the game's
             // tonemapped, sRGB-encoded one. Decoded first, the output encoded again below.
             // BB_FSR4_LINEAR=0 or toggle bit 63: the encoded frame as before (A/B).
@@ -2005,10 +2011,12 @@ void TemporalUpscaler::RunScaled() {
                 .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
                                          vk::Offset3D{s32(ow), s32(oh), 1}},
             };
-            ActiveStreamEncoder().BlitImage(cmdbuf, vk::Image(output_image),
-                                            vk::ImageLayout::eGeneral, vk::Image(ui_image),
-                                            vk::ImageLayout::eGeneral, {&region, 1},
-                                            vk::Filter::eNearest);
+            scheduler.Record([src = vk::Image(output_image), dst = vk::Image(ui_image),
+                              region](vk::CommandBuffer cmd) {
+                ActiveStreamEncoder().BlitImage(cmd, src, vk::ImageLayout::eGeneral, dst,
+                                                vk::ImageLayout::eGeneral, {&region, 1},
+                                                vk::Filter::eNearest);
+            });
             barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
                     vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
@@ -2016,17 +2024,18 @@ void TemporalUpscaler::RunScaled() {
             reset = false;
             dispatched_last_frame = true;
             if (const int dump = DumpFrame(); dump >= 0) {
+                auto dump_cmd = scheduler.CommandBuffer();
                 camera_motion.PrintState(dump);
-                DumpImages(instance, scheduler, cmdbuf, dump,
+                DumpImages(instance, scheduler, dump_cmd, dump,
                            {{color_image, source_width, source_height, 4, "input", "rgba"},
                             {vk::Image(motion_image), w, h, 4, "motion", "rg16f"},
                             {vk::Image(output_image), ow, oh, 8, "output", "rgba16f"}});
-                DumpImages(instance, scheduler, cmdbuf, dump,
+                DumpImages(instance, scheduler, dump_cmd, dump,
                            {{depth_image, source_width, source_height, 4, "depth", "f32",
                              vk::ImageAspectFlagBits::eDepth}});
                 if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa &&
                     std::getenv("BB_TAA_DIAGNOSTICS")) {
-                    DumpImages(instance, scheduler, cmdbuf, dump,
+                    DumpImages(instance, scheduler, dump_cmd, dump,
                                {{vk::Image(taa_history[taa_next]),ow,oh,16,
                                  "previous_history","rgba32f"},
                                 {vk::Image(opaque_image),ow,oh,8,"history_sample","rgba16f"}});
@@ -2034,7 +2043,7 @@ void TemporalUpscaler::RunScaled() {
                 // ObjectMotion's attachment can be in a different resolution from the FSR
                 // inputs: only dump it when it matches, to avoid an out-of-bounds GPU copy.
                 if (const auto object = NativeImage(camera_motion.ObjectMotionImage(w, h)); object) {
-                    DumpImages(instance, scheduler, cmdbuf, dump,
+                    DumpImages(instance, scheduler, dump_cmd, dump,
                                {{object, w, h, 16, "objects", "rgba32f"}});
                 }
             }
