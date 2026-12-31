@@ -3710,6 +3710,10 @@ inline void ReadDirectRtDtSnapshotFromGuest(u64 state, DirectRtDtSnapshot& snap)
     snap.aa_samples = BbRenderBoundaryCore::ComputeDirectRtDtSamples(snap);
 }
 
+inline bool IsCanonicalGuestPtr(u64 p) {
+    return p >= 0x10000ull && p < 0x0000800000000000ull && (p & 7ull) == 0u;
+}
+
 inline bool HasPendingOmResolve(u64 ctx, const u64 old_rt_ptrs[8], u64 old_dt_ptr,
                                 const u64 new_rt_ptrs[8], u64 new_dt_ptr) {
     const u64 om = ctx + CtxOmState;
@@ -3724,7 +3728,13 @@ inline bool HasPendingOmResolve(u64 ctx, const u64 old_rt_ptrs[8], u64 old_dt_pt
             active_rt_mask |= u8(1u << i);
         }
         if (old_valid && old_rt != new_rt) {
+            if (!IsCanonicalGuestPtr(old_rt)) {
+                return true;
+            }
             if (const u64 meta = Read<u64>(old_rt + 0x08u)) {
+                if (!IsCanonicalGuestPtr(meta)) {
+                    return true;
+                }
                 if (BbRenderBoundaryCore::ColorTargetNeedsFastClearElim(
                         Read<u8>(meta + 0x3bu), Read<u8>(meta + 0x3du),
                         Read<u32>(old_rt + 0x40u), Read<u8>(old_rt + 0x21u))) {
@@ -3735,7 +3745,13 @@ inline bool HasPendingOmResolve(u64 ctx, const u64 old_rt_ptrs[8], u64 old_dt_pt
     }
     bool dt_htile_decomp = false;
     if (old_dt_ptr != new_dt_ptr && old_dt_ptr != 0u && old_dt_ptr != UINT64_MAX) {
+        if (!IsCanonicalGuestPtr(old_dt_ptr)) {
+            return true;
+        }
         if (const u64 meta = Read<u64>(old_dt_ptr + 0x08u)) {
+            if (!IsCanonicalGuestPtr(meta)) {
+                return true;
+            }
             dt_htile_decomp = BbRenderBoundaryCore::DepthTargetNeedsHtileDecompress(
                 Read<u8>(meta + 0x3bu), Read<u8>(meta + 0x3du),
                 Read<u32>(old_dt_ptr + 0x48u), Read<u32>(old_dt_ptr + 0x5cu),
@@ -4070,13 +4086,18 @@ inline void InvalidateGuestCachesIfNeeded(u64 ctx, u64 state, DirectShadowState&
         WriteU64(om + 0x58, 0x7fc000007fc00000ull);
     }
     if (d & BbRenderBoundaryCore::DirectDirty::RtDt) {
-        // Preserve real previous target pointers when switching targets so OM::apply still emits
-        // any pending fast-clear eliminate / HTILE decompress, while using UINT64_MAX when
-        // unchanged to force setRenderTarget/setDepthRenderTarget re-emission cleanly.
+        // Preserve real previous target pointers only within the same command buffer so OM::apply
+        // still emits any pending fast-clear eliminate / HTILE decompress without resurrecting
+        // freed target pointers across a command-buffer reset.
+        const u64 cmdbuf_chk = ctx + CtxCmdbuf;
+        const bool same_cmdbuf =
+            shadow.initialized && shadow.context == ctx && shadow.cmdbuf_begin != 0u &&
+            Read<u64>(cmdbuf_chk + CommandBegin) == shadow.cmdbuf_begin &&
+            Read<u64>(cmdbuf_chk + CommandPointer) >= shadow.last_cmdbuf_ptr;
         for (int i = 0; i < 8; ++i) {
             const u64 new_rt = Read<u64>(state + RenderTargets + 8u * u64(i));
             const u64 old_rt = shadow.rt_ptr[i];
-            const u64 val = (old_rt != new_rt && old_rt != 0u && old_rt != UINT64_MAX)
+            const u64 val = (same_cmdbuf && old_rt != new_rt && IsCanonicalGuestPtr(old_rt))
                                 ? old_rt
                                 : UINT64_MAX;
             WriteU64(om + 0x60u + 8u * u64(i), val);
@@ -4084,7 +4105,7 @@ inline void InvalidateGuestCachesIfNeeded(u64 ctx, u64 state, DirectShadowState&
         }
         const u64 new_dt = Read<u64>(state + DepthTarget);
         const u64 old_dt = shadow.dt_ptr;
-        const u64 dt_val = (old_dt != new_dt && old_dt != 0u && old_dt != UINT64_MAX)
+        const u64 dt_val = (same_cmdbuf && old_dt != new_dt && IsCanonicalGuestPtr(old_dt))
                                ? old_dt
                                : UINT64_MAX;
         WriteU64(om + 0xa0u, dt_val);
@@ -4244,7 +4265,8 @@ inline bool TryEmitDirectDraw(DirectTls& tls, u64 ctx, u64 state, Method method,
     bool rtdt_cache_hit = false;
     if (rt_dt_why == DirectRtDtRejectSub::Match) {
         ds.rt_dt_key = tls.shadow.rt_dt_key;
-    } else if (!direct_rtdt_enabled || rt_dt_why == DirectRtDtRejectSub::NotSynced) {
+    } else if (!direct_rtdt_enabled || rt_dt_why == DirectRtDtRejectSub::NotSynced ||
+               rt_dt_why == DirectRtDtRejectSub::CmdbufReset) {
         CountDirectRtDtReject(tls, rt_dt_why);
         return false;
     } else {
