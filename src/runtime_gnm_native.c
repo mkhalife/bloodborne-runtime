@@ -23,7 +23,12 @@
  * 4. Yebis/GnmShim GPU flush wait (0x11d7030, 150 bytes):
  *    Hash-verified default-enabled replacement (BB_NATIVE_FLUSH_WAIT=0 opts out) that preserves
  *    the stall log (logged once after >= 5s elapsed) while replacing the hot spin loop with
- *    yield/sched_yield/usleep backoff so GPU and worker threads are not starved. */
+ *    yield/sched_yield/usleep backoff so GPU and worker threads are not starved.
+ *
+ * 5. Gnm::generatePsInputUsage (0x10873a0, 163 bytes) &
+ *    Gnm::Buffer::setResourceMemoryType (0x10710c0, 69 bytes):
+ *    Hash-verified pure leaf helpers for PS input usage table construction and buffer V# memory
+ *    type bitfield updates (default enabled; BB_NATIVE_GNM_HELPERS=0 opts out). */
 #include "runtime.h"
 #include "cpu/bbcpu.h"
 
@@ -35,6 +40,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#pragma STDC FP_CONTRACT OFF
 
 #ifdef BB_HAVE_BBCPU
 enum {
@@ -64,6 +71,12 @@ enum {
 
     GPU_FLUSH_WAIT_OFFSET = 0x11d7030,
     GPU_FLUSH_WAIT_SIZE = 0x96, /* 150 bytes */
+
+    GEN_PS_INPUT_USAGE_OFFSET = 0x10873a0,
+    GEN_PS_INPUT_USAGE_SIZE = 0xa3, /* 163 bytes */
+
+    SET_RES_MEM_TYPE_OFFSET = 0x10710c0,
+    SET_RES_MEM_TYPE_SIZE = 0x45, /* 69 bytes */
 };
 
 static const uint64_t PREFETCH_FNV1A = 0x3e576291e92e57a1ull;
@@ -75,6 +88,8 @@ static const uint64_t SURFACE_COPY_BUFFERS_FNV1A = 0xd454e44f1673c98aull;
 static const uint64_t SURFACE_COPY_BUFFER_BY_COMPUTE_FNV1A = 0x74fa3ef9e83483faull;
 static const uint64_t SURFACE_FILL_BUFFER_FNV1A = 0x2baf6f607be87207ull;
 static const uint64_t GPU_FLUSH_WAIT_FNV1A = 0x23ebff7442a57beaull;
+static const uint64_t GEN_PS_INPUT_USAGE_FNV1A = 0x1fe799727d854685ull;
+static const uint64_t SET_RES_MEM_TYPE_FNV1A = 0x1a7fa6c71b77c97bull;
 
 typedef struct {
     uint64_t dst;
@@ -216,6 +231,78 @@ static void native_gpu_flush_wait_rc(BbCpu *cpu) {
     bbcpu_note_native_call_cpu(cpu);
     const uint64_t ret = pop_ret_rc(regs);
     gpu_flush_wait_impl((void *)(uintptr_t)regs->r[7]);
+    regs->rip = ret;
+}
+
+/* Exact match to Gnm::generatePsInputUsage (0x10873a0). Preserves the & 0x3fu mask verbatim. */
+static inline void gen_ps_input_usage_impl(uint32_t *out, const uint16_t *vs_out,
+                                           uint32_t vs_count, const uint16_t *ps_in,
+                                           uint32_t ps_count) {
+    const uint8_t *vs_bytes = (const uint8_t *)vs_out;
+    const uint8_t *ps_bytes = (const uint8_t *)ps_in;
+    for (uint32_t i = 0; i < ps_count; ++i) {
+        const uint8_t ps_sem = ps_bytes[i * 2u];
+        uint32_t slot = 0x20u;
+        for (uint32_t j = 0; j < vs_count; ++j) {
+            if (vs_bytes[j * 2u] == ps_sem) {
+                slot = (uint32_t)vs_bytes[j * 2u + 1u];
+                break;
+            }
+        }
+        uint16_t w = 0;
+        memcpy(&w, ps_bytes + i * 2u, sizeof(w));
+        uint32_t val = (((uint32_t)w >> 7) & 0x1e0u) | slot;
+        val &= 0x3fu;
+        val |= ((uint32_t)ps_bytes[i * 2u + 1u] & 0x3u) << 8;
+        val |= ((((uint32_t)w >> 10) | ((uint32_t)w >> 12)) & 0x1u) << 10;
+        out[i] = val;
+    }
+}
+
+static ABI void native_gen_ps_input_usage(uint32_t *out, const uint16_t *vs_out,
+                                          uint32_t vs_count, const uint16_t *ps_in,
+                                          uint32_t ps_count) {
+    gen_ps_input_usage_impl(out, vs_out, vs_count, ps_in, ps_count);
+}
+
+static void native_gen_ps_input_usage_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint64_t ret = pop_ret_rc(regs);
+    gen_ps_input_usage_impl((uint32_t *)(uintptr_t)regs->r[7],
+                            (const uint16_t *)(uintptr_t)regs->r[6],
+                            (uint32_t)regs->r[2],
+                            (const uint16_t *)(uintptr_t)regs->r[1],
+                            (uint32_t)regs->r[8]);
+    regs->rip = ret;
+}
+
+/* Exact match to Gnm::Buffer::setResourceMemoryType (0x10710c0). */
+static inline void set_res_mem_type_impl(uint32_t *buf, uint32_t type,
+                                         uint32_t is_write, uint32_t is_read) {
+    uint32_t d1 = 0, d3 = 0;
+    memcpy(&d1, (const uint8_t *)buf + 0x04, sizeof(d1));
+    memcpy(&d3, (const uint8_t *)buf + 0x0c, sizeof(d3));
+    const uint32_t field = ((is_write != 0u) ? 3u : 0u) | ((type >> 2) & 4u);
+    d3 = (d3 & 0xc7ffffffu) | (field << 27);
+    d1 = (d1 & 0xffff0fffu) | ((type & 3u) << 14) | ((is_read != 0u) ? 0x3000u : 0u);
+    memcpy((uint8_t *)buf + 0x0c, &d3, sizeof(d3));
+    memcpy((uint8_t *)buf + 0x04, &d1, sizeof(d1));
+}
+
+static ABI void native_set_res_mem_type(uint32_t *buf, uint32_t type,
+                                        uint32_t is_write, uint32_t is_read) {
+    set_res_mem_type_impl(buf, type, is_write, is_read);
+}
+
+static void native_set_res_mem_type_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint64_t ret = pop_ret_rc(regs);
+    set_res_mem_type_impl((uint32_t *)(uintptr_t)regs->r[7],
+                          (uint32_t)regs->r[6],
+                          (uint32_t)regs->r[2],
+                          (uint32_t)regs->r[1]);
     regs->rip = ret;
 }
 
@@ -560,6 +647,36 @@ void runtime_gnm_native_load(uint64_t image_base) {
         }
     }
 
+    int gnm_helpers = 0;
+    const char *gh_env = getenv("BB_NATIVE_GNM_HELPERS");
+    if (!gh_env || *gh_env != '0') {
+        if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + GEN_PS_INPUT_USAGE_OFFSET),
+                        GEN_PS_INPUT_USAGE_SIZE) == GEN_PS_INPUT_USAGE_FNV1A) {
+            bbcpu_set_native(image_base + GEN_PS_INPUT_USAGE_OFFSET,
+                             (const void *)native_gen_ps_input_usage);
+            bbcpu_set_native_rc(image_base + GEN_PS_INPUT_USAGE_OFFSET,
+                                native_gen_ps_input_usage_rc);
+            bbcpu_recomp_exclude(image_base + GEN_PS_INPUT_USAGE_OFFSET, GEN_PS_INPUT_USAGE_SIZE);
+            ++gnm_helpers;
+        } else {
+            printf("GNM native: unexpected generatePsInputUsage (0x10873a0) code, left to the game\n");
+        }
+        if (fnv1a_bytes((const uint8_t *)(uintptr_t)(image_base + SET_RES_MEM_TYPE_OFFSET),
+                        SET_RES_MEM_TYPE_SIZE) == SET_RES_MEM_TYPE_FNV1A) {
+            bbcpu_set_native(image_base + SET_RES_MEM_TYPE_OFFSET,
+                             (const void *)native_set_res_mem_type);
+            bbcpu_set_native_rc(image_base + SET_RES_MEM_TYPE_OFFSET,
+                                native_set_res_mem_type_rc);
+            bbcpu_recomp_exclude(image_base + SET_RES_MEM_TYPE_OFFSET, SET_RES_MEM_TYPE_SIZE);
+            ++gnm_helpers;
+        } else {
+            printf("GNM native: unexpected setResourceMemoryType (0x10710c0) code, left to the game\n");
+        }
+        if (gnm_helpers) {
+            printf("GNM native: %d of 2 shader/buffer helpers enabled\n", gnm_helpers);
+        }
+    }
+
     const int sops_copy = want_native_surface_ops();
     const int sops_fill = want_native_surface_ops_fill();
     if (sops_copy || sops_fill) {
@@ -619,8 +736,9 @@ void runtime_gnm_native_load(uint64_t image_base) {
                 printf("GNM native: unexpected SurfaceOps::fillBuffer code, left to the game\n");
             }
         }
-        if (sops) {
-            printf("GNM native: %d of 4 SurfaceOps DMA bypasses enabled\n", sops);
+        if (sops || gnm_helpers) {
+            printf("GNM native: %d of 6 kernels enabled (SurfaceOps=%d/4, helpers=%d/2)\n",
+                   sops + gnm_helpers, sops, gnm_helpers);
         }
     }
 
@@ -664,6 +782,33 @@ void runtime_gnm_native_load(uint64_t image_base) {
         printf("GNM native: %d of 3 drawIndex* emitters enabled\n", installed);
     }
 }
+
+#ifdef BB_GNM_NATIVE_TEST_EXPORTS
+void runtime_gnm_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
+                                       uint64_t *out_offsets, size_t *out_sizes,
+                                       int max_count, int *out_count) {
+    struct Entry {
+        uint64_t offset;
+        size_t size;
+        const void *native_fn;
+        BbNativeRc rc_fn;
+    };
+    const struct Entry entries[2] = {
+        {GEN_PS_INPUT_USAGE_OFFSET, GEN_PS_INPUT_USAGE_SIZE,
+         (const void *)native_gen_ps_input_usage, native_gen_ps_input_usage_rc},
+        {SET_RES_MEM_TYPE_OFFSET, SET_RES_MEM_TYPE_SIZE,
+         (const void *)native_set_res_mem_type, native_set_res_mem_type_rc},
+    };
+    const int n = max_count < 2 ? max_count : 2;
+    for (int i = 0; i < n; ++i) {
+        out_offsets[i] = entries[i].offset;
+        out_sizes[i] = entries[i].size;
+        out_native[i] = entries[i].native_fn;
+        out_rc[i] = entries[i].rc_fn;
+    }
+    if (out_count) *out_count = n;
+}
+#endif
 #else
 void runtime_gnm_native_load(uint64_t image_base) { (void)image_base; }
 void runtime_gnm_native_set_draw_hook(RuntimeGnmDrawHook hook) { (void)hook; }

@@ -215,6 +215,20 @@ static constexpr uint64_t OFF_SET_VERTEX_CB = 0x2168d90u;
 static constexpr size_t SZ_SET_VERTEX_CB = 0x061u;
 static constexpr uint64_t OFF_AABB_OBB_INTERSECT = 0x20afb90u;
 static constexpr size_t SZ_AABB_OBB_INTERSECT = 0x627u;
+static constexpr uint64_t OFF_DLHEAP_ALLOC = 0x2085730u;
+static constexpr size_t SZ_DLHEAP_ALLOC = 0x164u;
+static constexpr uint64_t OFF_DLHEAP_FREE = 0x20858a0u;
+static constexpr size_t SZ_DLHEAP_FREE = 0x1bdu;
+static constexpr uint64_t OFF_DLHEAP_ALLOC_ALIGNED = 0x2085a60u;
+static constexpr size_t SZ_DLHEAP_ALLOC_ALIGNED = 0x2ecu;
+static constexpr uint64_t OFF_STD_SORT_PAIR16 = 0x20bc120u;
+static constexpr size_t SZ_STD_SORT_PAIR16 = 0xab0u;
+static constexpr uint64_t OFF_MUTEX_IS_INIT = 0x207ee80u;
+static constexpr size_t SZ_MUTEX_IS_INIT = 0x004u;
+static constexpr uint64_t OFF_RET0_LEAF = 0x292a920u;
+static constexpr size_t SZ_RET0_LEAF = 0x003u;
+static constexpr uint64_t OFF_NOP_LEAF = 0x292a8e0u;
+static constexpr size_t SZ_NOP_LEAF = 0x001u;
 
 static constexpr uint64_t OFF_FAKE_VTBL_68 = 0x3333068u;
 static constexpr uint64_t OFF_FAKE_VTBL_88 = 0x3333088u;
@@ -579,6 +593,13 @@ void test_live_eboot_hashes() {
     load_slice(OFF_SET_DOMAIN_CB, SZ_SET_DOMAIN_CB);
     load_slice(OFF_SET_VERTEX_CB, SZ_SET_VERTEX_CB);
     load_slice(OFF_AABB_OBB_INTERSECT, SZ_AABB_OBB_INTERSECT);
+    load_slice(OFF_DLHEAP_ALLOC, SZ_DLHEAP_ALLOC);
+    load_slice(OFF_DLHEAP_FREE, SZ_DLHEAP_FREE);
+    load_slice(OFF_DLHEAP_ALLOC_ALIGNED, SZ_DLHEAP_ALLOC_ALIGNED);
+    load_slice(OFF_STD_SORT_PAIR16, SZ_STD_SORT_PAIR16);
+    load_slice(OFF_MUTEX_IS_INIT, SZ_MUTEX_IS_INIT);
+    load_slice(OFF_RET0_LEAF, SZ_RET0_LEAF);
+    load_slice(OFF_NOP_LEAF, SZ_NOP_LEAF);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -591,7 +612,7 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 25);
+    assert(g_hooks.size() == 32);
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
     assert(g_hooks.count(base + OFF_SKIN_UPDATE) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
@@ -619,6 +640,13 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_SET_DOMAIN_CB].excl_size == SZ_SET_DOMAIN_CB);
     assert(g_hooks[base + OFF_SET_VERTEX_CB].excl_size == SZ_SET_VERTEX_CB);
     assert(g_hooks[base + OFF_AABB_OBB_INTERSECT].excl_size == SZ_AABB_OBB_INTERSECT);
+    assert(g_hooks[base + OFF_DLHEAP_ALLOC].excl_size == SZ_DLHEAP_ALLOC);
+    assert(g_hooks[base + OFF_DLHEAP_FREE].excl_size == SZ_DLHEAP_FREE);
+    assert(g_hooks[base + OFF_DLHEAP_ALLOC_ALIGNED].excl_size == SZ_DLHEAP_ALLOC_ALIGNED);
+    assert(g_hooks[base + OFF_STD_SORT_PAIR16].excl_size == SZ_STD_SORT_PAIR16);
+    assert(g_hooks[base + OFF_MUTEX_IS_INIT].excl_size == SZ_MUTEX_IS_INIT);
+    assert(g_hooks[base + OFF_RET0_LEAF].excl_size == SZ_RET0_LEAF);
+    assert(g_hooks[base + OFF_NOP_LEAF].excl_size == SZ_NOP_LEAF);
 
     // 1-byte flip rejection check on each kernel and helper.
     auto check_flip = [&](uint64_t off, uint64_t target_disabled, size_t expected_remaining) {
@@ -629,36 +657,43 @@ void test_live_eboot_hashes() {
         assert(g_hooks.count(base + target_disabled) == 0);
         image[off] ^= 0x55u;
     };
-    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 24);
-    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 24);
-    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 24);
-    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 24);
-    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 24);
-    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 23); // disables occUpdate too
-    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 24);
-    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 24);
-    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 24);
-    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 24);
-    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 24);
-    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 24);
-    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 24);
-    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 24);
-    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 24);
-    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 24);
-    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 24);
-    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 24);
-    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 24);
-    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 24);
-    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 24);
-    check_flip(OFF_FD4_RESREPO_FIND + 4, OFF_FD4_RESREPO_FIND, 24);
-    check_flip(OFF_FD4_RESNAME_EQUALS + 4, OFF_FD4_RESNAME_EQUALS, 23); // disables resRepoFind too
-    check_flip(OFF_EVENT_FLAG_GET + 4, OFF_EVENT_FLAG_GET, 24);
-    check_flip(OFF_HASHSET13_SCAN + 4, OFF_HASHSET13_SCAN, 24);
-    check_flip(OFF_SET_PIXEL_TEX + 4, OFF_SET_PIXEL_TEX, 24);
-    check_flip(OFF_SET_PIXEL_CB + 4, OFF_SET_PIXEL_CB, 24);
-    check_flip(OFF_SET_DOMAIN_CB + 4, OFF_SET_DOMAIN_CB, 24);
-    check_flip(OFF_SET_VERTEX_CB + 4, OFF_SET_VERTEX_CB, 24);
-    check_flip(OFF_AABB_OBB_INTERSECT + 4, OFF_AABB_OBB_INTERSECT, 24);
+    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 31);
+    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 31);
+    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 31);
+    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 31);
+    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 31);
+    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 30); // disables occUpdate too
+    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 31);
+    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 31);
+    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 31);
+    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 31);
+    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 31);
+    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 31);
+    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 31);
+    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 31);
+    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 31);
+    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 31);
+    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 31);
+    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 31);
+    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 31);
+    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 31);
+    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 31);
+    check_flip(OFF_FD4_RESREPO_FIND + 4, OFF_FD4_RESREPO_FIND, 31);
+    check_flip(OFF_FD4_RESNAME_EQUALS + 4, OFF_FD4_RESNAME_EQUALS, 30); // disables resRepoFind too
+    check_flip(OFF_EVENT_FLAG_GET + 4, OFF_EVENT_FLAG_GET, 31);
+    check_flip(OFF_HASHSET13_SCAN + 4, OFF_HASHSET13_SCAN, 31);
+    check_flip(OFF_SET_PIXEL_TEX + 4, OFF_SET_PIXEL_TEX, 31);
+    check_flip(OFF_SET_PIXEL_CB + 4, OFF_SET_PIXEL_CB, 31);
+    check_flip(OFF_SET_DOMAIN_CB + 4, OFF_SET_DOMAIN_CB, 31);
+    check_flip(OFF_SET_VERTEX_CB + 4, OFF_SET_VERTEX_CB, 31);
+    check_flip(OFF_AABB_OBB_INTERSECT + 4, OFF_AABB_OBB_INTERSECT, 31);
+    check_flip(OFF_DLHEAP_ALLOC + 4, OFF_DLHEAP_ALLOC, 31);
+    check_flip(OFF_DLHEAP_FREE + 4, OFF_DLHEAP_FREE, 31);
+    check_flip(OFF_DLHEAP_ALLOC_ALIGNED + 4, OFF_DLHEAP_ALLOC_ALIGNED, 31);
+    check_flip(OFF_STD_SORT_PAIR16 + 4, OFF_STD_SORT_PAIR16, 31);
+    check_flip(OFF_MUTEX_IS_INIT + 0, OFF_MUTEX_IS_INIT, 31);
+    check_flip(OFF_RET0_LEAF + 0, OFF_RET0_LEAF, 31);
+    check_flip(OFF_NOP_LEAF + 0, OFF_NOP_LEAF, 31);
 
     // Flipping a lerp leaf keeps gparamBlendWorker installed (falls back via bbcpu_call_full).
     for (uint64_t leaf : {OFF_LERP_F32, OFF_LERP_F4, OFF_LERP_U32, OFF_LERP_U8_COPY,
@@ -666,7 +701,7 @@ void test_live_eboot_hashes() {
         image[leaf + 4] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == 25);
+        assert(g_hooks.size() == 32);
         assert(g_hooks.count(base + OFF_GPARAM_BLEND) == 1);
         image[leaf + 4] ^= 0x55u;
     }
@@ -2761,18 +2796,244 @@ void test_aabb_obb_intersect(AabbObbFn abi_fn, BbNativeRc rc_fn) {
                 hits, misses);
 }
 
+using DlAllocFn = uint64_t (*)(void *, uint64_t);
+using DlFreeFn = void (*)(void *, void *);
+using DlAllocAlignedFn = uint64_t (*)(void *, uint64_t, uint64_t);
+using SortPair16Fn = void (*)(void *, void *, int64_t);
+using MutexIsInitFn = uint8_t (*)(const void *);
+using Ret0Fn = uint32_t (*)(void);
+using NopFn = void (*)(void);
+
+void test_dlheap(DlAllocFn alloc_abi, BbNativeRc alloc_rc,
+                 DlFreeFn free_abi, BbNativeRc free_rc,
+                 DlAllocAlignedFn aligned_abi, BbNativeRc aligned_rc) {
+    constexpr size_t kHeapStructSize = 0x40 + 64 * 16;
+    constexpr size_t kArenaSize = 256 * 1024;
+    auto init_heap = [&](std::vector<uint8_t> &h, std::vector<uint8_t> &arena) {
+        h.assign(kHeapStructSize, 0);
+        arena.assign(kArenaSize, 0);
+        // Empty sentinel rings: sent = h + (b << 4) + 0x18; sent->prev = sent->next = sent.
+        for (uint32_t b = 0; b < 64; ++b) {
+            uint64_t sent = reinterpret_cast<uint64_t>(h.data() + (b << 4) + 0x18);
+            std::memcpy(h.data() + (b << 4) + 0x28, &sent, 8);
+            std::memcpy(h.data() + (b << 4) + 0x30, &sent, 8);
+        }
+        // Single free block covering [arena+0x10, arena+kArenaSize-0x20), ending in used sentinel block.
+        uint64_t blk = reinterpret_cast<uint64_t>(arena.data() + 0x10);
+        uint64_t end_blk = reinterpret_cast<uint64_t>(arena.data() + kArenaSize - 0x20);
+        uint64_t start_ptr = blk + 0x10;
+        uint64_t end_ptr = end_blk;
+        uint64_t size = end_blk - blk;
+        uint64_t free_tag = end_blk | 2ull;
+        uint64_t end_tag = end_blk | 1ull; // USED | PREV_FREE
+        std::memcpy(reinterpret_cast<void *>(blk + 8), &free_tag, 8);
+        std::memcpy(reinterpret_cast<void *>(end_blk), &blk, 8);
+        std::memcpy(reinterpret_cast<void *>(end_blk + 8), &end_tag, 8);
+
+        uint32_t b = 63u - static_cast<uint32_t>(__builtin_clzll(size));
+        uint64_t sent = reinterpret_cast<uint64_t>(h.data() + (b << 4) + 0x18);
+        uint64_t bm = 1ull << b;
+        std::memcpy(h.data() + 0x00, &bm, 8);
+        std::memcpy(h.data() + 0x08, &start_ptr, 8);
+        std::memcpy(h.data() + 0x10, &end_ptr, 8);
+        std::memcpy(h.data() + 0x18, &size, 8);
+        std::memcpy(h.data() + (b << 4) + 0x30, &blk, 8);
+        std::memcpy(reinterpret_cast<void *>(blk + 0x10), &sent, 8);
+        std::memcpy(reinterpret_cast<void *>(blk + 0x18), &sent, 8);
+    };
+
+    std::vector<uint8_t> h, arena;
+    init_heap(h, arena);
+    uint64_t init_free = 0;
+    std::memcpy(&init_free, h.data() + 0x18, 8);
+
+    auto rc_alloc = [&](uint64_t sz) -> uint64_t {
+        uint64_t stk[2] = {0x208573000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(h.data());
+        cpu.regs.r[6] = sz;
+        alloc_rc(&cpu);
+        assert(cpu.regs.rip == 0x208573000011ull);
+        return cpu.regs.r[0];
+    };
+    auto rc_free = [&](uint64_t p) {
+        uint64_t stk[2] = {0x20858a000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(h.data());
+        cpu.regs.r[6] = p;
+        free_rc(&cpu);
+        assert(cpu.regs.rip == 0x20858a000011ull);
+    };
+    auto rc_aligned = [&](uint64_t sz, uint64_t al) -> uint64_t {
+        uint64_t stk[2] = {0x2085a6000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(h.data());
+        cpu.regs.r[6] = sz;
+        cpu.regs.r[2] = al;
+        aligned_rc(&cpu);
+        assert(cpu.regs.rip == 0x2085a6000011ull);
+        return cpu.regs.r[0];
+    };
+
+    // NULL free no-op + non-power-of-2 align rejected
+    free_abi(h.data(), nullptr);
+    rc_free(0);
+    assert(aligned_abi(h.data(), 64, 0) == 0);
+    assert(aligned_abi(h.data(), 64, 3) == 0);
+    assert(rc_aligned(64, 24) == 0);
+
+    // Randomized alloc / allocAligned / free with overlap & accounting verification
+    struct Live { uint64_t ptr; uint64_t size; uint64_t align; };
+    std::vector<Live> live;
+    const uint64_t aligns[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096};
+    uint32_t rng = 0x517cc1b7u;
+    auto next_u32 = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+
+    for (int step = 0; step < 600; ++step) {
+        bool do_free = !live.empty() && ((next_u32() % 100u) < (live.size() > 35 ? 65u : 40u));
+        if (do_free) {
+            size_t idx = next_u32() % live.size();
+            uint64_t p = live[idx].ptr;
+            if (step & 1) free_abi(h.data(), reinterpret_cast<void *>(p));
+            else rc_free(p);
+            live[idx] = live.back();
+            live.pop_back();
+        } else {
+            uint64_t sz = (next_u32() % 2048u) + 1u;
+            bool use_aligned = (next_u32() & 1u) != 0u;
+            uint64_t al = use_aligned ? aligns[next_u32() % 12u] : 16u;
+            uint64_t p = 0;
+            if (use_aligned) p = (step & 1) ? aligned_abi(h.data(), sz, al) : rc_aligned(sz, al);
+            else p = (step & 1) ? alloc_abi(h.data(), sz) : rc_alloc(sz);
+            if (p != 0) {
+                uint64_t eff_al = al < 16u ? 16u : al;
+                assert((p & (eff_al - 1u)) == 0u);
+                for (const auto &e : live) {
+                    assert(p + sz <= e.ptr || e.ptr + e.size <= p);
+                }
+                std::memset(reinterpret_cast<void *>(p), static_cast<int>(step & 0xff), sz);
+                live.push_back({p, sz, eff_al});
+            }
+        }
+        uint64_t cnt = 0;
+        std::memcpy(&cnt, h.data() + 0x20, 8);
+        assert(cnt == live.size());
+    }
+    for (const auto &e : live) free_abi(h.data(), reinterpret_cast<void *>(e.ptr));
+    uint64_t final_free = 0, final_cnt = 0;
+    std::memcpy(&final_free, h.data() + 0x18, 8);
+    std::memcpy(&final_cnt, h.data() + 0x20, 8);
+    assert(final_cnt == 0u && final_free == init_free);
+    std::printf("PASS DLRegularHeap::{alloc,free,allocAligned} (600 fuzz ops, full coalesce)\n");
+}
+
+void test_std_sort_pair16(SortPair16Fn abi_fn, BbNativeRc rc_fn) {
+    struct Pair { int64_t key; uint64_t val; };
+    uint32_t rng = 0x9e3779b9u;
+    auto next_u64 = [&]() -> uint64_t {
+        rng = rng * 1664525u + 1013904223u;
+        uint64_t hi = rng;
+        rng = rng * 1664525u + 1013904223u;
+        return (hi << 32) | rng;
+    };
+    const int lengths[] = {0, 1, 2, 16, 32, 33, 40, 41, 42, 43, 64, 128, 1000};
+    for (int n : lengths) {
+        for (int pat = 0; pat < 4; ++pat) {
+            std::vector<Pair> a(n), b(n), exp(n);
+            for (int i = 0; i < n; ++i) {
+                int64_t k = 0;
+                if (pat == 0) k = static_cast<int64_t>(next_u64());
+                else if (pat == 1) k = i;
+                else if (pat == 2) k = n - i;
+                else k = static_cast<int64_t>(next_u64() % 7u) - 3;
+                a[i] = {k, static_cast<uint64_t>(i)};
+            }
+            if (n >= 2 && pat == 0) {
+                a[0].key = INT64_MIN;
+                a[n - 1].key = INT64_MAX;
+            }
+            b = a;
+            exp = a;
+            std::sort(exp.begin(), exp.end(), [](const Pair &x, const Pair &y) {
+                return x.key < y.key;
+            });
+            int64_t ideal = (pat == 2) ? 0 : static_cast<int64_t>(n);
+            abi_fn(a.data(), a.data() + n, ideal);
+            uint64_t stk[2] = {0x20bc12000011ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(b.data());
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(b.data() + n);
+            cpu.regs.r[2] = static_cast<uint64_t>(ideal);
+            rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x20bc12000011ull);
+            for (int i = 0; i < n; ++i) {
+                assert(a[i].key == exp[i].key && b[i].key == exp[i].key);
+                assert(a[i].val == b[i].val); // exact ABI vs _rc permutation match
+            }
+            std::vector<uint8_t> seen(n, 0);
+            for (const auto &p : a) {
+                assert(p.val < static_cast<uint64_t>(n) && !seen[p.val]);
+                seen[p.val] = 1;
+            }
+        }
+    }
+    std::printf("PASS std::sort pair16 (0x20bc120: 0..1000, ninther/heapsort/insertion/dups)\n");
+}
+
+void test_trivial_leaves(MutexIsInitFn mi_abi, BbNativeRc mi_rc,
+                         Ret0Fn r0_abi, BbNativeRc r0_rc,
+                         NopFn np_abi, BbNativeRc np_rc) {
+    uint8_t m[0x20]{};
+    m[0x10] = 0;
+    assert(mi_abi(m) == 0u);
+    m[0x10] = 1;
+    assert(mi_abi(m) == 1u);
+    m[0x10] = 0xa5;
+    assert(mi_abi(m) == 0xa5u);
+    {
+        uint64_t stk[2] = {0x207ee8000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(m);
+        mi_rc(&cpu);
+        assert(cpu.regs.rip == 0x207ee8000011ull && cpu.regs.r[0] == 0xa5u);
+    }
+    assert(r0_abi() == 0u);
+    {
+        uint64_t stk[2] = {0x292a92000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[0] = 0xffffffffdeadbeefull;
+        r0_rc(&cpu);
+        assert(cpu.regs.rip == 0x292a92000011ull && cpu.regs.r[0] == 0u);
+    }
+    np_abi();
+    {
+        uint64_t stk[2] = {0x292a8e000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        np_rc(&cpu);
+        assert(cpu.regs.rip == 0x292a8e000011ull);
+    }
+    std::printf("PASS trivial leaves (0x207ee80 mutexIsInit, 0x292a920 ret0, 0x292a8e0 nop)\n");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[25]{};
-    BbNativeRc rc_fns[25]{};
-    uint64_t offsets[25]{};
-    size_t sizes[25]{};
+    const void *native_fns[32]{};
+    BbNativeRc rc_fns[32]{};
+    uint64_t offsets[32]{};
+    size_t sizes[32]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 25, &count);
-    assert(count == 25);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 32, &count);
+    assert(count == 32);
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
@@ -2798,6 +3059,13 @@ int main() {
     assert(offsets[22] == OFF_SET_DOMAIN_CB && sizes[22] == SZ_SET_DOMAIN_CB);
     assert(offsets[23] == OFF_SET_VERTEX_CB && sizes[23] == SZ_SET_VERTEX_CB);
     assert(offsets[24] == OFF_AABB_OBB_INTERSECT && sizes[24] == SZ_AABB_OBB_INTERSECT);
+    assert(offsets[25] == OFF_DLHEAP_ALLOC && sizes[25] == SZ_DLHEAP_ALLOC);
+    assert(offsets[26] == OFF_DLHEAP_FREE && sizes[26] == SZ_DLHEAP_FREE);
+    assert(offsets[27] == OFF_DLHEAP_ALLOC_ALIGNED && sizes[27] == SZ_DLHEAP_ALLOC_ALIGNED);
+    assert(offsets[28] == OFF_STD_SORT_PAIR16 && sizes[28] == SZ_STD_SORT_PAIR16);
+    assert(offsets[29] == OFF_MUTEX_IS_INIT && sizes[29] == SZ_MUTEX_IS_INIT);
+    assert(offsets[30] == OFF_RET0_LEAF && sizes[30] == SZ_RET0_LEAF);
+    assert(offsets[31] == OFF_NOP_LEAF && sizes[31] == SZ_NOP_LEAF);
 
     test_upload_constants(reinterpret_cast<UploadFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_yebis_factor(reinterpret_cast<YebisFactorFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
@@ -2824,6 +3092,13 @@ int main() {
                             reinterpret_cast<SetConstBufsFn>(const_cast<void *>(native_fns[22])), rc_fns[22],
                             reinterpret_cast<SetConstBufsFn>(const_cast<void *>(native_fns[23])), rc_fns[23]);
     test_aabb_obb_intersect(reinterpret_cast<AabbObbFn>(const_cast<void *>(native_fns[24])), rc_fns[24]);
+    test_dlheap(reinterpret_cast<DlAllocFn>(const_cast<void *>(native_fns[25])), rc_fns[25],
+                reinterpret_cast<DlFreeFn>(const_cast<void *>(native_fns[26])), rc_fns[26],
+                reinterpret_cast<DlAllocAlignedFn>(const_cast<void *>(native_fns[27])), rc_fns[27]);
+    test_std_sort_pair16(reinterpret_cast<SortPair16Fn>(const_cast<void *>(native_fns[28])), rc_fns[28]);
+    test_trivial_leaves(reinterpret_cast<MutexIsInitFn>(const_cast<void *>(native_fns[29])), rc_fns[29],
+                        reinterpret_cast<Ret0Fn>(const_cast<void *>(native_fns[30])), rc_fns[30],
+                        reinterpret_cast<NopFn>(const_cast<void *>(native_fns[31])), rc_fns[31]);
     runtime_engine_native_report();
     return 0;
 }

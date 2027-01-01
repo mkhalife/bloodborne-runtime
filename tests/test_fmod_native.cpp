@@ -109,6 +109,10 @@ enum : uint64_t {
     OFF_DENORM_BIAS = 0x511d1a4u,
     OFF_RESAMPLE_MONO = 0xdc7480u,
     OFF_RESAMPLE_STEREO = 0xdc7720u,
+    OFF_RESAMPLE_NOINTERP = 0x0d9b6e0u,
+    OFF_LIMITER = 0x0d81a40u,
+    OFF_RESAMPLE_LINEAR = 0x0dc6700u,
+    OFF_FREESLOT = 0x0d22a30u,
 
     SIZE_DC54A0 = 0x0b7u,
     SIZE_DC5560 = 0x0a8u,
@@ -125,6 +129,10 @@ enum : uint64_t {
     SIZE_DOWNMIX = 0x221u,
     SIZE_RESAMPLE_MONO = 0x29bu,
     SIZE_RESAMPLE_STEREO = 0x251u,
+    SIZE_RESAMPLE_NOINTERP = 0x98cu,
+    SIZE_LIMITER = 0x640u,
+    SIZE_RESAMPLE_LINEAR = 0xd7cu,
+    SIZE_FREESLOT = 0x041u,
 };
 
 constexpr float kMixEps = 1.9999999494757503e-5f;
@@ -224,13 +232,13 @@ struct HookTable {
 HookTable load_test_hooks() {
     HookTable t;
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
-    const void *nfn[16] = {};
-    BbNativeRc rfn[16] = {};
-    uint64_t offs[16] = {};
-    size_t szs[16] = {};
+    const void *nfn[20] = {};
+    BbNativeRc rfn[20] = {};
+    uint64_t offs[20] = {};
+    size_t szs[20] = {};
     int count = 0;
-    runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 16, &count);
-    assert(count == 13);
+    runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 20, &count);
+    assert(count == 17);
     for (int i = 0; i < count; ++i) {
         t.native[offs[i]] = nfn[i];
         t.rc[offs[i]] = rfn[i];
@@ -1181,6 +1189,10 @@ void test_eboot_hashes() {
         {OFF_MIX_MATRIX, SIZE_MIX_MATRIX}, {OFF_LOWPASS, SIZE_LOWPASS},
         {OFF_ECHO, SIZE_ECHO}, {OFF_RESAMPLE_MONO, SIZE_RESAMPLE_MONO},
         {OFF_RESAMPLE_STEREO, SIZE_RESAMPLE_STEREO},
+        {OFF_RESAMPLE_NOINTERP, SIZE_RESAMPLE_NOINTERP},
+        {OFF_LIMITER, SIZE_LIMITER},
+        {OFF_RESAMPLE_LINEAR, SIZE_RESAMPLE_LINEAR},
+        {OFF_FREESLOT, SIZE_FREESLOT},
     };
     for (const auto &p : with_rc) {
         const auto it = g_hooks.find(base + p.first);
@@ -1206,7 +1218,7 @@ void test_eboot_hashes() {
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
     runtime_fmod_native_set_denorm_ptr(nullptr);
 #endif
-    std::printf("PASS: eboot.elf FNV-1a verification (14/14 installed, mismatch rejected)\n");
+    std::printf("PASS: eboot.elf FNV-1a verification (18/18 installed, mismatch rejected)\n");
 }
 
 void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
@@ -1319,6 +1331,303 @@ void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
     std::printf("PASS: Resampler_Linear_Int16_Mono/Stereo (0xdc7480 / 0xdc7720, 0-ULP exact)\n");
 }
 
+void test_freeslot(const HookTable &hooks) {
+    using Fn = uint32_t (*)(void *, uint32_t *);
+    auto abi = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(OFF_FREESLOT)));
+    auto rc = hooks.rc.at(OFF_FREESLOT);
+    auto call_rc = [&](void *obj, uint32_t *ctr) -> uint32_t {
+        uint64_t stk[2] = {0x0d22a3000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(obj);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(ctr);
+        rc(&cpu);
+        assert(cpu.regs.rip == 0x0d22a3000011ull);
+        return static_cast<uint32_t>(cpu.regs.r[0]);
+    };
+
+    std::vector<uint8_t> obj(0x88 + 8 * 4, 0);
+    uint32_t max_slots = 4;
+    std::memcpy(obj.data() + 0x80, &max_slots, 4);
+    uint64_t busy = 0x12345ull;
+    std::memcpy(obj.data() + 0x88, &busy, 8);
+    uint32_t ctr = 100;
+
+    // Slot 0 occupied -> ABI picks slot 1 and marks 0xface0ff
+    assert(abi(obj.data(), &ctr) == 1u);
+    uint64_t s1 = 0; std::memcpy(&s1, obj.data() + 0x88 + 8, 8);
+    assert(s1 == 0xface0ffull && ctr == 100u);
+
+    // _rc picks slot 2
+    assert(call_rc(obj.data(), &ctr) == 2u);
+    uint64_t s2 = 0; std::memcpy(&s2, obj.data() + 0x88 + 16, 8);
+    assert(s2 == 0xface0ffull && ctr == 100u);
+
+    // Fill slot 3 -> next call overflows to counter
+    assert(abi(obj.data(), &ctr) == 3u);
+    assert(abi(obj.data(), &ctr) == 100u && ctr == 101u);
+    assert(call_rc(obj.data(), &ctr) == 101u && ctr == 102u);
+
+    // max_slots == 0 immediately increments counter
+    max_slots = 0;
+    std::memcpy(obj.data() + 0x80, &max_slots, 4);
+    assert(abi(obj.data(), &ctr) == 102u && ctr == 103u);
+    std::printf("PASS: free-slot scan (0xd22a30: 0xface0ff sentinel, full & zero fallback)\n");
+}
+
+float ref_read_pcm(const uint8_t *in, int32_t fmt, uint32_t idx, float s32_scale) {
+    switch (fmt) {
+        case 1: return static_cast<float>(static_cast<int8_t>(in[idx])) * 0.0078125f;
+        case 2: {
+            int16_t v = 0; std::memcpy(&v, in + static_cast<size_t>(idx) * 2u, 2);
+            return static_cast<float>(v) * 3.0517578125e-5f;
+        }
+        case 3: {
+            const uint8_t *p = in + static_cast<size_t>(idx) * 3u;
+            uint32_t u = (uint32_t(p[0]) << 8) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 24);
+            return static_cast<float>(static_cast<int32_t>(u) >> 8) * 1.1920928955078125e-7f;
+        }
+        case 4: {
+            int32_t v = 0; std::memcpy(&v, in + static_cast<size_t>(idx) * 4u, 4);
+            return static_cast<float>(v) * s32_scale;
+        }
+        case 5: {
+            float v = 0; std::memcpy(&v, in + static_cast<size_t>(idx) * 4u, 4);
+            return v;
+        }
+        default: return 0.0f;
+    }
+}
+
+void test_resamplers_full(const HookTable &hooks, std::mt19937 &rng) {
+    using Fn = void (*)(float *, uint32_t, const uint8_t *, int32_t, uint64_t *, const uint64_t *, int32_t);
+    auto ni_abi = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(OFF_RESAMPLE_NOINTERP)));
+    auto ni_rc = hooks.rc.at(OFF_RESAMPLE_NOINTERP);
+    auto ln_abi = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(OFF_RESAMPLE_LINEAR)));
+    auto ln_rc = hooks.rc.at(OFF_RESAMPLE_LINEAR);
+
+    auto call_rc7 = [](BbNativeRc fn, float *out, uint32_t len, const uint8_t *in, int32_t fmt,
+                       uint64_t *pos, const uint64_t *inc, int32_t ch) {
+        uint64_t stk[2] = {0x0dc670000011ull, static_cast<uint64_t>(static_cast<uint32_t>(ch))};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(out);
+        cpu.regs.r[6] = len;
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(in);
+        cpu.regs.r[1] = static_cast<uint64_t>(static_cast<uint32_t>(fmt));
+        cpu.regs.r[8] = reinterpret_cast<uint64_t>(pos);
+        cpu.regs.r[9] = reinterpret_cast<uint64_t>(inc);
+        fn(&cpu);
+        assert(cpu.regs.rip == 0x0dc670000011ull);
+    };
+
+    std::vector<uint8_t> pcm(4096 * 4);
+    for (auto &b : pcm) b = static_cast<uint8_t>(rng() & 0xffu);
+    // Keep f32 samples finite in case format == 5
+    for (size_t i = 0; i + 4 <= pcm.size(); i += 4) {
+        float f = (static_cast<float>(rng() & 0xffffu) / 32768.0f) - 1.0f;
+        std::memcpy(pcm.data() + i, &f, 4);
+    }
+
+    const uint32_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16};
+    constexpr float kFrac32 = 2.3283064365386962890625e-10f;
+    constexpr float kFrac31 = 4.656612873077392578125e-10f;
+    constexpr float kPosS32 = 4.656612873077392578125e-10f;
+    constexpr float kNegS32 = -4.656612873077392578125e-10f;
+
+    for (int32_t fmt = 1; fmt <= 5; ++fmt) {
+        for (int32_t ch = 1; ch <= 5; ++ch) {
+            for (uint32_t len : lengths) {
+                uint64_t init_pos = (2ull << 32) | (rng() & 0xffffffffu);
+                uint64_t inc = (1ull << 31) + (rng() & 0x3fffffffu);
+                // NoInterp
+                {
+                    std::vector<float> ref(len * ch, 0.0f), abi(len * ch, 0.0f), rc(len * ch, 0.0f);
+                    uint64_t pr = init_pos, pa = init_pos, pc = init_pos;
+                    for (uint32_t i = 0; i < len; ++i) {
+                        uint32_t base = static_cast<uint32_t>(pr >> 32) * static_cast<uint32_t>(ch);
+                        for (int32_t c = 0; c < ch; ++c) {
+                            ref[i * ch + c] = ref_read_pcm(pcm.data(), fmt, base + c, kPosS32);
+                        }
+                        pr += inc;
+                    }
+                    ni_abi(abi.data(), len, pcm.data(), fmt, &pa, &inc, ch);
+                    call_rc7(ni_rc, rc.data(), len, pcm.data(), fmt, &pc, &inc, ch);
+                    assert(pa == pr && pc == pr);
+                    assert_buf_exact(abi, ref, "nointerp_abi");
+                    assert_buf_exact(rc, ref, "nointerp_rc");
+                }
+                // Linear
+                {
+                    std::vector<float> ref(len * ch, 0.0f), abi(len * ch, 0.0f), rc(len * ch, 0.0f);
+                    uint64_t pr = init_pos, pa = init_pos, pc = init_pos;
+                    for (uint32_t i = 0; i < len; ++i) {
+                        if (fmt == 2 && (ch == 1 || ch == 2)) {
+                            float f = static_cast<float>(static_cast<uint32_t>(pr) >> 1) * kFrac31;
+                            float inv = 1.0f - f;
+                            uint32_t base0 = static_cast<uint32_t>(pr >> 32) * static_cast<uint32_t>(ch);
+                            for (int32_t c = 0; c < ch; ++c) {
+                                float s0 = ref_read_pcm(pcm.data(), fmt, base0 + c, kPosS32);
+                                float s1 = ref_read_pcm(pcm.data(), fmt, base0 + ch + c, kPosS32);
+                                if (ch == 1 || c == 0) ref[i * ch + c] = (s0 * inv) + (f * s1);
+                                else ref[i * ch + c] = (inv * s0) + (f * s1);
+                            }
+                        } else {
+                            float f = static_cast<float>(static_cast<uint32_t>(pr)) * kFrac32;
+                            float inv = 1.0f - f;
+                            uint32_t fr = static_cast<uint32_t>(pr >> 32);
+                            uint32_t b0 = fr * static_cast<uint32_t>(ch);
+                            uint32_t b1 = (fr + 1u) * static_cast<uint32_t>(ch);
+                            for (int32_t c = 0; c < ch; ++c) {
+                                float s0 = ref_read_pcm(pcm.data(), fmt, b0 + c, kNegS32);
+                                float s1 = ref_read_pcm(pcm.data(), fmt, b1 + c, kNegS32);
+                                ref[i * ch + c] = (inv * s0) + (f * s1);
+                            }
+                        }
+                        pr += inc;
+                    }
+                    ln_abi(abi.data(), len, pcm.data(), fmt, &pa, &inc, ch);
+                    call_rc7(ln_rc, rc.data(), len, pcm.data(), fmt, &pc, &inc, ch);
+                    assert(pa == pr && pc == pr);
+                    assert_buf_exact(abi, ref, "linear_abi");
+                    assert_buf_exact(rc, ref, "linear_rc");
+                }
+            }
+        }
+    }
+    // Invalid format returns untouched
+    uint64_t pos_keep = 0x1234ull, inc_keep = 0x100000000ull;
+    float untouched = 7.5f;
+    ni_abi(&untouched, 1, pcm.data(), 0, &pos_keep, &inc_keep, 1);
+    ln_abi(&untouched, 1, pcm.data(), 6, &pos_keep, &inc_keep, 1);
+    assert(untouched == 7.5f && pos_keep == 0x1234ull);
+    std::printf("PASS: Resampler_NoInterp/Linear (0xd9b6e0 / 0xdc6700: fmt 1..5 x ch 1..5, 0-ULP)\n");
+}
+
+void test_limiter(const HookTable &hooks, std::mt19937 &rng) {
+    using Fn = int32_t (*)(void *, const float *, float *, uint32_t, int32_t);
+    auto abi = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(OFF_LIMITER)));
+    auto rc = hooks.rc.at(OFF_LIMITER);
+    auto call_rc = [&](void *self, const float *in, float *out, uint32_t frames, int32_t ch) -> int32_t {
+        uint64_t stk[2] = {0x0d81a4000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(self);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(in);
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(out);
+        cpu.regs.r[1] = frames;
+        cpu.regs.r[8] = static_cast<uint64_t>(static_cast<uint32_t>(ch));
+        rc(&cpu);
+        assert(cpu.regs.rip == 0x0d81a4000011ull);
+        return static_cast<int32_t>(cpu.regs.r[0]);
+    };
+
+    auto ref_lim = [](uint8_t *s, const float *in, float *out, uint32_t frames, int32_t ch) -> int32_t {
+        if (!in) return 0;
+        uint16_t mask = read_u16(s + 0x48);
+        uint32_t full = (1u << (static_cast<uint32_t>(ch) & 31u)) - 1u;
+        uint32_t act = mask & full;
+        if (act == 0u) {
+            std::memcpy(out, in, static_cast<size_t>(ch) * frames * 4u);
+            return 0;
+        }
+        float rdel = read_f32(s + 0x1d8);
+        float att = read_f32(s + 0x1e0);
+        float rel = read_f32(s + 0x1e8);
+        float invt = 1.0f / read_f32(s + 0x1f0);
+        float gain = read_f32(s + 0x1f8);
+        float env = read_f32(s + 0x1fc);
+        float peak = read_f32(s + 0x200);
+        auto absf = [](float x) -> float { return bits_f32(f32_bits(x) & 0x7fffffffu); };
+        auto vmax = [](float a, float b) -> float { return (a > b) ? a : b; };
+        for (uint32_t f = 0; f < frames; ++f) {
+            const float *fi = in + f * ch;
+            float *fo = out + f * ch;
+            peak = peak - rdel;
+            float max_in = 0.0f;
+            if (act != full) {
+                for (int32_t c = 0; c < ch; ++c) {
+                    if ((mask >> c) & 1u) {
+                        float a = absf(fi[c]);
+                        if (a > peak) peak = a;
+                        if (peak > max_in) max_in = peak;
+                    }
+                }
+            } else if (ch == 1 || ch == 2 || ch == 6) {
+                for (int32_t c = 0; c < ch; ++c) peak = vmax(absf(fi[c]), peak);
+                max_in = peak;
+            } else {
+                for (int32_t c = 0; c < ch; ++c) {
+                    float a = absf(fi[c]);
+                    if (a > peak) peak = a;
+                    max_in = vmax(peak, max_in);
+                }
+            }
+            float sc = invt * max_in;
+            float k = (1.0f < sc) ? att : rel;
+            env = sc + (k * (env - sc));
+            if (act != full) {
+                for (int32_t c = 0; c < ch; ++c) {
+                    float v = fi[c];
+                    if ((mask >> c) & 1u) v = (env > 1.0f) ? ((gain * v) / env) : (gain * v);
+                    fo[c] = v;
+                }
+            } else if (ch == 1 || ch == 2 || ch == 6) {
+                float g = (env > 1.0f) ? (gain / env) : gain;
+                for (int32_t c = 0; c < ch; ++c) fo[c] = g * fi[c];
+            } else {
+                for (int32_t c = 0; c < ch; ++c) {
+                    fo[c] = (env > 1.0f) ? ((gain * fi[c]) / env) : (gain * fi[c]);
+                }
+            }
+        }
+        std::memcpy(s + 0x1fc, &env, 4);
+        std::memcpy(s + 0x200, &peak, 4);
+        return 0;
+    };
+
+    const std::pair<int32_t, uint16_t> cases[] = {
+        {1, 0x0001}, {2, 0x0003}, {6, 0x003f}, {4, 0x000f}, {8, 0x00ff},
+        {4, 0x0000}, {2, 0x0002}, {4, 0x0005}, {6, 0x0015},
+    };
+    for (const auto &tc : cases) {
+        const int32_t ch = tc.first;
+        const uint16_t mask = tc.second;
+        const uint32_t frames = 32;
+        std::vector<float> in(frames * ch);
+        for (auto &x : in) x = ((static_cast<float>(rng() & 0xffffu) / 16384.0f) - 2.0f);
+        auto make_state = [&]() {
+            std::vector<uint8_t> s(0x210, 0);
+            std::memcpy(s.data() + 0x48, &mask, 2);
+            float rdel = 0.01f, att = 0.25f, rel = 0.85f, thresh = 0.6f, gain = 1.25f;
+            float env = 0.5f, peak = 0.4f;
+            std::memcpy(s.data() + 0x1d8, &rdel, 4);
+            std::memcpy(s.data() + 0x1e0, &att, 4);
+            std::memcpy(s.data() + 0x1e8, &rel, 4);
+            std::memcpy(s.data() + 0x1f0, &thresh, 4);
+            std::memcpy(s.data() + 0x1f8, &gain, 4);
+            std::memcpy(s.data() + 0x1fc, &env, 4);
+            std::memcpy(s.data() + 0x200, &peak, 4);
+            return s;
+        };
+        auto sr = make_state(), sa = make_state(), sc = make_state();
+        std::vector<float> out_r(frames * ch), out_a(frames * ch), out_c(frames * ch);
+        assert(ref_lim(sr.data(), in.data(), out_r.data(), frames, ch) == 0);
+        assert(abi(sa.data(), in.data(), out_a.data(), frames, ch) == 0);
+        assert(call_rc(sc.data(), in.data(), out_c.data(), frames, ch) == 0);
+        assert_buf_exact(out_a, out_r, "limiter_abi");
+        assert_buf_exact(out_c, out_r, "limiter_rc");
+        assert(f32_bits(read_f32(sa.data() + 0x1fc)) == f32_bits(read_f32(sr.data() + 0x1fc)));
+        assert(f32_bits(read_f32(sc.data() + 0x1fc)) == f32_bits(read_f32(sr.data() + 0x1fc)));
+        assert(f32_bits(read_f32(sa.data() + 0x200)) == f32_bits(read_f32(sr.data() + 0x200)));
+        assert(f32_bits(read_f32(sc.data() + 0x200)) == f32_bits(read_f32(sr.data() + 0x200)));
+    }
+    // NULL input no-op
+    std::vector<uint8_t> s0(0x210, 0);
+    assert(abi(s0.data(), nullptr, nullptr, 10, 2) == 0);
+    std::printf("PASS: Limiter DSP (0xd81a40: 1/2/6/4/8ch, partial/zero mask, NULL, 0-ULP)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1330,6 +1639,9 @@ int main() {
     test_lowpass(hooks, rng);
     test_echo(hooks, rng);
     test_resamplers_s16(hooks, rng);
+    test_freeslot(hooks);
+    test_resamplers_full(hooks, rng);
+    test_limiter(hooks, rng);
     test_eboot_hashes();
     std::printf("ALL FMOD NATIVE TESTS PASSED\n");
     return 0;

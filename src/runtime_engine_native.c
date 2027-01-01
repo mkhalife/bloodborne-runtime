@@ -88,6 +88,22 @@
  *   0x20afb90 (0x627 B, 1575 B): DL::Geom::intersectAABB_OBB
  *     15-axis SAT NEON leaf matching exact vhaddps reduction order and NaN semantics.
  *
+ *   0x2085a60 (0x2ec B,  748 B): DLRegularHeap::allocAligned
+ *     Segregated free-list bitmap allocator (tail-calls alloc when align <= 16).
+ *
+ *   0x2085730 (0x164 B,  356 B): DLRegularHeap::alloc
+ *     Exact rounding, bucket selection, split, and boundary-tag bits (bit 0 used, bit 1 prev_used).
+ *
+ *   0x20858a0 (0x1bd B,  445 B): DLRegularHeap::free
+ *     NULL no-op, prev/next coalescing, bucket re-insert; cold assert 0x20b55b0 via bbcpu_call_abi_cpu.
+ *
+ *   0x20bc120 (0xab0 B, 2736 B): std::sort (Dinkumware introsort on 16B {int64_t; uint64_t;} pairs)
+ *     Exact thresholds (<=32 insertion, ideal<=0 heapsort, (last-1)-first>=41 ninther).
+ *
+ *   0x207ee80 (0x004 B,    4 B): DL::PthreadMutex::isInitialized
+ *   0x292a920 (0x003 B,    3 B): return 0 leaf
+ *   0x292a8e0 (0x001 B,    1 B): empty void leaf
+ *
  * Intentionally NOT replaced (per soundness rule):
  *   0x1d6f9d0 (0x70c B, 1804 B): FD4::ModelInstance::submit
  *     - Calls 0x224df10 with 9 arguments (6 GPR + 3 stack args + xmm0), which cannot be
@@ -105,7 +121,7 @@
  *     - Contains a full 4x4 cofactor/adjugate inverse loop (0x21c8df0..0x21c906b) with `-0.0`
  *       lane sign masks (0x4920c80) whose edge behavior on singular/NaN matrices is high-risk.
  *
- * All twenty-five installed functions (and their verified inlined helpers/leaves) have zero
+ * All thirty-two installed functions (and their verified inlined helpers/leaves) have zero
  * fs-relative TLS loads, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit hashes match.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse (0 ULP vs guest).
  *
@@ -268,6 +284,26 @@ enum {
     ENG_AABB_OBB_INTERSECT_OFFSET = 0x20afb90u,
     ENG_AABB_OBB_INTERSECT_SIZE = 0x627u, /* 1575 bytes */
 
+    ENG_DLHEAP_ALLOC_OFFSET = 0x2085730u,
+    ENG_DLHEAP_ALLOC_SIZE = 0x164u, /* 356 bytes */
+    ENG_DLHEAP_FREE_OFFSET = 0x20858a0u,
+    ENG_DLHEAP_FREE_SIZE = 0x1bdu, /* 445 bytes */
+    ENG_DLHEAP_ALLOC_ALIGNED_OFFSET = 0x2085a60u,
+    ENG_DLHEAP_ALLOC_ALIGNED_SIZE = 0x2ecu, /* 748 bytes */
+    ENG_STR_DLHEAP_FILE_OFFSET = 0x493c6d4u,
+    ENG_STR_DLHEAP_OOB_FMT_OFFSET = 0x493c738u,
+    ENG_STR_DLHEAP_BAD_FMT_OFFSET = 0x493cc44u,
+
+    ENG_STD_SORT_PAIR16_OFFSET = 0x20bc120u,
+    ENG_STD_SORT_PAIR16_SIZE = 0xab0u, /* 2736 bytes */
+
+    ENG_MUTEX_IS_INIT_OFFSET = 0x207ee80u,
+    ENG_MUTEX_IS_INIT_SIZE = 0x004u, /* 4 bytes */
+    ENG_RET0_LEAF_OFFSET = 0x292a920u,
+    ENG_RET0_LEAF_SIZE = 0x003u, /* 3 bytes */
+    ENG_NOP_LEAF_OFFSET = 0x292a8e0u,
+    ENG_NOP_LEAF_SIZE = 0x001u, /* 1 byte */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -312,6 +348,13 @@ static const uint64_t ENG_SET_PIXEL_CB_FNV1A = 0x2fc36f204ae99e0bull;
 static const uint64_t ENG_SET_DOMAIN_CB_FNV1A = 0x2a04bfca7212bbc6ull;
 static const uint64_t ENG_SET_VERTEX_CB_FNV1A = 0x5afaf92d056374f8ull;
 static const uint64_t ENG_AABB_OBB_INTERSECT_FNV1A = 0xa3dbec063c3a2f38ull;
+static const uint64_t ENG_DLHEAP_ALLOC_FNV1A = 0x981c90cf7a1450aaull;
+static const uint64_t ENG_DLHEAP_FREE_FNV1A = 0xe8855b536075e278ull;
+static const uint64_t ENG_DLHEAP_ALLOC_ALIGNED_FNV1A = 0xf71f16ef77c98813ull;
+static const uint64_t ENG_STD_SORT_PAIR16_FNV1A = 0x60e52fbeaf618c6dull;
+static const uint64_t ENG_MUTEX_IS_INIT_FNV1A = 0x4621a0fcce3cb0fbull;
+static const uint64_t ENG_RET0_LEAF_FNV1A = 0x437eaa18167ba675ull;
+static const uint64_t ENG_NOP_LEAF_FNV1A = 0xaf647e4c8602ffd2ull;
 
 static uint64_t g_engine_image_base = 0;
 static int g_has_upload_const = 0;
@@ -346,6 +389,13 @@ static _Atomic uint64_t g_set_pixel_cb_calls = 0;
 static _Atomic uint64_t g_set_domain_cb_calls = 0;
 static _Atomic uint64_t g_set_vertex_cb_calls = 0;
 static _Atomic uint64_t g_aabb_obb_calls = 0;
+static _Atomic uint64_t g_dlheap_alloc_calls = 0;
+static _Atomic uint64_t g_dlheap_free_calls = 0;
+static _Atomic uint64_t g_dlheap_alloc_aligned_calls = 0;
+static _Atomic uint64_t g_std_sort_pair16_calls = 0;
+static _Atomic uint64_t g_mutex_is_init_calls = 0;
+static _Atomic uint64_t g_ret0_leaf_calls = 0;
+static _Atomic uint64_t g_nop_leaf_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -2927,6 +2977,543 @@ static void native_aabb_obb_intersect_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
+/* ============================================================================
+ * DLRegularHeap::{alloc, free, allocAligned} (0x2085730, 0x20858a0, 0x2085a60)
+ *
+ * Heap layout:
+ *   +0x00: uint64_t bitmap
+ *   +0x08: uint64_t start
+ *   +0x10: uint64_t end
+ *   +0x18: uint64_t free_bytes
+ *   +0x20: uint64_t alloc_count
+ *   +0x18 + (bucket << 4): free-list sentinel (prev at +0x10, next at +0x18)
+ *
+ * Block header (16B used, 32B free; user ptr = blk + 0x10):
+ *   +0x00: uint64_t prev_block (valid when prev block is free, i.e., (tag & 2) == 0)
+ *   +0x08: uint64_t next_tagged (bits [63:2] = next header ptr, bit 0 = used, bit 1 = prev_used)
+ * ============================================================================ */
+
+static inline uint32_t dlheap_bucket(uint64_t size) {
+    return 63u - (uint32_t)__builtin_clzll(size);
+}
+
+static inline void dlheap_unlink(uint8_t *heap, uint64_t blk, uint32_t bucket) {
+    const uint64_t prev = engine_load_u64((const uint8_t *)(uintptr_t)(blk + 0x10u));
+    const uint64_t next = engine_load_u64((const uint8_t *)(uintptr_t)(blk + 0x18u));
+    engine_store_u64((uint8_t *)(uintptr_t)(prev + 0x18u), next);
+    engine_store_u64((uint8_t *)(uintptr_t)(next + 0x10u), prev);
+    if (next == prev) {
+        const uint64_t bm = engine_load_u64(heap);
+        engine_store_u64(heap, bm & ~(1ull << bucket));
+    }
+}
+
+static inline void dlheap_insert(uint8_t *heap, uint64_t blk, uint64_t size) {
+    const uint32_t bucket = dlheap_bucket(size);
+    const uint64_t sent = (uint64_t)(uintptr_t)(heap + ((size_t)bucket << 4) + 0x18u);
+    const uint64_t head = engine_load_u64((const uint8_t *)(uintptr_t)(sent + 0x18u));
+    engine_store_u64((uint8_t *)(uintptr_t)(sent + 0x18u), blk);
+    engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x10u), sent);
+    engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x18u), head);
+    engine_store_u64((uint8_t *)(uintptr_t)(head + 0x10u), blk);
+    if (head == sent) {
+        const uint64_t bm = engine_load_u64(heap);
+        engine_store_u64(heap, bm | (1ull << bucket));
+    }
+}
+
+static uint64_t dlheap_round_size(uint64_t size) {
+    if (size < 25ull) return 24ull;
+    return ((size - 9ull) & ~15ull) + 24ull;
+}
+
+static uint64_t dlheap_alloc_core(uint8_t *heap, uint64_t size) {
+    const uint64_t free_bytes = engine_load_u64(heap + 0x18u);
+    if (free_bytes < size) return 0u;
+
+    const uint64_t req = dlheap_round_size(size);
+    const uint64_t total = req + 8ull;
+    uint32_t b = dlheap_bucket(total);
+    const uint64_t bm = engine_load_u64(heap);
+    const uint64_t higher = bm & (0xfffffffffffffffeull << b);
+    uint64_t blk = 0u;
+
+    if (higher != 0u) {
+        b = (uint32_t)__builtin_ctzll(higher);
+        blk = engine_load_u64(heap + ((size_t)b << 4) + 0x30u);
+    } else {
+        if (((bm >> b) & 1ull) == 0u) return 0u;
+        const uint64_t sent = (uint64_t)(uintptr_t)(heap + ((size_t)b << 4) + 0x18u);
+        uint64_t cur = engine_load_u64((const uint8_t *)(uintptr_t)(sent + 0x18u));
+        while (cur != sent) {
+            const uint64_t tag = engine_load_u64((const uint8_t *)(uintptr_t)(cur + 0x08u));
+            const uint64_t avail = (0xfffffffffffffff6ull - cur) + tag;
+            if (avail >= req) {
+                blk = cur;
+                break;
+            }
+            cur = engine_load_u64((const uint8_t *)(uintptr_t)(cur + 0x18u));
+        }
+        if (blk == 0u) return 0u;
+    }
+
+    const uint64_t orig_tag = engine_load_u64((const uint8_t *)(uintptr_t)(blk + 0x08u));
+    const uint64_t next_blk = orig_tag - 2ull;
+    dlheap_unlink(heap, blk, b);
+    engine_store_u64(heap + 0x18u, free_bytes - total);
+    engine_store_u64(heap + 0x20u, engine_load_u64(heap + 0x20u) + 1ull);
+
+    const uint64_t split = blk + total;
+    if (next_blk <= split) {
+        const uint64_t nt = engine_load_u64((const uint8_t *)(uintptr_t)(next_blk + 0x08u));
+        engine_store_u64((uint8_t *)(uintptr_t)(next_blk + 0x08u), nt + 2ull);
+        engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), orig_tag + 1ull);
+        return blk + 0x10u;
+    }
+
+    engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), split + 3ull);
+    engine_store_u64((uint8_t *)(uintptr_t)(split + 0x08u), orig_tag);
+    engine_store_u64((uint8_t *)(uintptr_t)next_blk, split);
+    if (split + 0x10u != next_blk) {
+        dlheap_insert(heap, split, next_blk - split);
+    }
+    return blk + 0x10u;
+}
+
+static void dlheap_free_core(BbCpu *cpu, uint8_t *heap, uint64_t ptr) {
+    if (ptr == 0u) return;
+
+    const uint64_t start = engine_load_u64(heap + 0x08u);
+    const uint64_t end = engine_load_u64(heap + 0x10u);
+    if (ptr < start || ptr > end) {
+        const uint64_t base = g_engine_image_base;
+        const uint64_t args[6] = {
+            base + ENG_STR_DLHEAP_FILE_OFFSET,
+            0x2bbu,
+            base + ENG_STR_DLHEAP_OOB_FMT_OFFSET,
+            start,
+            end,
+            ptr,
+        };
+        if (cpu) {
+            bbcpu_call_abi_cpu(cpu, base + ENG_EVENT_FLAG_ASSERT_OFFSET, 6, args);
+        } else {
+            bbcpu_call_abi(base + ENG_EVENT_FLAG_ASSERT_OFFSET, 6, args);
+        }
+    }
+
+    const uint64_t blk = ptr - 0x10u;
+    uint64_t tag = engine_load_u64((const uint8_t *)(uintptr_t)(ptr - 0x08u));
+    const uint64_t next = tag & ~3ull;
+    if ((tag & 1ull) == 0u) {
+        const uint64_t base = g_engine_image_base;
+        const uint64_t args[3] = {
+            base + ENG_STR_DLHEAP_FILE_OFFSET,
+            0x2c6u,
+            base + ENG_STR_DLHEAP_BAD_FMT_OFFSET,
+        };
+        if (cpu) {
+            bbcpu_call_abi_cpu(cpu, base + ENG_EVENT_FLAG_ASSERT_OFFSET, 3, args);
+        } else {
+            bbcpu_call_abi(base + ENG_EVENT_FLAG_ASSERT_OFFSET, 3, args);
+        }
+    }
+
+    const uint64_t free_bytes = engine_load_u64(heap + 0x18u);
+    const uint64_t alloc_count = engine_load_u64(heap + 0x20u);
+    engine_store_u64(heap + 0x18u, free_bytes + ((0x10ull - ptr) + next));
+    engine_store_u64(heap + 0x20u, alloc_count - 1ull);
+
+    uint64_t cur = blk;
+    if ((tag & 2ull) == 0u) {
+        cur = engine_load_u64((const uint8_t *)(uintptr_t)blk);
+        if (cur + 0x10u != blk) {
+            dlheap_unlink(heap, cur, dlheap_bucket(blk - cur));
+        }
+        tag -= 1ull;
+        engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), tag);
+    }
+
+    const uint64_t next_tag = engine_load_u64((const uint8_t *)(uintptr_t)(next + 0x08u));
+    uint64_t merged_end = 0u;
+    if ((next_tag & 1ull) != 0u) {
+        engine_store_u64((uint8_t *)(uintptr_t)(cur + 0x08u), next | 2ull);
+        engine_store_u64((uint8_t *)(uintptr_t)next, cur);
+        engine_store_u64((uint8_t *)(uintptr_t)(next + 0x08u), next_tag - 2ull);
+        merged_end = next;
+    } else {
+        engine_store_u64((uint8_t *)(uintptr_t)(cur + 0x08u), next_tag);
+        merged_end = next_tag - 2ull;
+        engine_store_u64((uint8_t *)(uintptr_t)merged_end, cur);
+        if (next + 0x10u != merged_end) {
+            dlheap_unlink(heap, next, dlheap_bucket(merged_end - next));
+        }
+    }
+
+    dlheap_insert(heap, cur, merged_end - cur);
+}
+
+static uint64_t dlheap_alloc_aligned_core(uint8_t *heap, uint64_t size, uint64_t align) {
+    if (align == 0u || (align & (align - 1ull)) != 0u) return 0u;
+    const uint64_t free_bytes = engine_load_u64(heap + 0x18u);
+    if (free_bytes < size) return 0u;
+    if (align <= 16ull) {
+        return dlheap_alloc_core(heap, size);
+    }
+
+    const uint64_t req = dlheap_round_size(size);
+    const uint64_t align_mask = align - 1ull;
+    const uint64_t neg_align = 0ull - align;
+    const uint64_t bm = engine_load_u64(heap);
+    uint64_t blk = 0u;
+    uint32_t bi = 0u;
+
+    if (align <= 0x3ffull) {
+        const uint32_t b = dlheap_bucket(align + req + 8ull);
+        const uint64_t higher = bm & (0xfffffffffffffffeull << b);
+        if (higher != 0u) {
+            bi = (uint32_t)__builtin_ctzll(higher);
+            blk = engine_load_u64(heap + ((size_t)bi << 4) + 0x30u);
+        }
+    }
+
+    if (blk == 0u) {
+        const uint32_t b0 = dlheap_bucket(req + 8ull);
+        uint64_t cands = bm & (0xffffffffffffffffull << b0);
+        while (cands != 0u) {
+            bi = (uint32_t)__builtin_ctzll(cands);
+            const uint64_t sent = (uint64_t)(uintptr_t)(heap + ((size_t)bi << 4) + 0x18u);
+            uint64_t cur = engine_load_u64((const uint8_t *)(uintptr_t)(sent + 0x18u));
+            while (cur != sent) {
+                const uint64_t next_blk =
+                    engine_load_u64((const uint8_t *)(uintptr_t)(cur + 0x08u)) - 2ull;
+                const uint64_t next_node =
+                    engine_load_u64((const uint8_t *)(uintptr_t)(cur + 0x18u));
+                const uint64_t aligned_ptr = (cur + align_mask + 0x10ull) & neg_align;
+                if (next_blk > aligned_ptr && ((8ull - aligned_ptr) + next_blk) >= req) {
+                    blk = cur;
+                    break;
+                }
+                cur = next_node;
+            }
+            if (blk != 0u) break;
+            cands &= (cands - 1ull);
+        }
+        if (blk == 0u) return 0u;
+    }
+
+    dlheap_unlink(heap, blk, bi);
+    const uint64_t total = req + 8ull;
+    engine_store_u64(heap + 0x18u, free_bytes - total);
+    engine_store_u64(heap + 0x20u, engine_load_u64(heap + 0x20u) + 1ull);
+
+    const uint64_t orig_tag = engine_load_u64((const uint8_t *)(uintptr_t)(blk + 0x08u));
+    const uint64_t orig_next = orig_tag - 2ull;
+    const uint64_t user_ptr = blk + 0x10u;
+
+    if ((user_ptr & align_mask) != 0u) {
+        const uint64_t aligned_ptr = (user_ptr + align_mask) & neg_align;
+        const uint64_t new_blk = aligned_ptr - 0x10u;
+        const uint64_t tail_blk = aligned_ptr + req - 0x08u;
+        engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), aligned_ptr - 0x0eull);
+        engine_store_u64((uint8_t *)(uintptr_t)new_blk, blk);
+        engine_store_u64((uint8_t *)(uintptr_t)(aligned_ptr - 0x08u), aligned_ptr + req - 7ull);
+        if (orig_next == tail_blk) {
+            const uint64_t nt = engine_load_u64((const uint8_t *)(uintptr_t)(orig_next + 0x08u));
+            engine_store_u64((uint8_t *)(uintptr_t)(orig_next + 0x08u), nt + 2ull);
+        } else {
+            engine_store_u64((uint8_t *)(uintptr_t)(tail_blk + 0x08u), orig_tag);
+            engine_store_u64((uint8_t *)(uintptr_t)orig_next, tail_blk);
+            if (tail_blk + 0x10u != orig_next) {
+                dlheap_insert(heap, tail_blk, orig_next - tail_blk);
+            }
+        }
+        if (user_ptr != new_blk) {
+            dlheap_insert(heap, blk, new_blk - blk);
+        }
+        return aligned_ptr;
+    }
+
+    const uint64_t tail_blk = user_ptr + req - 0x08u;
+    if (orig_next <= tail_blk) {
+        const uint64_t nt = engine_load_u64((const uint8_t *)(uintptr_t)(orig_next + 0x08u));
+        engine_store_u64((uint8_t *)(uintptr_t)(orig_next + 0x08u), nt + 2ull);
+        engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), orig_tag + 1ull);
+        return user_ptr;
+    }
+
+    engine_store_u64((uint8_t *)(uintptr_t)(blk + 0x08u), blk + total + 3ull);
+    engine_store_u64((uint8_t *)(uintptr_t)(tail_blk + 0x08u), orig_tag);
+    engine_store_u64((uint8_t *)(uintptr_t)orig_next, tail_blk);
+    if (tail_blk + 0x10u != orig_next) {
+        dlheap_insert(heap, tail_blk, orig_next - tail_blk);
+    }
+    return user_ptr;
+}
+
+static ABI uint64_t native_dlheap_alloc(void *heap, uint64_t size) {
+    atomic_fetch_add_explicit(&g_dlheap_alloc_calls, 1u, memory_order_relaxed);
+    return dlheap_alloc_core((uint8_t *)heap, size);
+}
+
+static void native_dlheap_alloc_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_dlheap_alloc_calls, 1u, memory_order_relaxed);
+    regs->r[0] = dlheap_alloc_core((uint8_t *)(uintptr_t)regs->r[7], regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_dlheap_free(void *heap, void *ptr) {
+    atomic_fetch_add_explicit(&g_dlheap_free_calls, 1u, memory_order_relaxed);
+    dlheap_free_core(NULL, (uint8_t *)heap, (uint64_t)(uintptr_t)ptr);
+}
+
+static void native_dlheap_free_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_dlheap_free_calls, 1u, memory_order_relaxed);
+    dlheap_free_core(cpu, (uint8_t *)(uintptr_t)regs->r[7], regs->r[6]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI uint64_t native_dlheap_alloc_aligned(void *heap, uint64_t size, uint64_t align) {
+    atomic_fetch_add_explicit(&g_dlheap_alloc_aligned_calls, 1u, memory_order_relaxed);
+    return dlheap_alloc_aligned_core((uint8_t *)heap, size, align);
+}
+
+static void native_dlheap_alloc_aligned_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_dlheap_alloc_aligned_calls, 1u, memory_order_relaxed);
+    regs->r[0] = dlheap_alloc_aligned_core((uint8_t *)(uintptr_t)regs->r[7],
+                                           regs->r[6], regs->r[2]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+/* ============================================================================
+ * Dinkumware std::sort introsort on 16B {int64_t key; uint64_t val;} (0x20bc120)
+ * ============================================================================ */
+
+typedef struct {
+    int64_t key;
+    uint64_t val;
+} EngineSortPair;
+
+static inline void sort_swap(EngineSortPair *a, EngineSortPair *b) {
+    const EngineSortPair tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+static inline void sort_med3(EngineSortPair *first, EngineSortPair *mid, EngineSortPair *last) {
+    if (mid->key < first->key) sort_swap(mid, first);
+    if (last->key < mid->key) {
+        sort_swap(last, mid);
+        if (mid->key < first->key) sort_swap(mid, first);
+    }
+}
+
+static inline void sort_guess_median(EngineSortPair *first, EngineSortPair *mid,
+                                     EngineSortPair *last) {
+    const ptrdiff_t count = last - first;
+    if (count > 40) {
+        const ptrdiff_t step = (count + 1) / 8;
+        sort_med3(first, first + step, first + 2 * step);
+        sort_med3(mid - step, mid, mid + step);
+        sort_med3(last - 2 * step, last - step, last);
+        sort_med3(first + step, mid, last - step);
+    } else {
+        sort_med3(first, mid, last);
+    }
+}
+
+static inline void sort_insertion(EngineSortPair *first, EngineSortPair *last) {
+    if (first == last) return;
+    for (EngineSortPair *next = first + 1; next != last; ++next) {
+        const EngineSortPair val = *next;
+        if (val.key < first->key) {
+            memmove(first + 1, first, (size_t)(next - first) * sizeof(EngineSortPair));
+            *first = val;
+        } else {
+            EngineSortPair *hole = next;
+            while (val.key < hole[-1].key) {
+                hole[0] = hole[-1];
+                --hole;
+            }
+            *hole = val;
+        }
+    }
+}
+
+static inline void sort_push_heap(EngineSortPair *first, ptrdiff_t hole, ptrdiff_t top,
+                                  EngineSortPair val) {
+    for (ptrdiff_t idx = (hole - 1) / 2; top < hole && first[idx].key < val.key;
+         idx = (hole - 1) / 2) {
+        first[hole] = first[idx];
+        hole = idx;
+    }
+    first[hole] = val;
+}
+
+static inline void sort_adjust_heap(EngineSortPair *first, ptrdiff_t hole, ptrdiff_t bottom,
+                                    EngineSortPair val) {
+    const ptrdiff_t top = hole;
+    ptrdiff_t idx = 2 * hole + 2;
+    while (idx < bottom) {
+        if (first[idx].key < first[idx - 1].key) --idx;
+        first[hole] = first[idx];
+        hole = idx;
+        idx = 2 * hole + 2;
+    }
+    if (idx == bottom) {
+        first[hole] = first[bottom - 1];
+        hole = bottom - 1;
+    }
+    sort_push_heap(first, hole, top, val);
+}
+
+static inline void sort_heapsort(EngineSortPair *first, EngineSortPair *last) {
+    const ptrdiff_t count = last - first;
+    if (count < 2) return;
+    for (ptrdiff_t hole = count / 2; hole > 0;) {
+        --hole;
+        const EngineSortPair val = first[hole];
+        sort_adjust_heap(first, hole, count, val);
+    }
+    while (last - first > 1) {
+        --last;
+        const EngineSortPair val = *last;
+        *last = *first;
+        sort_adjust_heap(first, 0, last - first, val);
+    }
+}
+
+static void std_sort_pair16_core(EngineSortPair *first, EngineSortPair *last, int64_t ideal) {
+    ptrdiff_t count = last - first;
+    while (count > 32 && ideal > 0) {
+        EngineSortPair *mid = first + count / 2;
+        sort_guess_median(first, mid, last - 1);
+
+        EngineSortPair *pfirst = mid;
+        EngineSortPair *plast = mid + 1;
+        while (first < pfirst && pfirst[-1].key == pfirst->key) --pfirst;
+        while (plast < last && plast->key == pfirst->key) ++plast;
+
+        EngineSortPair *gfirst = plast;
+        EngineSortPair *glast = pfirst;
+        for (;;) {
+            for (; gfirst < last; ++gfirst) {
+                if (pfirst->key < gfirst->key) {
+                    continue;
+                } else if (gfirst->key < pfirst->key) {
+                    break;
+                } else if (plast != gfirst) {
+                    sort_swap(plast, gfirst);
+                    ++plast;
+                } else {
+                    ++plast;
+                }
+            }
+            for (; first < glast; --glast) {
+                if (glast[-1].key < pfirst->key) {
+                    continue;
+                } else if (pfirst->key < glast[-1].key) {
+                    break;
+                } else if (--pfirst != glast - 1) {
+                    sort_swap(pfirst, glast - 1);
+                }
+            }
+            if (glast == first && gfirst == last) break;
+            if (glast == first) {
+                if (plast != gfirst) sort_swap(pfirst, plast);
+                ++plast;
+                sort_swap(pfirst, gfirst);
+                ++pfirst;
+                ++gfirst;
+            } else if (gfirst == last) {
+                if (--glast != --pfirst) sort_swap(glast, pfirst);
+                sort_swap(pfirst, --plast);
+            } else {
+                sort_swap(gfirst, --glast);
+                ++gfirst;
+            }
+        }
+
+        ideal = (ideal / 2) + (ideal / 4);
+        if (pfirst - first < last - plast) {
+            std_sort_pair16_core(first, pfirst, ideal);
+            first = plast;
+        } else {
+            std_sort_pair16_core(plast, last, ideal);
+            last = pfirst;
+        }
+        count = last - first;
+    }
+
+    if (count > 32) {
+        sort_heapsort(first, last);
+    } else if (count > 1) {
+        sort_insertion(first, last);
+    }
+}
+
+static ABI void native_std_sort_pair16(void *first, void *last, int64_t ideal) {
+    atomic_fetch_add_explicit(&g_std_sort_pair16_calls, 1u, memory_order_relaxed);
+    std_sort_pair16_core((EngineSortPair *)first, (EngineSortPair *)last, ideal);
+}
+
+static void native_std_sort_pair16_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_std_sort_pair16_calls, 1u, memory_order_relaxed);
+    std_sort_pair16_core((EngineSortPair *)(uintptr_t)regs->r[7],
+                         (EngineSortPair *)(uintptr_t)regs->r[6],
+                         (int64_t)regs->r[2]);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+/* ============================================================================
+ * Trivial leaf kernels: 0x207ee80, 0x292a920, 0x292a8e0
+ * ============================================================================ */
+
+static ABI uint8_t native_mutex_is_init(const void *mutex) {
+    atomic_fetch_add_explicit(&g_mutex_is_init_calls, 1u, memory_order_relaxed);
+    return ((const uint8_t *)mutex)[0x10u];
+}
+
+static void native_mutex_is_init_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_mutex_is_init_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)((const uint8_t *)(uintptr_t)regs->r[7])[0x10u];
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI uint32_t native_ret0_leaf(void) {
+    atomic_fetch_add_explicit(&g_ret0_leaf_calls, 1u, memory_order_relaxed);
+    return 0u;
+}
+
+static void native_ret0_leaf_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_ret0_leaf_calls, 1u, memory_order_relaxed);
+    regs->r[0] = 0u;
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_nop_leaf(void) {
+    atomic_fetch_add_explicit(&g_nop_leaf_calls, 1u, memory_order_relaxed);
+}
+
+static void native_nop_leaf_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_nop_leaf_calls, 1u, memory_order_relaxed);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
 static int engine_verify_hash(uint64_t image_base, uint32_t offset, uint32_t size,
                               uint64_t expected_hash) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -3106,6 +3693,35 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_AABB_OBB_INTERSECT_SIZE, ENG_AABB_OBB_INTERSECT_FNV1A,
                                       (const void *)native_aabb_obb_intersect,
                                       native_aabb_obb_intersect_rc);
+    const int dha = engine_install_one(image_base, ENG_DLHEAP_ALLOC_OFFSET,
+                                       ENG_DLHEAP_ALLOC_SIZE, ENG_DLHEAP_ALLOC_FNV1A,
+                                       (const void *)native_dlheap_alloc,
+                                       native_dlheap_alloc_rc);
+    const int dhf = engine_install_one(image_base, ENG_DLHEAP_FREE_OFFSET,
+                                       ENG_DLHEAP_FREE_SIZE, ENG_DLHEAP_FREE_FNV1A,
+                                       (const void *)native_dlheap_free,
+                                       native_dlheap_free_rc);
+    const int dhaa = engine_install_one(image_base, ENG_DLHEAP_ALLOC_ALIGNED_OFFSET,
+                                        ENG_DLHEAP_ALLOC_ALIGNED_SIZE,
+                                        ENG_DLHEAP_ALLOC_ALIGNED_FNV1A,
+                                        (const void *)native_dlheap_alloc_aligned,
+                                        native_dlheap_alloc_aligned_rc);
+    const int s16 = engine_install_one(image_base, ENG_STD_SORT_PAIR16_OFFSET,
+                                       ENG_STD_SORT_PAIR16_SIZE, ENG_STD_SORT_PAIR16_FNV1A,
+                                       (const void *)native_std_sort_pair16,
+                                       native_std_sort_pair16_rc);
+    const int mi = engine_install_one(image_base, ENG_MUTEX_IS_INIT_OFFSET,
+                                      ENG_MUTEX_IS_INIT_SIZE, ENG_MUTEX_IS_INIT_FNV1A,
+                                      (const void *)native_mutex_is_init,
+                                      native_mutex_is_init_rc);
+    const int r0 = engine_install_one(image_base, ENG_RET0_LEAF_OFFSET,
+                                      ENG_RET0_LEAF_SIZE, ENG_RET0_LEAF_FNV1A,
+                                      (const void *)native_ret0_leaf,
+                                      native_ret0_leaf_rc);
+    const int np = engine_install_one(image_base, ENG_NOP_LEAF_OFFSET,
+                                      ENG_NOP_LEAF_SIZE, ENG_NOP_LEAF_FNV1A,
+                                      (const void *)native_nop_leaf,
+                                      native_nop_leaf_rc);
 
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
@@ -3153,22 +3769,32 @@ void runtime_engine_native_load(uint64_t image_base) {
     if (!sdc) printf("Engine native: unexpected setDomainCB (0x2168ff0), left to the game\n");
     if (!svc) printf("Engine native: unexpected setVertexCB (0x2168d90), left to the game\n");
     if (!ao) printf("Engine native: unexpected intersectAABB_OBB (0x20afb90), left to the game\n");
+    if (!dha) printf("Engine native: unexpected dlHeapAlloc (0x2085730), left to the game\n");
+    if (!dhf) printf("Engine native: unexpected dlHeapFree (0x20858a0), left to the game\n");
+    if (!dhaa) printf("Engine native: unexpected dlHeapAllocAligned (0x2085a60), left to the game\n");
+    if (!s16) printf("Engine native: unexpected stdSortPair16 (0x20bc120), left to the game\n");
+    if (!mi) printf("Engine native: unexpected mutexIsInit (0x207ee80), left to the game\n");
+    if (!r0) printf("Engine native: unexpected ret0Leaf (0x292a920), left to the game\n");
+    if (!np) printf("Engine native: unexpected nopLeaf (0x292a8e0), left to the game\n");
 
     const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl + cs +
-                      cbv + plu + plp + rne + rrf + efg + hs13 + spt + spc + sdc + svc + ao;
+                      cbv + plu + plp + rne + rrf + efg + hs13 + spt + spc + sdc + svc + ao +
+                      dha + dhf + dhaa + s16 + mi + r0 + np;
     if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 25 kernels enabled "
+        printf("Engine native: %d of 32 kernels enabled "
                "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
                "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
                "occUpdateQueryState=%d, gparamBlendWorker=%d[lerp=0x%02x], allocBucket=%d, "
                "frustumTestAABB=%d, gparamTableLookup=%d, cullVolumeTestSphere=%d, "
                "cullVolumeTestBox=%d, paramLookupU32=%d, paramLookupPtr3=%d, "
                "resNameEq=%d, resRepoFind=%d, eventFlag=%d, hashset13=%d, "
-               "setTex=%d, setCB=%d/%d/%d, aabbObb=%d; "
+               "setTex=%d, setCB=%d/%d/%d, aabbObb=%d, "
+               "dlHeap=%d/%d/%d, sort16=%d, mutexInit=%d, ret0=%d, nop=%d; "
                "0x1d6f9d0/0x21c8c50 left to recomp)\n",
                total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs,
-               cbv, plu, plp, rne, rrf, efg, hs13, spt, spc, sdc, svc, ao);
+               cbv, plu, plp, rne, rrf, efg, hs13, spt, spc, sdc, svc, ao,
+               dha, dhf, dhaa, s16, mi, r0, np);
     }
 }
 
@@ -3199,13 +3825,21 @@ void runtime_engine_native_report(void) {
     const uint64_t sdc = atomic_load_explicit(&g_set_domain_cb_calls, memory_order_relaxed);
     const uint64_t svc = atomic_load_explicit(&g_set_vertex_cb_calls, memory_order_relaxed);
     const uint64_t ao = atomic_load_explicit(&g_aabb_obb_calls, memory_order_relaxed);
+    const uint64_t dha = atomic_load_explicit(&g_dlheap_alloc_calls, memory_order_relaxed);
+    const uint64_t dhf = atomic_load_explicit(&g_dlheap_free_calls, memory_order_relaxed);
+    const uint64_t dhaa = atomic_load_explicit(&g_dlheap_alloc_aligned_calls, memory_order_relaxed);
+    const uint64_t s16 = atomic_load_explicit(&g_std_sort_pair16_calls, memory_order_relaxed);
+    const uint64_t mi = atomic_load_explicit(&g_mutex_is_init_calls, memory_order_relaxed);
+    const uint64_t r0 = atomic_load_explicit(&g_ret0_leaf_calls, memory_order_relaxed);
+    const uint64_t np = atomic_load_explicit(&g_nop_leaf_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
            "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
            "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu, "
            "cullVolumeTestSphere=%llu, cullVolumeTestBox=%llu, paramLookupU32=%llu, "
            "paramLookupPtr3=%llu, resNameEq=%llu, resRepoFind=%llu, eventFlag=%llu, "
-           "hashset13=%llu, setTex=%llu, setCB=%llu/%llu/%llu, aabbObb=%llu\n",
+           "hashset13=%llu, setTex=%llu, setCB=%llu/%llu/%llu, aabbObb=%llu, "
+           "dlHeap=%llu/%llu/%llu, sort16=%llu, mutexInit=%llu, ret0=%llu, nop=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
            (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
@@ -3214,7 +3848,9 @@ void runtime_engine_native_report(void) {
            (unsigned long long)plp, (unsigned long long)rne, (unsigned long long)rrf,
            (unsigned long long)efg, (unsigned long long)hs13, (unsigned long long)spt,
            (unsigned long long)spc, (unsigned long long)sdc, (unsigned long long)svc,
-           (unsigned long long)ao);
+           (unsigned long long)ao, (unsigned long long)dha, (unsigned long long)dhf,
+           (unsigned long long)dhaa, (unsigned long long)s16, (unsigned long long)mi,
+           (unsigned long long)r0, (unsigned long long)np);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -3245,7 +3881,7 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[25] = {
+    const struct Entry entries[32] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
@@ -3296,8 +3932,22 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
          (const void *)native_set_vertex_cb, native_set_vertex_cb_rc},
         {ENG_AABB_OBB_INTERSECT_OFFSET, ENG_AABB_OBB_INTERSECT_SIZE,
          (const void *)native_aabb_obb_intersect, native_aabb_obb_intersect_rc},
+        {ENG_DLHEAP_ALLOC_OFFSET, ENG_DLHEAP_ALLOC_SIZE,
+         (const void *)native_dlheap_alloc, native_dlheap_alloc_rc},
+        {ENG_DLHEAP_FREE_OFFSET, ENG_DLHEAP_FREE_SIZE,
+         (const void *)native_dlheap_free, native_dlheap_free_rc},
+        {ENG_DLHEAP_ALLOC_ALIGNED_OFFSET, ENG_DLHEAP_ALLOC_ALIGNED_SIZE,
+         (const void *)native_dlheap_alloc_aligned, native_dlheap_alloc_aligned_rc},
+        {ENG_STD_SORT_PAIR16_OFFSET, ENG_STD_SORT_PAIR16_SIZE,
+         (const void *)native_std_sort_pair16, native_std_sort_pair16_rc},
+        {ENG_MUTEX_IS_INIT_OFFSET, ENG_MUTEX_IS_INIT_SIZE,
+         (const void *)native_mutex_is_init, native_mutex_is_init_rc},
+        {ENG_RET0_LEAF_OFFSET, ENG_RET0_LEAF_SIZE,
+         (const void *)native_ret0_leaf, native_ret0_leaf_rc},
+        {ENG_NOP_LEAF_OFFSET, ENG_NOP_LEAF_SIZE,
+         (const void *)native_nop_leaf, native_nop_leaf_rc},
     };
-    const int n = max_count < 25 ? max_count : 25;
+    const int n = max_count < 32 ? max_count : 32;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

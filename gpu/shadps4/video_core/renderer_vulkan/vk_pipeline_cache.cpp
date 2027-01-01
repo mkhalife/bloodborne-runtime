@@ -629,7 +629,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 dkey.color_export_format = export_fmt;
                 dkey.prim_type = static_cast<u8>(prim);
                 dkey.prim_restart_enable = static_cast<u8>(regs.enable_primitive_restart & 1u);
-                const u64 h = XXH3_64bits(&dkey, sizeof(dkey));
+                const u64 h = HashDirectPipelineKey(dkey);
                 dset_idx = size_t(h) & (direct_pipeline_cache.size() - 1u);
                 use_direct_pipe_cache = true;
                 auto& set = direct_pipeline_cache[dset_idx];

@@ -3,12 +3,13 @@
  *   0x261e1d0 (0x3a9 B,  937 B): adler32       (0 calls, NEON-accelerated 16-byte inner loop)
  *   0x26219d0 (0xad8 B, 2776 B): inflate_fast  (0 calls, exact C + memset/memcpy/memmove RLE)
  *   0x2069820 (0x5ae B, 1454 B): inflate_table (0 calls, pure integer leaf; CODES/LENS/DISTS)
+ *   0x261e670 (0x2e0 B,  736 B): crc32         (0 calls, IEEE 0xedb88320; ARMv8 CRC32 or slice-4)
  *
- * All three functions are pure leaves with zero external calls, zero fs-relative TLS loads, and zero
+ * All four functions are pure leaves with zero external calls, zero fs-relative TLS loads, and zero
  * lock instructions, so raw eboot.elf and post-patch_fs_loads FNV-1a 64-bit hashes are identical.
  * FP contraction is disabled (STDC FP_CONTRACT OFF) for consistency with all native modules.
  *
- * Opt-out env var: BB_NATIVE_ZLIB=0 leaves all three functions to the game's code (default enabled).
+ * Opt-out env var: BB_NATIVE_ZLIB=0 leaves all four functions to the game's code (default enabled).
  *
  * Adapted (altered version) from zlib by Jean-loup Gailly and Mark Adler (zlib license):
  * inflate_fast_core mirrors zlib's inffast.c control flow and adler32 mirrors zlib's mod-65521
@@ -30,6 +31,13 @@
 #define BB_ZLIB_NEON 0
 #endif
 
+#if defined(__ARM_FEATURE_CRC32) && __ARM_FEATURE_CRC32
+#include <arm_acle.h>
+#define BB_ZLIB_HW_CRC32 1
+#else
+#define BB_ZLIB_HW_CRC32 0
+#endif
+
 #pragma STDC FP_CONTRACT OFF
 
 #ifdef BB_HAVE_BBCPU
@@ -42,6 +50,9 @@ enum {
 
     ZLIB_INFLATE_TABLE_OFFSET = 0x2069820u,
     ZLIB_INFLATE_TABLE_SIZE = 0x5aeu, /* 1454 bytes */
+
+    ZLIB_CRC32_OFFSET = 0x261e670u,
+    ZLIB_CRC32_SIZE = 0x2e0u, /* 736 bytes */
 
     ZLIB_LBASE_OFFSET = 0x4737a6eu, /* pre-adjusted by -257 */
     ZLIB_LEXT_OFFSET = 0x4737aaeu,  /* pre-adjusted by -257 */
@@ -63,11 +74,13 @@ enum {
 static const uint64_t ZLIB_ADLER32_FNV1A = 0x009a5297ab00d6deull;
 static const uint64_t ZLIB_INFLATE_FAST_FNV1A = 0x0ea843c2e118ff44ull;
 static const uint64_t ZLIB_INFLATE_TABLE_FNV1A = 0xf89c411667fe6c45ull;
+static const uint64_t ZLIB_CRC32_FNV1A = 0xf8c958d8a4051403ull;
 
 static uint64_t g_zlib_image_base = 0;
 static _Atomic uint64_t g_adler32_calls = 0;
 static _Atomic uint64_t g_inflate_fast_calls = 0;
 static _Atomic uint64_t g_inflate_table_calls = 0;
+static _Atomic uint64_t g_crc32_calls = 0;
 static int g_zlib_enabled = 0;
 
 static uint64_t zlib_fnv1a_64(const uint8_t *data, size_t len) {
@@ -645,6 +658,107 @@ static int32_t inflate_table_core(int32_t type, const uint16_t *lens, uint32_t c
     return 0;
 }
 
+#if !BB_ZLIB_HW_CRC32
+#include <pthread.h>
+static uint32_t g_crc32_tbl[4][256];
+static pthread_once_t g_crc32_tbl_once = PTHREAD_ONCE_INIT;
+
+static void crc32_build_tables(void) {
+    for (uint32_t n = 0; n < 256u; ++n) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        }
+        g_crc32_tbl[0][n] = c;
+    }
+    for (uint32_t n = 0; n < 256u; ++n) {
+        const uint32_t c0 = g_crc32_tbl[0][n];
+        const uint32_t c1 = (c0 >> 8) ^ g_crc32_tbl[0][c0 & 0xffu];
+        const uint32_t c2 = (c1 >> 8) ^ g_crc32_tbl[0][c1 & 0xffu];
+        const uint32_t c3 = (c2 >> 8) ^ g_crc32_tbl[0][c2 & 0xffu];
+        g_crc32_tbl[1][n] = c1;
+        g_crc32_tbl[2][n] = c2;
+        g_crc32_tbl[3][n] = c3;
+    }
+}
+
+static void crc32_init_tables(void) {
+    pthread_once(&g_crc32_tbl_once, crc32_build_tables);
+}
+#endif
+
+/* Exact match to guest zlib::crc32 at 0x261e670 (IEEE 0xedb88320 polynomial).
+ * Note: returns 0 when buf == NULL, and takes 32-bit unsigned length in edx. */
+static uint32_t crc32_core(uint32_t crc, const uint8_t *buf, uint32_t len) {
+    if (buf == NULL) return 0u;
+    uint32_t c = ~crc;
+    if (len == 0u) return ~c;
+#if BB_ZLIB_HW_CRC32
+    while (len > 0u && (((uintptr_t)buf) & 7u) != 0u) {
+        c = __crc32b(c, *buf++);
+        --len;
+    }
+    while (len >= 32u) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        memcpy(&w0, buf + 0, 8);
+        memcpy(&w1, buf + 8, 8);
+        memcpy(&w2, buf + 16, 8);
+        memcpy(&w3, buf + 24, 8);
+        c = __crc32d(c, w0);
+        c = __crc32d(c, w1);
+        c = __crc32d(c, w2);
+        c = __crc32d(c, w3);
+        buf += 32;
+        len -= 32u;
+    }
+    while (len >= 8u) {
+        uint64_t w = 0;
+        memcpy(&w, buf, 8);
+        c = __crc32d(c, w);
+        buf += 8;
+        len -= 8u;
+    }
+    if (len >= 4u) {
+        uint32_t w = 0;
+        memcpy(&w, buf, 4);
+        c = __crc32w(c, w);
+        buf += 4;
+        len -= 4u;
+    }
+    if (len >= 2u) {
+        uint16_t w = 0;
+        memcpy(&w, buf, 2);
+        c = __crc32h(c, w);
+        buf += 2;
+        len -= 2u;
+    }
+    if (len != 0u) {
+        c = __crc32b(c, *buf);
+    }
+#else
+    crc32_init_tables();
+    while (len > 0u && (((uintptr_t)buf) & 3u) != 0u) {
+        c = (c >> 8) ^ g_crc32_tbl[0][(c ^ *buf++) & 0xffu];
+        --len;
+    }
+    while (len >= 4u) {
+        uint32_t w = 0;
+        memcpy(&w, buf, 4);
+        c ^= w;
+        c = g_crc32_tbl[3][c & 0xffu] ^
+            g_crc32_tbl[2][(c >> 8) & 0xffu] ^
+            g_crc32_tbl[1][(c >> 16) & 0xffu] ^
+            g_crc32_tbl[0][(c >> 24) & 0xffu];
+        buf += 4;
+        len -= 4u;
+    }
+    while (len-- > 0u) {
+        c = (c >> 8) ^ g_crc32_tbl[0][(c ^ *buf++) & 0xffu];
+    }
+#endif
+    return ~c;
+}
+
 static ABI uint64_t native_adler32(uint64_t adler, const uint8_t *buf, uint32_t len) {
     atomic_fetch_add_explicit(&g_adler32_calls, 1u, memory_order_relaxed);
     return adler32_core(adler, buf, len);
@@ -690,6 +804,21 @@ static void native_inflate_table_rc(BbCpu *cpu) {
     regs->rip = zlib_pop_ret_rc(regs);
 }
 
+static ABI uint32_t native_crc32(uint32_t crc, const uint8_t *buf, uint32_t len) {
+    atomic_fetch_add_explicit(&g_crc32_calls, 1u, memory_order_relaxed);
+    return crc32_core(crc, buf, len);
+}
+
+static void native_crc32_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_crc32_calls, 1u, memory_order_relaxed);
+    regs->r[0] = (uint64_t)crc32_core((uint32_t)regs->r[7],
+                                      (const uint8_t *)(uintptr_t)regs->r[6],
+                                      (uint32_t)regs->r[2]);
+    regs->rip = zlib_pop_ret_rc(regs);
+}
+
 static int zlib_install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                             uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -719,14 +848,18 @@ void runtime_zlib_native_load(uint64_t image_base) {
     const int t = zlib_install_one(image_base, ZLIB_INFLATE_TABLE_OFFSET, ZLIB_INFLATE_TABLE_SIZE,
                                    ZLIB_INFLATE_TABLE_FNV1A, (const void *)native_inflate_table,
                                    native_inflate_table_rc);
+    const int c = zlib_install_one(image_base, ZLIB_CRC32_OFFSET, ZLIB_CRC32_SIZE,
+                                   ZLIB_CRC32_FNV1A, (const void *)native_crc32,
+                                   native_crc32_rc);
     if (!a) printf("Zlib native: unexpected adler32 (0x261e1d0), left to the game\n");
     if (!f) printf("Zlib native: unexpected inflate_fast (0x26219d0), left to the game\n");
     if (!t) printf("Zlib native: unexpected inflate_table (0x2069820), left to the game\n");
-    if (a || f || t) {
+    if (!c) printf("Zlib native: unexpected crc32 (0x261e670), left to the game\n");
+    if (a || f || t || c) {
         g_zlib_enabled = 1;
-        printf("Zlib native: %d of 3 kernels enabled (adler32=%d, inflate_fast=%d, "
-               "inflate_table=%d)\n",
-               a + f + t, a, f, t);
+        printf("Zlib native: %d of 4 kernels enabled (adler32=%d, inflate_fast=%d, "
+               "inflate_table=%d, crc32=%d)\n",
+               a + f + t + c, a, f, t, c);
     }
 }
 
@@ -735,8 +868,10 @@ void runtime_zlib_native_report(void) {
     const uint64_t a = atomic_load_explicit(&g_adler32_calls, memory_order_relaxed);
     const uint64_t f = atomic_load_explicit(&g_inflate_fast_calls, memory_order_relaxed);
     const uint64_t t = atomic_load_explicit(&g_inflate_table_calls, memory_order_relaxed);
-    printf("Zlib native: adler32=%llu, inflate_fast=%llu, inflate_table=%llu\n",
-           (unsigned long long)a, (unsigned long long)f, (unsigned long long)t);
+    const uint64_t c = atomic_load_explicit(&g_crc32_calls, memory_order_relaxed);
+    printf("Zlib native: adler32=%llu, inflate_fast=%llu, inflate_table=%llu, crc32=%llu\n",
+           (unsigned long long)a, (unsigned long long)f, (unsigned long long)t,
+           (unsigned long long)c);
 }
 
 #ifdef BB_ZLIB_NATIVE_TEST_EXPORTS
@@ -753,15 +888,17 @@ void runtime_zlib_native_get_test_hooks(const void **out_native, BbNativeRc *out
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[3] = {
+    const struct Entry entries[4] = {
         {ZLIB_ADLER32_OFFSET, ZLIB_ADLER32_SIZE,
          (const void *)native_adler32, native_adler32_rc},
         {ZLIB_INFLATE_FAST_OFFSET, ZLIB_INFLATE_FAST_SIZE,
          (const void *)native_inflate_fast, native_inflate_fast_rc},
         {ZLIB_INFLATE_TABLE_OFFSET, ZLIB_INFLATE_TABLE_SIZE,
          (const void *)native_inflate_table, native_inflate_table_rc},
+        {ZLIB_CRC32_OFFSET, ZLIB_CRC32_SIZE,
+         (const void *)native_crc32, native_crc32_rc},
     };
-    const int n = max_count < 3 ? max_count : 3;
+    const int n = max_count < 4 ? max_count : 4;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

@@ -4148,9 +4148,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
         }
     }
+    // Hoist cache generations and redirect/prompt flags once per BindTextures call.
+    u64 registry_gen = 0;
+    u64 scene_gen = 0;
+    u64 state_epoch = 0;
+    bool upscaler_on = false;
+    u64 upscaler_state = 0;
+    bool prompts_active = false;
+    if (set_memo_eligible) {
+        registry_gen = texture_cache.RegistryGeneration();
+        scene_gen = scene_targets->Generation();
+        state_epoch = texture_cache.ImageStateEpoch();
+        upscaler_on = upscaler->Enabled();
+        upscaler_state = upscaler_on ? upscaler->RedirectState() : 0;
+        prompts_active = prompts->Active();
+    }
     if (set_memo_eligible && !prepared) {
-        // Direct-draw pointer-keyed MRU fast path: when consecutive draws share identical
-        // (plan_id, tex_ptrs[0..n]) and live T# words at a valid ImageStateEpoch, bypass
+        // Direct-draw pointer-keyed MRU fast path (4-way per stage): when consecutive draws share
+        // identical (plan_id, tex_ptrs[0..n]) and live T# words at a valid ImageStateEpoch, bypass
         // ImageDescHash and texture_sets lookup entirely.
         const int stage_idx = stage.hw_stage == Shader::HwStage::Vertex     ? 0
                               : stage.hw_stage == Shader::HwStage::Fragment ? 1
@@ -4159,32 +4174,36 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         const u64* mru_ptrs = nullptr;
         u32 mru_count = 0;
         const bool have_mru_ptrs =
-            stage_idx >= 0 && !pipeline_has_storage_images && !prompts->Active() &&
+            stage_idx >= 0 && !pipeline_has_storage_images && !prompts_active &&
             BbRenderBoundary::GetGpuCompactTexPtrs(stage_idx, mru_plan_id, mru_ptrs, mru_count) &&
             mru_count == num_images && mru_plan_id != 0;
         if (have_mru_ptrs) {
-            DirectTexMru& mru = direct_tex_mru[stage_idx];
-            const u64 generation = texture_cache.RegistryGeneration();
-            const u64 scene_generation = scene_targets->Generation();
-            const u64 state_epoch = texture_cache.ImageStateEpoch();
-            const u64 upscaler_state = upscaler->Enabled() ? upscaler->RedirectState() : 0;
-            if (mru.valid && mru.stage == &stage && mru.plan_id == mru_plan_id &&
-                mru.count == num_images && mru.generation == generation &&
-                mru.scene_generation == scene_generation && mru.state_epoch == state_epoch &&
-                mru.upscaler_state == upscaler_state &&
-                (target_id_bloom & mru.id_bloom) == 0 &&
-                std::memcmp(mru.tex_ptrs.data(), mru_ptrs, num_images * sizeof(u64)) == 0) {
-                bool sharps_ok = true;
-                for (u32 i = 0; i < num_images; ++i) {
-                    const u64 ptr = mru_ptrs[i];
-                    if (!ptr ||
-                        std::memcmp(mru.sharp_words[i].data(),
-                                    reinterpret_cast<const void*>(ptr + 0x10u), 32u) != 0) {
-                        sharps_ok = false;
+            auto& ways = direct_tex_mru[stage_idx];
+            for (size_t w = 0; w < DirectTexMruWays; ++w) {
+                DirectTexMru& mru = ways[w];
+                if (mru.valid && mru.stage == &stage && mru.plan_id == mru_plan_id &&
+                    mru.count == num_images && mru.generation == registry_gen &&
+                    mru.scene_generation == scene_gen && mru.state_epoch == state_epoch &&
+                    mru.upscaler_state == upscaler_state &&
+                    (target_id_bloom & mru.id_bloom) == 0 &&
+                    std::memcmp(mru.tex_ptrs.data(), mru_ptrs, num_images * sizeof(u64)) == 0) {
+                    bool sharps_ok = true;
+                    for (u32 i = 0; i < num_images; ++i) {
+                        const u64 ptr = mru_ptrs[i];
+                        if (!ptr ||
+                            std::memcmp(mru.sharp_words[i].data(),
+                                        reinterpret_cast<const void*>(ptr + 0x10u), 32u) != 0) {
+                            sharps_ok = false;
+                            break;
+                        }
+                    }
+                    if (!sharps_ok) {
+                        mru.valid = false;
                         break;
                     }
-                }
-                if (sharps_ok) {
+                    if (direct_tex_mru_next[stage_idx] == u8(w)) {
+                        direct_tex_mru_next[stage_idx] = u8((w + 1u) & (DirectTexMruWays - 1u));
+                    }
                     ++texture_set_hits;
                     runtime.BeforeImageAccess();
                     const u64 current_tick = device.CurrentTick();
@@ -4229,11 +4248,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     if (set_memo_eligible && sharps &&
-        BindTexturesFromSet(stage, sharps, hashes, first_image_idx, barrier, set_slot)) {
+        BindTexturesFromSet(stage, sharps, hashes, first_image_idx, barrier, set_slot,
+                            registry_gen, scene_gen, state_epoch, upscaler_on, upscaler_state,
+                            prompts_active)) {
         // Populate direct-draw pointer MRU if this set hit was all-sampled-ready without nulls.
-        if (!prepared && !pipeline_has_storage_images && !prompts->Active() && last_texture_set &&
-            last_texture_set->all_sampled_ready && !last_texture_set->has_null_entries &&
-            (target_id_bloom & last_texture_set->id_bloom) == 0) {
+        TextureSet* const hit_set = last_texture_sets[0];
+        if (!prepared && !pipeline_has_storage_images && !prompts_active && hit_set &&
+            hit_set->all_sampled_ready && !hit_set->has_null_entries &&
+            (target_id_bloom & hit_set->id_bloom) == 0) {
             const int stage_idx = stage.hw_stage == Shader::HwStage::Vertex     ? 0
                                   : stage.hw_stage == Shader::HwStage::Fragment ? 1
                                                                                 : -1;
@@ -4252,25 +4274,46 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     }
                 }
                 if (ptrs_ok) {
-                    DirectTexMru& mru = direct_tex_mru[stage_idx];
-                    const size_t set_idx =
-                        static_cast<size_t>(last_texture_set - texture_sets.data());
+                    auto& ways = direct_tex_mru[stage_idx];
+                    size_t victim = direct_tex_mru_next[stage_idx] & (DirectTexMruWays - 1u);
+                    bool found_slot = false;
+                    for (size_t w = 0; w < DirectTexMruWays; ++w) {
+                        if (ways[w].valid && ways[w].stage == &stage &&
+                            ways[w].plan_id == mru_plan_id && ways[w].count == num_images &&
+                            std::memcmp(ways[w].tex_ptrs.data(), mru_ptrs,
+                                        num_images * sizeof(u64)) == 0) {
+                            victim = w;
+                            found_slot = true;
+                            break;
+                        }
+                    }
+                    if (!found_slot) {
+                        for (size_t w = 0; w < DirectTexMruWays; ++w) {
+                            if (!ways[w].valid) {
+                                victim = w;
+                                break;
+                            }
+                        }
+                    }
+                    direct_tex_mru_next[stage_idx] = u8((victim + 1u) & (DirectTexMruWays - 1u));
+                    DirectTexMru& mru = ways[victim];
+                    const size_t set_idx = static_cast<size_t>(hit_set - texture_sets.data());
                     const auto& entries = texture_set_entries[set_idx];
                     mru.stage = &stage;
                     mru.plan_id = mru_plan_id;
-                    mru.generation = last_texture_set->generation;
-                    mru.scene_generation = last_texture_set->scene_generation;
-                    mru.state_epoch = last_texture_set->validated_epoch;
-                    mru.upscaler_state = last_texture_set->validated_upscaler_state;
-                    mru.id_bloom = last_texture_set->id_bloom;
-                    mru.last_marked_tick = last_texture_set->last_marked_tick;
+                    mru.generation = hit_set->generation;
+                    mru.scene_generation = hit_set->scene_generation;
+                    mru.state_epoch = hit_set->validated_epoch;
+                    mru.upscaler_state = hit_set->validated_upscaler_state;
+                    mru.id_bloom = hit_set->id_bloom;
+                    mru.last_marked_tick = hit_set->last_marked_tick;
                     mru.count = num_images;
                     std::memcpy(mru.tex_ptrs.data(), mru_ptrs, num_images * sizeof(u64));
                     for (u32 i = 0; i < num_images; ++i) {
                         std::memcpy(mru.sharp_words[i].data(),
                                     reinterpret_cast<const void*>(mru_ptrs[i] + 0x10u), 32u);
                         mru.ids[i] = entries[i].id;
-                        mru.fast_bindings[i] = last_texture_set->fast_bindings[i];
+                        mru.fast_bindings[i] = hit_set->fast_bindings[i];
                     }
                     mru.valid = true;
                 }
@@ -4709,19 +4752,26 @@ inline u64 HashTextureSetKey(const u64* hashes, u32 count, const Shader::Info* s
 
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Image* sharps,
                                      const u64* hashes, u32 first_image_idx, bool& barrier,
-                                     TextureSet*& slot) {
+                                     TextureSet*& slot, u64 generation, u64 scene_generation,
+                                     u64 state_epoch, bool upscaler_on, u64 upscaler_state,
+                                     bool prompts_active) {
     // Caller (BindTextures) checks TextureSetMemo enabled, !FrameCapture::Active(),
     // 1 <= count <= TextureSet::MaxImages, !is_written, and mip_fallback_mode == None.
     const u32 count = static_cast<u32>(stage.images.size());
     ASSERT(sharps && hashes && count > 0 && count <= TextureSet::MaxImages);
-    const u64 generation = texture_cache.RegistryGeneration();
-    const u64 scene_generation = scene_targets->Generation();
     const size_t hash_bytes = count * sizeof(u64);
-    TextureSet* set_ptr = last_texture_set;
-    bool match = set_ptr && set_ptr->key != 0 && set_ptr->stage == &stage &&
-                 set_ptr->count == count && set_ptr->generation == generation &&
-                 set_ptr->scene_generation == scene_generation &&
-                 std::memcmp(set_ptr->hashes.data(), hashes, hash_bytes) == 0;
+    TextureSet* set_ptr = nullptr;
+    bool match = false;
+    for (int w = 0; w < 2; ++w) {
+        TextureSet* cand = last_texture_sets[w];
+        if (cand && cand->key != 0 && cand->stage == &stage && cand->count == count &&
+            cand->generation == generation && cand->scene_generation == scene_generation &&
+            std::memcmp(cand->hashes.data(), hashes, hash_bytes) == 0) {
+            set_ptr = cand;
+            match = true;
+            break;
+        }
+    }
     if (!match) {
         const u64 key = HashTextureSetKey(hashes, count, &stage);
         constexpr std::size_t kTextureSetSlots = std::tuple_size_v<decltype(texture_sets)>;
@@ -4754,14 +4804,13 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     const size_t set_idx = static_cast<size_t>(&set - texture_sets.data());
     const auto& entries = texture_set_entries[set_idx];
     slot = &set;
-    const bool prompts_active = prompts->Active();
-    const bool upscaler_on = upscaler->Enabled();
-    const u64 state_epoch = texture_cache.ImageStateEpoch();
-    const u64 upscaler_state = upscaler_on ? upscaler->RedirectState() : 0;
     if (set.validated_epoch == state_epoch && set.all_sampled_ready &&
         set.validated_upscaler_state == upscaler_state && !prompts_active) {
         ++texture_set_hits;
-        last_texture_set = &set;
+        if (last_texture_sets[0] != &set) {
+            last_texture_sets[1] = last_texture_sets[0];
+            last_texture_sets[0] = &set;
+        }
         slot = nullptr;
         runtime.BeforeImageAccess();
         if (!pipeline_has_storage_images && (target_id_bloom & set.id_bloom) == 0 &&
@@ -4833,7 +4882,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
         resolved_images[i] = &image;
     }
     ++texture_set_hits;
-    last_texture_set = &set;
+    if (last_texture_sets[0] != &set) {
+        last_texture_sets[1] = last_texture_sets[0];
+        last_texture_sets[0] = &set;
+    }
     slot = nullptr;
     runtime.BeforeImageAccess();
     bool any_transited = false;

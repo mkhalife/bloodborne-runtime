@@ -428,7 +428,7 @@ private:
     std::array<TextureSet, TextureSetSlots> texture_sets{};
     std::array<std::array<TextureSetEntry, TextureSet::MaxImages>, TextureSetSlots>
         texture_set_entries{};
-    TextureSet* last_texture_set = nullptr;
+    std::array<TextureSet*, 2> last_texture_sets{};
     /// bbport: direct-draw pointer-keyed MRU fast path in BindTextures (consecutive draws sharing
     /// identical (plan_id, tex_ptrs[0..n]) and live T# words at valid ImageStateEpoch).
     struct DirectTexMru {
@@ -447,7 +447,9 @@ private:
         std::array<VideoCore::ImageId, TextureSet::MaxImages> ids{};
         std::array<VideoCore::Backend::ImageBinding, TextureSet::MaxImages> fast_bindings{};
     };
-    std::array<DirectTexMru, 2> direct_tex_mru{};
+    static constexpr size_t DirectTexMruWays = 4;
+    std::array<std::array<DirectTexMru, DirectTexMruWays>, 2> direct_tex_mru{};
+    std::array<u8, 2> direct_tex_mru_next{};
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
     u64 target_id_bloom = 0;
     u64 texture_set_hits = 0, texture_set_misses = 0;
@@ -455,7 +457,9 @@ private:
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Image* sharps,
                              const u64* hashes, u32 first_image_idx, bool& barrier,
-                             TextureSet*& slot);
+                             TextureSet*& slot, u64 generation, u64 scene_generation,
+                             u64 state_epoch, bool upscaler_on, u64 upscaler_state,
+                             bool prompts_active);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,

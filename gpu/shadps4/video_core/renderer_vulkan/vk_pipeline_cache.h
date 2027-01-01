@@ -296,6 +296,20 @@ private:
             return std::memcmp(this, &other, sizeof(*this)) == 0;
         }
     };
+    static_assert(sizeof(DirectPipelineKey) % sizeof(u64) == 0,
+                  "DirectPipelineKey size must be a multiple of 8 bytes");
+    static inline u64 HashDirectPipelineKey(const DirectPipelineKey& key) noexcept {
+        constexpr size_t kWords = sizeof(DirectPipelineKey) / sizeof(u64);
+        u64 words[kWords];
+        std::memcpy(words, &key, sizeof(words));
+        u64 h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < kWords; ++i) {
+            h ^= words[i];
+            h *= 0x100000001b3ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
     struct DirectPipelineCacheEntry {
         DirectPipelineKey key{};
         const GraphicsPipeline* pipeline = nullptr;

@@ -67,6 +67,8 @@ constexpr uint64_t OFF_INFLATE_FAST = 0x26219d0u;
 constexpr size_t SZ_INFLATE_FAST = 2776u;
 constexpr uint64_t OFF_INFLATE_TABLE = 0x2069820u;
 constexpr size_t SZ_INFLATE_TABLE = 1454u;
+constexpr uint64_t OFF_CRC32 = 0x261e670u;
+constexpr size_t SZ_CRC32 = 736u;
 constexpr uint64_t OFF_LBASE = 0x4737a6eu;
 constexpr uint64_t OFF_LEXT = 0x4737aaeu;
 constexpr uint64_t OFF_DBASE = 0x4737cf0u;
@@ -76,6 +78,7 @@ constexpr uint32_t ZLIB_BASE = 65521u;
 using AdlerFn = uint64_t (*)(uint64_t, const uint8_t *, uint32_t);
 using InflateFastFn = void (*)(void *, uint32_t);
 using InflateTableFn = int32_t (*)(int32_t, const uint16_t *, uint32_t, uint8_t **, uint32_t *, uint16_t *);
+using Crc32Fn = uint32_t (*)(uint32_t, const uint8_t *, uint32_t);
 
 uint64_t ref_adler32(uint64_t adler, const uint8_t *buf, uint32_t len) {
     uint64_t s1 = adler & 0xffffu;
@@ -518,6 +521,7 @@ void test_live_eboot_hashes() {
         if (p_type == 1) {
             std::memcpy(&seg_off, &ph[8], 8);
             std::memcpy(&seg_vaddr, &ph[16], 8);
+            std::memcpy(&seg_filesz, &ph[32], 8);
             break;
         }
     }
@@ -532,6 +536,8 @@ void test_live_eboot_hashes() {
     f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE_FAST), SZ_INFLATE_FAST);
     f.seekg(static_cast<std::streamoff>(seg_off + (OFF_INFLATE_TABLE - seg_vaddr)));
     f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE_TABLE), SZ_INFLATE_TABLE);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_CRC32 - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(image.data() + OFF_CRC32), SZ_CRC32);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -541,10 +547,10 @@ void test_live_eboot_hashes() {
     runtime_zlib_native_load(base);
     assert(g_hooks.empty());
 
-    // Default enabled check: unsetenv installs all three.
+    // Default enabled check: unsetenv installs all four.
     unsetenv("BB_NATIVE_ZLIB");
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 3);
+    assert(g_hooks.size() == 4);
     assert(g_hooks[base + OFF_ADLER32].native_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].rc_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].excl_size == SZ_ADLER32);
@@ -554,26 +560,37 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_INFLATE_TABLE].native_fn != nullptr);
     assert(g_hooks[base + OFF_INFLATE_TABLE].rc_fn != nullptr);
     assert(g_hooks[base + OFF_INFLATE_TABLE].excl_size == SZ_INFLATE_TABLE);
+    assert(g_hooks[base + OFF_CRC32].native_fn != nullptr);
+    assert(g_hooks[base + OFF_CRC32].rc_fn != nullptr);
+    assert(g_hooks[base + OFF_CRC32].excl_size == SZ_CRC32);
 
     // Hash mismatch check: flipping 1 byte skips that function only.
     g_hooks.clear();
     image[OFF_ADLER32 + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 2);
+    assert(g_hooks.size() == 3);
     assert(g_hooks.count(base + OFF_ADLER32) == 0);
     assert(g_hooks.count(base + OFF_INFLATE_FAST) == 1);
     assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 1);
+    assert(g_hooks.count(base + OFF_CRC32) == 1);
     image[OFF_ADLER32 + 5] ^= 0xffu;
 
     g_hooks.clear();
     image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 2);
+    assert(g_hooks.size() == 3);
     assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 0);
     image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
 
+    g_hooks.clear();
+    image[OFF_CRC32 + 5] ^= 0xffu;
+    runtime_zlib_native_load(base);
+    assert(g_hooks.size() == 3);
+    assert(g_hooks.count(base + OFF_CRC32) == 0);
+    image[OFF_CRC32 + 5] ^= 0xffu;
+
     runtime_zlib_native_set_test_base(0);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 3/3 kernels)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 4/4 kernels)\n", found);
 }
 
 void test_adler32(AdlerFn abi_fn, BbNativeRc rc_fn) {
@@ -944,25 +961,93 @@ void test_inflate_table(InflateTableFn abi_fn, BbNativeRc rc_fn) {
     std::puts("PASS inflate_table (0x2069820: zero/CODES/LENS/DISTS/subtable/*bits<=10/ENOUGH_LENS)");
 }
 
+uint32_t ref_crc32(uint32_t crc, const uint8_t *buf, uint32_t len) {
+    if (buf == nullptr) return 0u;
+    uint32_t c = ~crc;
+    for (uint32_t i = 0; i < len; ++i) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        }
+    }
+    return ~c;
+}
+
+void test_crc32(Crc32Fn abi_fn, BbNativeRc rc_fn) {
+    auto call_rc = [&](uint32_t crc, const uint8_t *buf, uint32_t len) -> uint32_t {
+        uint64_t stk[2] = {0x261e67000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = static_cast<uint64_t>(crc);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(buf);
+        cpu.regs.r[2] = static_cast<uint64_t>(len);
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x261e67000011ull);
+        return static_cast<uint32_t>(cpu.regs.r[0]);
+    };
+
+    // NULL buf must return 0 (even when initial crc != 0).
+    assert(abi_fn(0u, nullptr, 0u) == 0u);
+    assert(abi_fn(0x12345678u, nullptr, 100u) == 0u);
+    assert(call_rc(0xdeadbeefu, nullptr, 7u) == 0u);
+
+    // IEEE 802.3 standard check value: crc32("123456789") == 0xcbf43926
+    const uint8_t check_vec[] = "123456789";
+    assert(abi_fn(0u, check_vec, 9u) == 0xcbf43926u);
+    assert(call_rc(0u, check_vec, 9u) == 0xcbf43926u);
+    // Empty buffer with non-zero seed returns seed.
+    assert(abi_fn(0xabcdef01u, check_vec, 0u) == 0xabcdef01u);
+    assert(call_rc(0xabcdef01u, check_vec, 0u) == 0xabcdef01u);
+
+    // Unaligned heads/tails across lengths 0..130 and offsets 0..15.
+    std::mt19937 rng(0xc0320001u);
+    std::vector<uint8_t> buf(8192);
+    for (auto &b : buf) b = static_cast<uint8_t>(rng() & 0xffu);
+    for (uint32_t off = 0; off < 16u; ++off) {
+        for (uint32_t len = 0; len <= 130u; ++len) {
+            const uint32_t seed = rng();
+            const uint32_t ref = ref_crc32(seed, buf.data() + off, len);
+            assert(abi_fn(seed, buf.data() + off, len) == ref);
+            assert(call_rc(seed, buf.data() + off, len) == ref);
+        }
+    }
+    // Large buffer + chained incremental check.
+    const uint32_t full = ref_crc32(0u, buf.data(), static_cast<uint32_t>(buf.size()));
+    assert(abi_fn(0u, buf.data(), static_cast<uint32_t>(buf.size())) == full);
+    assert(call_rc(0u, buf.data(), static_cast<uint32_t>(buf.size())) == full);
+    uint32_t chain = 0u;
+    size_t pos = 0;
+    while (pos < buf.size()) {
+        size_t chunk = (rng() % 257u) + 1u;
+        if (pos + chunk > buf.size()) chunk = buf.size() - pos;
+        chain = abi_fn(chain, buf.data() + pos, static_cast<uint32_t>(chunk));
+        pos += chunk;
+    }
+    assert(chain == full);
+    std::puts("PASS crc32 (0x261e670: IEEE 0xedb88320, NULL->0, unaligned 0..15 x 0..130, chained)");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[3]{};
-    BbNativeRc rc_fns[3]{};
-    uint64_t offsets[3]{};
-    size_t sizes[3]{};
+    const void *native_fns[4]{};
+    BbNativeRc rc_fns[4]{};
+    uint64_t offsets[4]{};
+    size_t sizes[4]{};
     int count = 0;
-    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 3, &count);
-    assert(count == 3);
+    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 4, &count);
+    assert(count == 4);
     assert(offsets[0] == OFF_ADLER32 && sizes[0] == SZ_ADLER32);
     assert(offsets[1] == OFF_INFLATE_FAST && sizes[1] == SZ_INFLATE_FAST);
     assert(offsets[2] == OFF_INFLATE_TABLE && sizes[2] == SZ_INFLATE_TABLE);
+    assert(offsets[3] == OFF_CRC32 && sizes[3] == SZ_CRC32);
 
     test_adler32(reinterpret_cast<AdlerFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_inflate_fast(reinterpret_cast<InflateFastFn>(const_cast<void *>(native_fns[1])), rc_fns[1]);
     test_inflate_table(reinterpret_cast<InflateTableFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
+    test_crc32(reinterpret_cast<Crc32Fn>(const_cast<void *>(native_fns[3])), rc_fns[3]);
     runtime_zlib_native_report();
     return 0;
 }

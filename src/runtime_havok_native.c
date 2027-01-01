@@ -29,8 +29,9 @@
  *   0x2b840e0 (0x223 B,  547 B): hk1AxisSweep::collide (two-list SAP, pure integer)
  *   0x24c7fe0 (0x047 B,   71 B): hk::PointerMap::find (Fibonacci linear-probe hash)
  *   0x0448e80 (0x162 B,  354 B): hk::Quaternion::setAxisAngle (exact minimax polynomial, NEON)
+ *   0x06c49b0 (0x059 B,   89 B): hkaPose::resetToPose (bulk hkQsTransform copy + bone flags)
  *
- * All twenty-nine are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
+ * All thirty are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
  * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
  * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
  * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
@@ -181,6 +182,9 @@ enum {
     STR_UPDATE_NORMALS_BEGIN = 0x47b31e4u,
     STR_UPDATE_NORMALS_END = 0x47b317fu,
 
+    POSE_RESET_TO_POSE_OFFSET = 0x06c49b0u,
+    POSE_RESET_TO_POSE_SIZE = 0x059u, /* 89 bytes */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). Kept local so src/ does not
      * require Zydis headers. */
     BBCPU_OFF_V0_F0 = 0x90u,
@@ -231,6 +235,7 @@ static const uint64_t AXIS_SWEEP_SELF_FNV1A = 0xf334e2154b6fa58bull;
 static const uint64_t AXIS_SWEEP_TWO_FNV1A = 0x88afab97af34421aull;
 static const uint64_t POINTER_MAP_FIND_FNV1A = 0xc7a57151f3d08329ull;
 static const uint64_t QUAT_SET_AXIS_ANGLE_FNV1A = 0x4c5e6a7cfa9a8d5dull;
+static const uint64_t POSE_RESET_TO_POSE_FNV1A = 0xef21abe431a9fd3cull;
 
 static uint64_t g_image_base = 0;
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
@@ -3166,6 +3171,42 @@ static void native_quat_set_axis_angle_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+/* Exact match to hkaPose::resetToPose at 0x06c49b0.
+ * Layout: pose+0x00 -> skeleton (skeleton+0x30 = int32 numBones),
+ *         pose+0x08 -> localPose.m_data (hkQsTransform[numBones], 48B each),
+ *         pose+0x28 -> boneFlags.m_data (uint32[numBones]),
+ *         pose+0x38 -> uint16 flags (set to 0x0100).
+ *         src (rsi) -> const hkArray<hkQsTransform>* (src+0x00 = m_data). */
+static void pose_reset_to_pose_core(uint8_t *pose, const uint8_t *src_arr) {
+    const uint8_t *skeleton = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+    const int32_t num_bones = load_i32(skeleton + 0x30u);
+    if (num_bones > 0) {
+        const uint8_t *src = (const uint8_t *)(uintptr_t)load_u64(src_arr + 0x00u);
+        uint8_t *dst = (uint8_t *)(uintptr_t)load_u64(pose + 0x08u);
+        const size_t bytes = (size_t)num_bones * 48u;
+        if (dst != src) {
+            memmove(dst, src, bytes);
+        }
+        uint32_t *bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+        for (int32_t i = 0; i < num_bones; ++i) {
+            bone_flags[i] = 2u;
+        }
+    }
+    store_u16(pose + 0x38u, 0x0100u);
+}
+
+static ABI void native_pose_reset_to_pose(void *pose, const void *src_arr) {
+    pose_reset_to_pose_core((uint8_t *)pose, (const uint8_t *)src_arr);
+}
+
+static void native_pose_reset_to_pose_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    pose_reset_to_pose_core((uint8_t *)(uintptr_t)regs->r[7],
+                            (const uint8_t *)(uintptr_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -3314,6 +3355,10 @@ void runtime_havok_native_load(uint64_t image_base) {
                                 QUAT_SET_AXIS_ANGLE_FNV1A, QUAT_SET_AXIS_ANGLE_FNV1A,
                                 (const void *)native_quat_set_axis_angle,
                                 native_quat_set_axis_angle_rc);
+    const int rtp = install_one(image_base, POSE_RESET_TO_POSE_OFFSET, POSE_RESET_TO_POSE_SIZE,
+                                POSE_RESET_TO_POSE_FNV1A, POSE_RESET_TO_POSE_FNV1A,
+                                (const void *)native_pose_reset_to_pose,
+                                native_pose_reset_to_pose_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -3343,19 +3388,20 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!ast) printf("Havok native: unexpected axisSweepTwo (0x2b840e0), left to the game\n");
     if (!pmf) printf("Havok native: unexpected pointerMapFind (0x24c7fe0), left to the game\n");
     if (!qaa) printf("Havok native: unexpected quatSetAxisAngle (0x448e80), left to the game\n");
+    if (!rtp) printf("Havok native: unexpected poseResetToPose (0x6c49b0), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
                       rq + m3 + m4 + oc + ic + ti + ssl + mc + sm +
-                      am + amm + ass + ast + pmf + qaa;
+                      am + amm + ass + ast + pmf + qaa + rtp;
     if (total > 0) {
-        printf("Havok native: %d of 29 kernels enabled "
+        printf("Havok native: %d of 30 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
                "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d, "
                "stretchLinks=%d, memClear16=%d, strMapGet=%d, aabbMid=%d, aabbMinMax=%d, "
-               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d)\n",
+               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
-               rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa);
+               rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa, rtp);
     }
 }
 
@@ -3364,7 +3410,7 @@ void runtime_havok_native_set_test_solver_max_dist(const float *ptr) {
     g_test_solver_max_dist_ptr = ptr;
 }
 
-/* Test-only accessors for the 24 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the 25 kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -3374,7 +3420,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[24] = {
+    const struct Entry entries[25] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -3423,8 +3469,10 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_pointer_map_find, native_pointer_map_find_rc},
         {QUAT_SET_AXIS_ANGLE_OFFSET, QUAT_SET_AXIS_ANGLE_SIZE,
          (const void *)native_quat_set_axis_angle, native_quat_set_axis_angle_rc},
+        {POSE_RESET_TO_POSE_OFFSET, POSE_RESET_TO_POSE_SIZE,
+         (const void *)native_pose_reset_to_pose, native_pose_reset_to_pose_rc},
     };
-    const int n = max_count < 24 ? max_count : 24;
+    const int n = max_count < 25 ? max_count : 25;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

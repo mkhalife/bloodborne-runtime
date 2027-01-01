@@ -283,6 +283,7 @@ struct Owned {
     bool pass_custom_dims{};                     ///< renderTargetWidth/Height/SampleCount set
     bool pass_custom_layers{};                   ///< renderTargetArrayLength set
     bool pass_opened{};                          ///< an encoder of this pass was created
+    bool pass_reopen_ready{};                    ///< o.pass can be reused directly on reopen
     bool pass_clears{};                          ///< pass_first clears something
     bool defer_active{};                         ///< fast flag: active DeferPass in mtl_recorder
     bool defer_entry_present{};                  ///< fast flag: entry exists in g_defer_map

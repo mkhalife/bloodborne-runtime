@@ -102,6 +102,17 @@ constexpr u64 DispatchOffset = 0x21695c0, DispatchSize = 0x71;
 constexpr u64 DispatchFnv1a = 0xbe8671e6681c89ecull;
 constexpr u64 DispatchIndirectOffset = 0x2169640, DispatchIndirectSize = 0x73;
 constexpr u64 DispatchIndirectFnv1a = 0x8de8d0b99608e774ull;
+// Inline compute dispatch wrappers (verified from eboot.elf):
+//   0x21a2270 (size 0xa1): zeros self+0x1670 (0xb8 B), sets +0x1680=0xe, +0x1688=0x8,
+//                          ctx=*(self+0x8), state=ctx+0xb730, dispatches direct.
+//   0x21a2320 (size 0xa4): same wrapper preamble, dispatches indirect via args_buf+0x20.
+constexpr u64 DispatchInlineOffset = 0x21a2270, DispatchInlineSize = 0xa1;
+constexpr u64 DispatchInlineFnv1a = 0x18bcffccde346396ull;
+constexpr u64 DispatchIndirectInlineOffset = 0x21a2320, DispatchIndirectInlineSize = 0xa4;
+constexpr u64 DispatchIndirectInlineFnv1a = 0x78b370e996ce9c7cull;
+constexpr u64 SelfCtxPtr = 0x8, SelfScratchOff = 0x1670, SelfScratchSize = 0xb8,
+              SelfField1680 = 0x1680, SelfField1688 = 0x1688,
+              CtxInlineComputeState = 0xb730;
 constexpr u64 method_fnv1a[Methods] = {
     0xcb0cda7499e9f599ull, // draw
     0x1c1cd72b088f0498ull, // drawIndexed
@@ -119,7 +130,9 @@ constexpr u64 GnmSetIndexOffset = 0x1074040, GnmSetNumInstances = 0x1075370,
 constexpr u64 GnmDrawIndexAuto = 0x10741b0, GnmDrawIndexOffset = 0x1074420;
 constexpr u64 GnmDrawIndirect = 0x10744d0, GnmDrawIndexIndirect = 0x10746f0;
 constexpr u64 GnmDispatch = 0x1074c50, GnmDispatchIndirect = 0x1074de0;
-// Guest context/state sub-object offsets verified from draw*/OM::apply/Rast::apply/IA::apply:
+// Guest context/state sub-object offsets verified from draw*/dispatch*/GnmCtxFlush/OM::apply/Rast::apply/IA::apply:
+// Note: CtxFlushPtr (0xb4b8) and CtxRollover (0xb4d8) are relative to cmdbuf (ctx + CtxCmdbuf = ctx + 0x10),
+// verified in GnmCtxFlush (0x26af700: 0x10(%r13)=CommandPointer, 0xb4b8(%r13)=flush_ptr, 0xb4d8(%r13)=rollover).
 constexpr u64 CtxCmdbuf = 0x10, CtxBinder = 0x50, CtxBarrier = 0xb478, CtxFlushPtr = 0xb4b8,
               CtxRollover = 0xb4d8, CtxIaState = 0xb518, CtxRastState = 0xb528, CtxOmState = 0xb558;
 constexpr u64 StateMultiVpPtr = 0x1970;
@@ -4548,8 +4561,8 @@ inline bool TryEmitDirectDraw(DirectTls& tls, u64 ctx, u64 state, Method method,
         Read<u64>(binder + 0x10u) != 0) {
         BbGuest::CallAbi<void>(image_base + BinderAfterDraw, binder, ctx);
     }
-    WriteU64(ctx + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
-    if (Read<u64>(ctx + CtxRollover) != 0) {
+    WriteU64(cmdbuf + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
+    if (Read<u64>(cmdbuf + CtxRollover) != 0) {
         BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
     }
     tls.shadow.NoteCmdbuf(Read<u64>(cmdbuf + CommandBegin), Read<u64>(cmdbuf + CommandPointer));
@@ -4938,7 +4951,9 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
         SyncCaptureTable();
         const CompiledPlan* cs_cp =
             tls.capture_table ? tls.capture_table->Find(cs_code) : nullptr;
-        if (!cs_cp || !cs_cp->safe_for_direct) {
+        // Require safe_to_bypass (implies has_walker) so register-only compute shaders never
+        // risk reading stale cs_program->user_data[0..15] on direct dispatch.
+        if (!cs_cp || !cs_cp->safe_to_bypass || !cs_cp->safe_for_direct) {
             return false;
         }
         const u64 cs_prog_key = ComputeCsProgKey(cs_code);
@@ -5011,9 +5026,9 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
         tls.cs_shadow.Commit(Read<u64>(cmdbuf + CommandPointer), cs_code, cs_prog_key);
 
         const u64 binder = ctx + CtxBinder;
-        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx);
-        WriteU64(ctx + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
-        if (Read<u64>(ctx + CtxRollover) != 0) {
+        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx, state);
+        WriteU64(cmdbuf + CtxFlushPtr, Read<u64>(cmdbuf + CommandPointer));
+        if (Read<u64>(cmdbuf + CtxRollover) != 0) {
             BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
         }
         direct_mode_tally.guest_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -5034,6 +5049,9 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
         const u64 cs_code = shader ? Read<u64>(shader + ShaderCode) : 0;
         const u64 cs_prog_key = ComputeCsProgKey(cs_code);
 
+        if (Read<u64>(cmdbuf + CtxRollover) != 0) {
+            BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
+        }
         BbGuest::CallAbi<void>(image_base + BinderBeforeDispatch, binder, ctx, state);
         if (is_indirect) {
             BbGuest::CallAbi<void>(image_base + GnmSetBaseIndirectArgs, cmdbuf,
@@ -5042,7 +5060,7 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
         } else {
             BbGuest::CallAbi<void>(image_base + GnmDispatch, cmdbuf, dim_x, dim_y, dim_z);
         }
-        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx);
+        BbGuest::CallAbi<void>(image_base + BinderAfterDispatch, binder, ctx, state);
         BbGuest::CallAbi<void>(image_base + GnmCtxFlush, cmdbuf);
 
         if (cs_code && cs_prog_key) {
@@ -5078,6 +5096,40 @@ void NativeDrawIndexedIndirectRc(BbCpu* cpu) {
         NativeDispatchIndirect(r->r[7], r->r[6], r->r[2], u32(r->r[1]));
         r->rip = ret;
     }
+
+    void __attribute__((sysv_abi)) NativeDispatchInline(u64 self, u32 dim_x, u32 dim_y,
+                                                         u32 dim_z) {
+        std::memset(reinterpret_cast<void*>(self + SelfScratchOff), 0, SelfScratchSize);
+        WriteU64(self + SelfField1680, 0xeull);
+        WriteU64(self + SelfField1688, 0x8ull);
+        const u64 ctx = Read<u64>(self + SelfCtxPtr);
+        const u64 state = ctx + CtxInlineComputeState;
+        HandleDirectDispatchMethod(ctx, state, false, dim_x, dim_y, dim_z, 0u, 0u);
+    }
+    void NativeDispatchInlineRc(BbCpu* cpu) {
+        BbGuestRegs* r = bbcpu_rc_regs(cpu);
+        bbcpu_note_native_call();
+        const u64 ret = PopRetRc(r);
+        NativeDispatchInline(r->r[7], u32(r->r[6]), u32(r->r[2]), u32(r->r[1]));
+        r->rip = ret;
+    }
+
+    void __attribute__((sysv_abi)) NativeDispatchIndirectInline(u64 self, u64 args_buf,
+                                                                 u32 data_offset) {
+        std::memset(reinterpret_cast<void*>(self + SelfScratchOff), 0, SelfScratchSize);
+        WriteU64(self + SelfField1680, 0xeull);
+        WriteU64(self + SelfField1688, 0x8ull);
+        const u64 ctx = Read<u64>(self + SelfCtxPtr);
+        const u64 state = ctx + CtxInlineComputeState;
+        HandleDirectDispatchMethod(ctx, state, true, 0u, 0u, 0u, args_buf, data_offset);
+    }
+    void NativeDispatchIndirectInlineRc(BbCpu* cpu) {
+        BbGuestRegs* r = bbcpu_rc_regs(cpu);
+        bbcpu_note_native_call();
+        const u64 ret = PopRetRc(r);
+        NativeDispatchIndirectInline(r->r[7], r->r[6], u32(r->r[2]));
+        r->rip = ret;
+    }
 } // namespace
 
 DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
@@ -5089,7 +5141,9 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
         direct_gpu_last_published = key;
         direct_gpu_consumed_key.store(key, std::memory_order_release);
     }
-    DirectDrawState rec{};
+    // Header bytes up to vb_table are unconditionally filled by CopyDirectDrawStateSelective on
+    // Read() == true; vb_table is bounded by MaxDirectVbDescs below; flat is unused here.
+    DirectDrawState rec;
     if (!direct_draw_ring.Read(key, rec, &gpu_compact)) {
         gpu_has_record = false;
         gpu_has_compact = false;
@@ -5103,7 +5157,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
     }
     const u32 dirty = rec.dirty;
     if (dirty & BbRenderBoundaryCore::DirectDirty::Prog) {
-        DirectProgSnapshot ps{};
+        DirectProgSnapshot ps;
         if (!direct_prog_cache.Load(rec.prog_key, ps)) {
             direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
@@ -5159,6 +5213,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
             }
         }
         if ((rec.flags & DirectDrawFlagHasVbTable) && rec.vb_table_reg <= 14u &&
+            rec.vb_table_count <= MaxDirectVbDescs &&
             u32(rec.vb_table_start) + u32(rec.vb_table_count) <= MaxGpuVbTableSlots) {
             if (rec.vb_table_count > 0u) {
                 std::memcpy(&gpu_direct_vb_table[u32(rec.vb_table_start) * 4u],
@@ -5206,7 +5261,7 @@ DirectDrawApplyInfo ApplyDirectDraw(const void* nop, AmdGpu::Regs& regs,
         pipe_dirty.MarkField(regs, regs.index_offset);
     }
     if (dirty & BbRenderBoundaryCore::DirectDirty::Rast) {
-        DirectRastSnapshot rs{};
+        DirectRastSnapshot rs;
         if (!direct_rast_cache.Load(rec.rast_key, rs)) {
             direct_force_full_sync.store(true, std::memory_order_release);
             direct_mode_tally.ring_miss.fetch_add(1, std::memory_order_relaxed);
@@ -5813,7 +5868,8 @@ bool GpuStageFlat(const void* program, Shader::Info& info, Shader::HwStage stage
         if (track_stats) {
             ++compute_tally.filled;
         }
-        if (direct_cs_enabled && !gpu_compute_has_compact && plan->safe_for_direct) {
+        if (direct_cs_enabled && !gpu_compute_has_compact && plan->safe_to_bypass &&
+            plan->safe_for_direct) {
             if (const u64 sig = ComputeCsSpecSigFromRecord(*plan, gpu_compute_record)) {
                 plan->AddKnownSig(sig);
             }
@@ -6626,21 +6682,44 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             bbcpu_recomp_exclude(image_base + method_offsets[m], method_sizes[m]);
             ++installed;
         }
-        if (want_direct_cs &&
-            fnv1a_range(DispatchOffset, DispatchSize) == DispatchFnv1a &&
-            fnv1a_range(DispatchIndirectOffset, DispatchIndirectSize) == DispatchIndirectFnv1a) {
-            bbcpu_set_native(image_base + DispatchOffset,
-                             reinterpret_cast<const void*>(NativeDispatch));
-            bbcpu_set_native_rc(image_base + DispatchOffset, NativeDispatchRc);
-            bbcpu_recomp_exclude(image_base + DispatchOffset, DispatchSize);
-            bbcpu_set_native(image_base + DispatchIndirectOffset,
-                             reinterpret_cast<const void*>(NativeDispatchIndirect));
-            bbcpu_set_native_rc(image_base + DispatchIndirectOffset, NativeDispatchIndirectRc);
-            bbcpu_recomp_exclude(image_base + DispatchIndirectOffset, DispatchIndirectSize);
-            direct_cs_enabled = true;
-            std::printf("Render boundary: direct compute dispatches enabled (BB_DIRECT_COMPUTE=1)\n");
-        } else if (want_direct_cs) {
-            std::printf("Render boundary: direct compute hash mismatch; dispatches stay on fallback\n");
+        if (want_direct_cs) {
+            const bool dispatch_ok =
+                fnv1a_range(DispatchOffset, DispatchSize) == DispatchFnv1a &&
+                fnv1a_range(DispatchIndirectOffset, DispatchIndirectSize) == DispatchIndirectFnv1a;
+            const bool inline_ok =
+                fnv1a_range(DispatchInlineOffset, DispatchInlineSize) == DispatchInlineFnv1a &&
+                fnv1a_range(DispatchIndirectInlineOffset, DispatchIndirectInlineSize) ==
+                    DispatchIndirectInlineFnv1a;
+            if (dispatch_ok) {
+                bbcpu_set_native(image_base + DispatchOffset,
+                                 reinterpret_cast<const void*>(NativeDispatch));
+                bbcpu_set_native_rc(image_base + DispatchOffset, NativeDispatchRc);
+                bbcpu_recomp_exclude(image_base + DispatchOffset, DispatchSize);
+                bbcpu_set_native(image_base + DispatchIndirectOffset,
+                                 reinterpret_cast<const void*>(NativeDispatchIndirect));
+                bbcpu_set_native_rc(image_base + DispatchIndirectOffset, NativeDispatchIndirectRc);
+                bbcpu_recomp_exclude(image_base + DispatchIndirectOffset, DispatchIndirectSize);
+            }
+            if (inline_ok) {
+                bbcpu_set_native(image_base + DispatchInlineOffset,
+                                 reinterpret_cast<const void*>(NativeDispatchInline));
+                bbcpu_set_native_rc(image_base + DispatchInlineOffset, NativeDispatchInlineRc);
+                bbcpu_recomp_exclude(image_base + DispatchInlineOffset, DispatchInlineSize);
+                bbcpu_set_native(image_base + DispatchIndirectInlineOffset,
+                                 reinterpret_cast<const void*>(NativeDispatchIndirectInline));
+                bbcpu_set_native_rc(image_base + DispatchIndirectInlineOffset,
+                                    NativeDispatchIndirectInlineRc);
+                bbcpu_recomp_exclude(image_base + DispatchIndirectInlineOffset,
+                                     DispatchIndirectInlineSize);
+            }
+            if (dispatch_ok || inline_ok) {
+                direct_cs_enabled = true;
+                std::printf("Render boundary: direct compute dispatches enabled "
+                            "(BB_DIRECT_COMPUTE=1, direct=%d inline=%d)\n",
+                            dispatch_ok ? 1 : 0, inline_ok ? 1 : 0);
+            } else {
+                std::printf("Render boundary: direct compute hash mismatch; dispatches stay on fallback\n");
+            }
         }
 #endif
     } else {

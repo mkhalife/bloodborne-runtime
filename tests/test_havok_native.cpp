@@ -181,6 +181,9 @@ enum : uint64_t {
     OFF_QUAT_SET_AXIS_ANGLE = 0x0448e80u,
     SIZE_QUAT_SET_AXIS_ANGLE = 0x162u,
 
+    OFF_POSE_RESET_TO_POSE = 0x06c49b0u,
+    SIZE_POSE_RESET_TO_POSE = 0x059u,
+
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_SOLVE_STRETCH_BEGIN = 0x47af18cu,
     STR_SOLVE_STRETCH_END = 0x47af1a2u,
@@ -678,6 +681,7 @@ void test_eboot_hashes(const char *path) {
         OFF_SOLVE_STRETCH_LINKS, OFF_MEM_CLEAR16, OFF_STRING_MAP_GET,
         OFF_AABB_U16_MID, OFF_AABB_S16_MINMAX, OFF_AXIS_SWEEP_SELF,
         OFF_AXIS_SWEEP_TWO, OFF_POINTER_MAP_FIND, OFF_QUAT_SET_AXIS_ANGLE,
+        OFF_POSE_RESET_TO_POSE,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -707,6 +711,7 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_AXIS_SWEEP_TWO].excl_size == SIZE_AXIS_SWEEP_TWO);
     assert(g_hooks[base + OFF_POINTER_MAP_FIND].excl_size == SIZE_POINTER_MAP_FIND);
     assert(g_hooks[base + OFF_QUAT_SET_AXIS_ANGLE].excl_size == SIZE_QUAT_SET_AXIS_ANGLE);
+    assert(g_hooks[base + OFF_POSE_RESET_TO_POSE].excl_size == SIZE_POSE_RESET_TO_POSE);
 
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
@@ -735,7 +740,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (24/24 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (25/25 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1990,13 +1995,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[24] = {};
-        BbNativeRc rc_fns[24] = {};
-        uint64_t offsets[24] = {};
-        size_t sizes[24] = {};
+        const void *native_fns[25] = {};
+        BbNativeRc rc_fns[25] = {};
+        uint64_t offsets[25] = {};
+        size_t sizes[25] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 24, &count);
-        assert(count == 24);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 25, &count);
+        assert(count == 25);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -2521,6 +2526,59 @@ int main() {
             }
         }
         std::printf("  PASS hk::Quaternion::setAxisAngle (0x0448e80: 0-ULP minimax, +/-0, pi, NaN)\n");
+    }
+
+    // Test 0x06c49b0: hkaPose::resetToPose
+    {
+        auto hook = g_hooks.at(OFF_POSE_RESET_TO_POSE);
+        using Fn = void (*)(void *, const void *);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        for (int32_t nb : {0, 1, 7, 64}) {
+            std::vector<uint8_t> skel(0x40, 0);
+            std::memcpy(skel.data() + 0x30, &nb, 4);
+            std::vector<uint8_t> src_data(std::max(1, nb) * 48, 0);
+            std::vector<uint8_t> dst_abi(std::max(1, nb) * 48, 0xaa);
+            std::vector<uint8_t> dst_rc(std::max(1, nb) * 48, 0x55);
+            std::vector<uint32_t> flags_abi(std::max(1, nb), 0xdeadbeefu);
+            std::vector<uint32_t> flags_rc(std::max(1, nb), 0xcafebabeu);
+            for (size_t i = 0; i < src_data.size(); ++i) src_data[i] = static_cast<uint8_t>((i * 37 + nb) & 0xff);
+            uint8_t src_arr[0x10]{};
+            uint64_t sp = reinterpret_cast<uint64_t>(src_data.data());
+            std::memcpy(src_arr, &sp, 8);
+
+            auto make_pose = [&](uint8_t *pose, uint8_t *dst, uint32_t *fl) {
+                std::memset(pose, 0x11, 0x40);
+                uint64_t skp = reinterpret_cast<uint64_t>(skel.data());
+                uint64_t dp = reinterpret_cast<uint64_t>(dst);
+                uint64_t fp = reinterpret_cast<uint64_t>(fl);
+                std::memcpy(pose + 0x00, &skp, 8);
+                std::memcpy(pose + 0x08, &dp, 8);
+                std::memcpy(pose + 0x28, &fp, 8);
+            };
+            uint8_t pose_abi[0x40]{}, pose_rc[0x40]{};
+            make_pose(pose_abi, dst_abi.data(), flags_abi.data());
+            make_pose(pose_rc, dst_rc.data(), flags_rc.data());
+
+            fn(pose_abi, src_arr);
+            call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(pose_rc),
+                     reinterpret_cast<uint64_t>(src_arr), 0);
+
+            uint16_t fa = 0, fr = 0;
+            std::memcpy(&fa, pose_abi + 0x38, 2);
+            std::memcpy(&fr, pose_rc + 0x38, 2);
+            assert(fa == 0x0100u && fr == 0x0100u);
+            if (nb > 0) {
+                assert(std::memcmp(dst_abi.data(), src_data.data(), static_cast<size_t>(nb) * 48u) == 0);
+                assert(std::memcmp(dst_rc.data(), src_data.data(), static_cast<size_t>(nb) * 48u) == 0);
+                for (int32_t b = 0; b < nb; ++b) {
+                    assert(flags_abi[b] == 2u && flags_rc[b] == 2u);
+                }
+            } else {
+                assert(dst_abi[0] == 0xaa && dst_rc[0] == 0x55);
+                assert(flags_abi[0] == 0xdeadbeefu && flags_rc[0] == 0xcafebabeu);
+            }
+        }
+        std::printf("  PASS hkaPose::resetToPose (0x06c49b0: nb=0/1/7/64, boneFlags=2, state=0x0100)\n");
     }
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

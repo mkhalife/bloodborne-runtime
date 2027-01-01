@@ -14,8 +14,12 @@
  *   0xe106d0 (0xd87 B, 3463 B): 8-line FDN SFXReverb core (inlines helper 0xe11460)
  *   0xdc7480 (0x29b B,  667 B): Resampler_Linear_Int16_Mono
  *   0xdc7720 (0x251 B,  593 B): Resampler_Linear_Int16_Stereo
+ *   0xd9b6e0 (0x98c B, 2444 B): Resampler_NoInterp (ch 1..5, 7th arg on stack)
+ *   0xd81a40 (0x640 B, 1600 B): Limiter / Envelope DSP (exact SSE op order)
+ *   0xdc6700 (0xd7c B, 3452 B): Resampler_Linear (ch 1..5, 7th arg on stack)
+ *   0xd22a30 (0x041 B,   65 B): free-slot scan (0xface0ff sentinel)
  *
- * All fourteen functions are hash-verified against eboot.elf via FNV-1a (the thirteen mixer/DSP
+ * All eighteen functions are hash-verified against eboot.elf via FNV-1a (the seventeen mixer/DSP
  * functions contain zero fs-relative TLS loads, so raw and post-patch_fs_loads hashes match).
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse, preserving exact
  * IEEE-754 operation order and rounding (0 ULP vs guest code).
@@ -81,6 +85,15 @@ enum {
     FMOD_RESAMPLE_STEREO_S16_OFFSET = 0xdc7720u,
     FMOD_RESAMPLE_STEREO_S16_SIZE = 0x251u, /* 593 bytes */
 
+    FMOD_RESAMPLE_NOINTERP_OFFSET = 0x0d9b6e0u,
+    FMOD_RESAMPLE_NOINTERP_SIZE = 0x98cu, /* 2444 bytes */
+    FMOD_LIMITER_OFFSET = 0x0d81a40u,
+    FMOD_LIMITER_SIZE = 0x640u, /* 1600 bytes */
+    FMOD_RESAMPLE_LINEAR_OFFSET = 0x0dc6700u,
+    FMOD_RESAMPLE_LINEAR_SIZE = 0xd7cu, /* 3452 bytes */
+    FMOD_FREESLOT_OFFSET = 0x0d22a30u,
+    FMOD_FREESLOT_SIZE = 0x041u, /* 65 bytes */
+
     /* Mutable anti-denormal DC bias global used by 0xd921e0 (0x1e3ce508 initial value). */
     FMOD_DENORM_BIAS_OFFSET = 0x511d1a4u,
 
@@ -104,9 +117,18 @@ static const uint64_t FMOD_SFX_REVERB_FNV1A = 0xf741033c10df2dfeull;
 static const uint64_t FMOD_DOWNMIX_FNV1A = 0xc6a711c2bb66f710ull;
 static const uint64_t FMOD_RESAMPLE_MONO_S16_FNV1A = 0x0e405bae54c24526ull;
 static const uint64_t FMOD_RESAMPLE_STEREO_S16_FNV1A = 0x8b86013c5b9e183aull;
+static const uint64_t FMOD_RESAMPLE_NOINTERP_FNV1A = 0x2382c03a150d8239ull;
+static const uint64_t FMOD_LIMITER_FNV1A = 0x34944314799b56ccull;
+static const uint64_t FMOD_RESAMPLE_LINEAR_FNV1A = 0x3230826a32364568ull;
+static const uint64_t FMOD_FREESLOT_FNV1A = 0x15ca1af917cfb9c2ull;
 
 static const float FMOD_RESAMPLE_K_FRAC = 4.656612873077392578125e-10f; /* 0x30000000 = 2^-31 */
-static const float FMOD_RESAMPLE_K_S16 = 3.0517578125e-5f;              /* 0x38000000 = 2^-15 */
+static const float FMOD_RESAMPLE_K_FRAC32 = 2.3283064365386962890625e-10f; /* 0x2f800000 = 2^-32 */
+static const float FMOD_RESAMPLE_K_S8 = 0.0078125f;                        /* 0x3c000000 = 2^-7 */
+static const float FMOD_RESAMPLE_K_S16 = 3.0517578125e-5f;                 /* 0x38000000 = 2^-15 */
+static const float FMOD_RESAMPLE_K_S24 = 1.1920928955078125e-7f;           /* 0x34000000 = 2^-23 */
+static const float FMOD_RESAMPLE_K_S32 = 4.656612873077392578125e-10f;     /* 0x30000000 = 2^-31 */
+static const float FMOD_RESAMPLE_K_NEG_S32 = -4.656612873077392578125e-10f;/* 0xb0000000 = -2^-31 */
 
 /* Anti-denormal alternating DC bias constants (0x26901d7d / 0xa6901d7d). */
 static const float FMOD_DENORM_POS = 1.0000000036274937e-15f;
@@ -2503,6 +2525,662 @@ static void native_fmod_resample_stereo_s16_rc(BbCpu *cpu) {
     regs->rip = fmod_pop_ret_rc(regs);
 }
 
+/* ============================================================================
+ * 0x0d22a30: free-slot scan (0xface0ff sentinel)
+ * ============================================================================ */
+
+static uint32_t fmod_freeslot_core(uint8_t *obj, uint32_t *counter) {
+    const uint32_t max_slots = fmod_load_u32(obj + 0x80u);
+    uint8_t *slots = obj + 0x88u;
+    for (uint32_t i = 0; i < max_slots; ++i) {
+        if (fmod_load_u64(slots + (size_t)i * 8u) == 0u) {
+            fmod_store_u64(slots + (size_t)i * 8u, 0xface0ffull);
+            return i;
+        }
+    }
+    const uint32_t val = fmod_load_u32((const uint8_t *)counter);
+    fmod_store_u32((uint8_t *)counter, val + 1u);
+    return val;
+}
+
+static ABI uint32_t native_fmod_freeslot(void *obj, uint32_t *counter) {
+    return fmod_freeslot_core((uint8_t *)obj, counter);
+}
+
+static void native_fmod_freeslot_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uint64_t)fmod_freeslot_core((uint8_t *)(uintptr_t)regs->r[7],
+                                              (uint32_t *)(uintptr_t)regs->r[6]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+/* ============================================================================
+ * Shared PCM sample decode helpers for Resampler_NoInterp / Resampler_Linear
+ * ============================================================================ */
+
+static inline int32_t fmod_read_s24(const uint8_t *in, size_t idx) {
+    const uint8_t *p = in + idx * 3u;
+    const uint32_t u = ((uint32_t)p[0] << 8) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 24);
+    return ((int32_t)u) >> 8;
+}
+
+static inline float fmod_read_pcm_sample(const uint8_t *in, int32_t format, uint32_t idx,
+                                         float s32_scale) {
+    switch (format) {
+        case 1:
+            return (float)(int8_t)in[idx] * FMOD_RESAMPLE_K_S8;
+        case 2:
+            return (float)fmod_load_i16(in + (size_t)idx * 2u) * FMOD_RESAMPLE_K_S16;
+        case 3:
+            return (float)fmod_read_s24(in, (size_t)idx) * FMOD_RESAMPLE_K_S24;
+        case 4:
+            return (float)fmod_load_i32(in + (size_t)idx * 4u) * s32_scale;
+        case 5:
+            return fmod_load_f32(in + (size_t)idx * 4u);
+        default:
+            return 0.0f;
+    }
+}
+
+/* ============================================================================
+ * 0x0d9b6e0: FMOD Resampler_NoInterp (formats 1..5, 7th arg = channels)
+ * ============================================================================ */
+
+static void fmod_resample_nointerp_core(float *out, uint32_t length, const uint8_t *in,
+                                        int32_t format, uint64_t *pos_ptr,
+                                        const uint64_t *inc_ptr, int32_t channels) {
+    if (format < 1 || format > 5 || (int32_t)length <= 0) return;
+    uint64_t pos = *pos_ptr;
+    const uint64_t inc = *inc_ptr;
+    uint32_t i = 0u;
+
+    if (channels == 1) {
+#if BB_FMOD_NEON
+        const uint32_t n4 = (uint32_t)((int32_t)length >> 2);
+        if (n4 != 0u) {
+            if (format == 1) {
+                const float32x4_t v_scale = vdupq_n_f32(FMOD_RESAMPLE_K_S8);
+                for (uint32_t k = 0u; k < n4; ++k) {
+                    const uint32_t i0 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i1 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i2 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i3 = (uint32_t)(pos >> 32); pos += inc;
+                    const int32_t s[4] = {
+                        (int32_t)(int8_t)in[i0], (int32_t)(int8_t)in[i1],
+                        (int32_t)(int8_t)in[i2], (int32_t)(int8_t)in[i3],
+                    };
+                    fmod_store_f32x4(out, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s)), v_scale));
+                    out += 4;
+                }
+                i = n4 * 4u;
+            } else if (format == 2) {
+                const float32x4_t v_scale = vdupq_n_f32(FMOD_RESAMPLE_K_S16);
+                for (uint32_t k = 0u; k < n4; ++k) {
+                    const uint32_t i0 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i1 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i2 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i3 = (uint32_t)(pos >> 32); pos += inc;
+                    const int32_t s[4] = {
+                        (int32_t)fmod_load_i16(in + (size_t)i0 * 2u),
+                        (int32_t)fmod_load_i16(in + (size_t)i1 * 2u),
+                        (int32_t)fmod_load_i16(in + (size_t)i2 * 2u),
+                        (int32_t)fmod_load_i16(in + (size_t)i3 * 2u),
+                    };
+                    fmod_store_f32x4(out, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s)), v_scale));
+                    out += 4;
+                }
+                i = n4 * 4u;
+            } else if (format == 3) {
+                const float32x4_t v_scale = vdupq_n_f32(FMOD_RESAMPLE_K_S24);
+                for (uint32_t k = 0u; k < n4; ++k) {
+                    const uint32_t i0 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i1 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i2 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i3 = (uint32_t)(pos >> 32); pos += inc;
+                    const int32_t s[4] = {
+                        fmod_read_s24(in, i0), fmod_read_s24(in, i1),
+                        fmod_read_s24(in, i2), fmod_read_s24(in, i3),
+                    };
+                    fmod_store_f32x4(out, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s)), v_scale));
+                    out += 4;
+                }
+                i = n4 * 4u;
+            } else if (format == 4) {
+                const float32x4_t v_scale = vdupq_n_f32(FMOD_RESAMPLE_K_S32);
+                for (uint32_t k = 0u; k < n4; ++k) {
+                    const uint32_t i0 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i1 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i2 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i3 = (uint32_t)(pos >> 32); pos += inc;
+                    const int32_t s[4] = {
+                        fmod_load_i32(in + (size_t)i0 * 4u),
+                        fmod_load_i32(in + (size_t)i1 * 4u),
+                        fmod_load_i32(in + (size_t)i2 * 4u),
+                        fmod_load_i32(in + (size_t)i3 * 4u),
+                    };
+                    fmod_store_f32x4(out, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s)), v_scale));
+                    out += 4;
+                }
+                i = n4 * 4u;
+            } else {
+                for (uint32_t k = 0u; k < n4; ++k) {
+                    const uint32_t i0 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i1 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i2 = (uint32_t)(pos >> 32); pos += inc;
+                    const uint32_t i3 = (uint32_t)(pos >> 32); pos += inc;
+                    out[0] = fmod_load_f32(in + (size_t)i0 * 4u);
+                    out[1] = fmod_load_f32(in + (size_t)i1 * 4u);
+                    out[2] = fmod_load_f32(in + (size_t)i2 * 4u);
+                    out[3] = fmod_load_f32(in + (size_t)i3 * 4u);
+                    out += 4;
+                }
+                i = n4 * 4u;
+            }
+            *pos_ptr = pos;
+        }
+#endif
+        for (; i < length; ++i) {
+            const uint32_t idx = (uint32_t)(pos >> 32);
+            *out++ = fmod_read_pcm_sample(in, format, idx, FMOD_RESAMPLE_K_S32);
+            pos += inc;
+            *pos_ptr = pos;
+        }
+        return;
+    }
+
+    if (channels == 2 && format == 2) {
+#if BB_FMOD_NEON
+        const uint32_t n4 = (uint32_t)((int32_t)length >> 2);
+        if (n4 != 0u) {
+            const float32x4_t v_scale = vdupq_n_f32(FMOD_RESAMPLE_K_S16);
+            for (uint32_t k = 0u; k < n4; ++k) {
+                const uint32_t b0 = ((uint32_t)(pos >> 32)) << 1; pos += inc;
+                const uint32_t b1 = ((uint32_t)(pos >> 32)) << 1; pos += inc;
+                const uint32_t b2 = ((uint32_t)(pos >> 32)) << 1; pos += inc;
+                const uint32_t b3 = ((uint32_t)(pos >> 32)) << 1; pos += inc;
+                const int32_t s0[4] = {
+                    (int32_t)fmod_load_i16(in + (size_t)b0 * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)(b0 + 1u) * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)b1 * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)(b1 + 1u) * 2u),
+                };
+                const int32_t s1[4] = {
+                    (int32_t)fmod_load_i16(in + (size_t)b2 * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)(b2 + 1u) * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)b3 * 2u),
+                    (int32_t)fmod_load_i16(in + (size_t)(b3 + 1u) * 2u),
+                };
+                fmod_store_f32x4(out + 0, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0)), v_scale));
+                fmod_store_f32x4(out + 4, vmulq_f32(vcvtq_f32_s32(vld1q_s32(s1)), v_scale));
+                out += 8;
+            }
+            i = n4 * 4u;
+            *pos_ptr = pos;
+        }
+#endif
+        for (; i < length; ++i) {
+            const uint32_t b = ((uint32_t)(pos >> 32)) << 1;
+            out[0] = (float)fmod_load_i16(in + (size_t)b * 2u) * FMOD_RESAMPLE_K_S16;
+            out[1] = (float)fmod_load_i16(in + (size_t)(b + 1u) * 2u) * FMOD_RESAMPLE_K_S16;
+            out += 2;
+            pos += inc;
+            *pos_ptr = pos;
+        }
+        return;
+    }
+
+    for (; i < length; ++i) {
+        if (channels > 0) {
+            const uint32_t base = (uint32_t)((uint32_t)(pos >> 32) * (uint32_t)channels);
+            for (int32_t c = 0; c < channels; ++c) {
+                out[c] = fmod_read_pcm_sample(in, format, base + (uint32_t)c, FMOD_RESAMPLE_K_S32);
+            }
+            out += channels;
+        }
+        pos += inc;
+        *pos_ptr = pos;
+    }
+}
+
+static ABI void native_fmod_resample_nointerp(float *out, uint32_t length, const uint8_t *in,
+                                              int32_t format, uint64_t *pos_ptr,
+                                              const uint64_t *inc_ptr, int32_t channels) {
+    fmod_resample_nointerp_core(out, length, in, format, pos_ptr, inc_ptr, channels);
+}
+
+static void native_fmod_resample_nointerp_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const int32_t channels =
+        (int32_t)fmod_load_u32((const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
+    fmod_resample_nointerp_core(
+        (float *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6],
+        (const uint8_t *)(uintptr_t)regs->r[2], (int32_t)regs->r[1],
+        (uint64_t *)(uintptr_t)regs->r[8], (const uint64_t *)(uintptr_t)regs->r[9],
+        channels);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+/* ============================================================================
+ * 0x0dc6700: FMOD Resampler_Linear (formats 1..5, 7th arg = channels)
+ * Note: format==4 uses -2^-31 (0xb0000000) matching constants 0x4888518/0x4888540.
+ *       format==2 ch==1/2 reuse Resampler_Linear_Int16_{Mono,Stereo}.
+ * ============================================================================ */
+
+static void fmod_resample_linear_core(float *out, uint32_t length, const uint8_t *in,
+                                      int32_t format, uint64_t *pos_ptr,
+                                      const uint64_t *inc_ptr, int32_t channels) {
+    if (format < 1 || format > 5 || (int32_t)length <= 0) return;
+    if (format == 2 && channels == 1) {
+        fmod_resample_mono_s16_core(out, (int32_t)length, (const int16_t *)in, pos_ptr, inc_ptr);
+        return;
+    }
+    if (format == 2 && channels == 2) {
+        fmod_resample_stereo_s16_core(out, (int32_t)length, (const int16_t *)in, pos_ptr, inc_ptr);
+        return;
+    }
+
+    uint64_t pos = *pos_ptr;
+    const uint64_t inc = *inc_ptr;
+    uint32_t i = 0u;
+
+    if (channels == 1) {
+#if BB_FMOD_NEON
+        const uint32_t n4 = (uint32_t)((int32_t)length >> 2);
+        if (n4 != 0u && (format == 1 || format == 4 || format == 5)) {
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            for (uint32_t k = 0u; k < n4; ++k) {
+                const uint64_t p0 = pos; pos += inc;
+                const uint64_t p1 = pos; pos += inc;
+                const uint64_t p2 = pos; pos += inc;
+                const uint64_t p3 = pos; pos += inc;
+                const float f_arr[4] = {
+                    (float)(uint32_t)p0 * FMOD_RESAMPLE_K_FRAC32,
+                    (float)(uint32_t)p1 * FMOD_RESAMPLE_K_FRAC32,
+                    (float)(uint32_t)p2 * FMOD_RESAMPLE_K_FRAC32,
+                    (float)(uint32_t)p3 * FMOD_RESAMPLE_K_FRAC32,
+                };
+                const float32x4_t frac = vld1q_f32(f_arr);
+                const uint32_t i0 = (uint32_t)(p0 >> 32);
+                const uint32_t i1 = (uint32_t)(p1 >> 32);
+                const uint32_t i2 = (uint32_t)(p2 >> 32);
+                const uint32_t i3 = (uint32_t)(p3 >> 32);
+                float32x4_t s0, s1;
+                if (format == 1) {
+                    const float32x4_t vs = vdupq_n_f32(FMOD_RESAMPLE_K_S8);
+                    const int32_t a0[4] = {
+                        (int32_t)(int8_t)in[i0], (int32_t)(int8_t)in[i1],
+                        (int32_t)(int8_t)in[i2], (int32_t)(int8_t)in[i3],
+                    };
+                    const int32_t a1[4] = {
+                        (int32_t)(int8_t)in[(uint32_t)(i0 + 1u)],
+                        (int32_t)(int8_t)in[(uint32_t)(i1 + 1u)],
+                        (int32_t)(int8_t)in[(uint32_t)(i2 + 1u)],
+                        (int32_t)(int8_t)in[(uint32_t)(i3 + 1u)],
+                    };
+                    s0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a0)), vs);
+                    s1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a1)), vs);
+                } else if (format == 4) {
+                    const float32x4_t vs = vdupq_n_f32(FMOD_RESAMPLE_K_NEG_S32);
+                    const int32_t a0[4] = {
+                        fmod_load_i32(in + (size_t)i0 * 4u),
+                        fmod_load_i32(in + (size_t)i1 * 4u),
+                        fmod_load_i32(in + (size_t)i2 * 4u),
+                        fmod_load_i32(in + (size_t)i3 * 4u),
+                    };
+                    const int32_t a1[4] = {
+                        fmod_load_i32(in + (size_t)(uint32_t)(i0 + 1u) * 4u),
+                        fmod_load_i32(in + (size_t)(uint32_t)(i1 + 1u) * 4u),
+                        fmod_load_i32(in + (size_t)(uint32_t)(i2 + 1u) * 4u),
+                        fmod_load_i32(in + (size_t)(uint32_t)(i3 + 1u) * 4u),
+                    };
+                    s0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a0)), vs);
+                    s1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a1)), vs);
+                } else {
+                    const float a0[4] = {
+                        fmod_load_f32(in + (size_t)i0 * 4u),
+                        fmod_load_f32(in + (size_t)i1 * 4u),
+                        fmod_load_f32(in + (size_t)i2 * 4u),
+                        fmod_load_f32(in + (size_t)i3 * 4u),
+                    };
+                    const float a1[4] = {
+                        fmod_load_f32(in + (size_t)(uint32_t)(i0 + 1u) * 4u),
+                        fmod_load_f32(in + (size_t)(uint32_t)(i1 + 1u) * 4u),
+                        fmod_load_f32(in + (size_t)(uint32_t)(i2 + 1u) * 4u),
+                        fmod_load_f32(in + (size_t)(uint32_t)(i3 + 1u) * 4u),
+                    };
+                    s0 = vld1q_f32(a0);
+                    s1 = vld1q_f32(a1);
+                }
+                const float32x4_t inv = vsubq_f32(v_one, frac);
+                const float32x4_t lo = vmulq_f32(inv, s0);
+                const float32x4_t hi = vmulq_f32(frac, s1);
+                fmod_store_f32x4(out, vaddq_f32(lo, hi));
+                out += 4;
+            }
+            i = n4 * 4u;
+            *pos_ptr = pos;
+        }
+#endif
+        for (; i < length; ++i) {
+            const float frac = (float)(uint32_t)pos * FMOD_RESAMPLE_K_FRAC32;
+            const float inv = 1.0f - frac;
+            const uint32_t idx = (uint32_t)(pos >> 32);
+            const float s0 = fmod_read_pcm_sample(in, format, idx, FMOD_RESAMPLE_K_NEG_S32);
+            const float s1 =
+                fmod_read_pcm_sample(in, format, (uint32_t)(idx + 1u), FMOD_RESAMPLE_K_NEG_S32);
+            const float lo = inv * s0;
+            const float hi = frac * s1;
+            *out++ = lo + hi;
+            pos += inc;
+            *pos_ptr = pos;
+        }
+        return;
+    }
+
+    if (channels == 2 && format == 1) {
+#if BB_FMOD_NEON
+        const uint32_t n4 = (uint32_t)((int32_t)length >> 2);
+        if (n4 != 0u) {
+            const float32x4_t vs = vdupq_n_f32(FMOD_RESAMPLE_K_S8);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            for (uint32_t k = 0u; k < n4; ++k) {
+                for (int pair = 0; pair < 2; ++pair) {
+                    const uint64_t p0 = pos; pos += inc;
+                    const uint64_t p1 = pos; pos += inc;
+                    const float f0 = (float)(uint32_t)p0 * FMOD_RESAMPLE_K_FRAC32;
+                    const float f1 = (float)(uint32_t)p1 * FMOD_RESAMPLE_K_FRAC32;
+                    const float f_arr[4] = {f0, f0, f1, f1};
+                    const float32x4_t frac = vld1q_f32(f_arr);
+                    const uint32_t b0 = ((uint32_t)(p0 >> 32)) << 1;
+                    const uint32_t b1 = ((uint32_t)(p1 >> 32)) << 1;
+                    const int32_t a0[4] = {
+                        (int32_t)(int8_t)in[b0], (int32_t)(int8_t)in[(uint32_t)(b0 + 1u)],
+                        (int32_t)(int8_t)in[b1], (int32_t)(int8_t)in[(uint32_t)(b1 + 1u)],
+                    };
+                    const int32_t a1[4] = {
+                        (int32_t)(int8_t)in[(uint32_t)(b0 + 2u)],
+                        (int32_t)(int8_t)in[(uint32_t)(b0 + 3u)],
+                        (int32_t)(int8_t)in[(uint32_t)(b1 + 2u)],
+                        (int32_t)(int8_t)in[(uint32_t)(b1 + 3u)],
+                    };
+                    const float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a0)), vs);
+                    const float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a1)), vs);
+                    const float32x4_t inv = vsubq_f32(v_one, frac);
+                    const float32x4_t lo = vmulq_f32(inv, s0);
+                    const float32x4_t hi = vmulq_f32(frac, s1);
+                    fmod_store_f32x4(out, vaddq_f32(lo, hi));
+                    out += 4;
+                }
+            }
+            i = n4 * 4u;
+            *pos_ptr = pos;
+        }
+#endif
+        for (; i < length; ++i) {
+            const float frac = (float)(uint32_t)pos * FMOD_RESAMPLE_K_FRAC32;
+            const float inv = 1.0f - frac;
+            const uint32_t b = ((uint32_t)(pos >> 32)) << 1;
+            const float s0l = (float)(int8_t)in[b] * FMOD_RESAMPLE_K_S8;
+            const float s0r = (float)(int8_t)in[(uint32_t)(b + 1u)] * FMOD_RESAMPLE_K_S8;
+            const float s1l = (float)(int8_t)in[(uint32_t)(b + 2u)] * FMOD_RESAMPLE_K_S8;
+            const float s1r = (float)(int8_t)in[(uint32_t)(b + 3u)] * FMOD_RESAMPLE_K_S8;
+            const float lo_l = inv * s0l;
+            const float hi_l = frac * s1l;
+            const float lo_r = inv * s0r;
+            const float hi_r = frac * s1r;
+            out[0] = lo_l + hi_l;
+            out[1] = lo_r + hi_r;
+            out += 2;
+            pos += inc;
+            *pos_ptr = pos;
+        }
+        return;
+    }
+
+    for (; i < length; ++i) {
+        if (channels > 0) {
+            const float frac = (float)(uint32_t)pos * FMOD_RESAMPLE_K_FRAC32;
+            const float inv = 1.0f - frac;
+            const uint32_t frame = (uint32_t)(pos >> 32);
+            const uint32_t base0 = (uint32_t)(frame * (uint32_t)channels);
+            const uint32_t base1 = (uint32_t)((uint32_t)(frame + 1u) * (uint32_t)channels);
+            for (int32_t c = 0; c < channels; ++c) {
+                const float s0 = fmod_read_pcm_sample(in, format, base0 + (uint32_t)c,
+                                                      FMOD_RESAMPLE_K_NEG_S32);
+                const float s1 = fmod_read_pcm_sample(in, format, base1 + (uint32_t)c,
+                                                      FMOD_RESAMPLE_K_NEG_S32);
+                const float lo = inv * s0;
+                const float hi = frac * s1;
+                out[c] = lo + hi;
+            }
+            out += channels;
+        }
+        pos += inc;
+        *pos_ptr = pos;
+    }
+}
+
+static ABI void native_fmod_resample_linear(float *out, uint32_t length, const uint8_t *in,
+                                            int32_t format, uint64_t *pos_ptr,
+                                            const uint64_t *inc_ptr, int32_t channels) {
+    fmod_resample_linear_core(out, length, in, format, pos_ptr, inc_ptr, channels);
+}
+
+static void native_fmod_resample_linear_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const int32_t channels =
+        (int32_t)fmod_load_u32((const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
+    fmod_resample_linear_core(
+        (float *)(uintptr_t)regs->r[7], (uint32_t)regs->r[6],
+        (const uint8_t *)(uintptr_t)regs->r[2], (int32_t)regs->r[1],
+        (uint64_t *)(uintptr_t)regs->r[8], (const uint64_t *)(uintptr_t)regs->r[9],
+        channels);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+/* ============================================================================
+ * 0x0d81a40: FMOD Limiter / Envelope DSP (exact SSE op order)
+ * ============================================================================ */
+
+static inline float fmod_lim_abs(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    u &= 0x7fffffffu;
+    memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
+static inline float fmod_lim_vmaxss(float a, float b) {
+    return (a > b) ? a : b;
+}
+
+static int32_t fmod_limiter_core(uint8_t *self, const float *in, float *out,
+                                 uint32_t frames, int32_t channels) {
+    if (in == NULL || channels <= 0) return 0;
+    const uint32_t chan_mask = (uint32_t)fmod_load_u16(self + 0x48u);
+    const uint32_t full_mask =
+        (channels >= 32) ? 0xffffffffu : ((1u << (uint32_t)channels) - 1u);
+    const uint32_t active_mask = chan_mask & full_mask;
+    if (active_mask == 0u) {
+        const size_t bytes = (size_t)((int64_t)channels * (int64_t)frames) * sizeof(float);
+        memcpy(out, in, bytes);
+        return 0;
+    }
+
+    const float release_delta = fmod_load_f32(self + 0x1d8u);
+    const float attack_coeff = fmod_load_f32(self + 0x1e0u);
+    const float release_coeff = fmod_load_f32(self + 0x1e8u);
+    const float inv_thresh = 1.0f / fmod_load_f32(self + 0x1f0u);
+    const float makeup_gain = fmod_load_f32(self + 0x1f8u);
+
+    if (active_mask != full_mask) {
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const float *fin = in + (size_t)(uint32_t)(f * (uint32_t)channels);
+            float *fout = out + (size_t)(uint32_t)(f * (uint32_t)channels);
+            float peak = fmod_load_f32(self + 0x200u) - release_delta;
+            fmod_store_f32(self + 0x200u, peak);
+            float max_in = 0.0f;
+            for (int32_t c = 0; c < channels; ++c) {
+                if ((chan_mask & (1u << ((uint32_t)c & 31u))) != 0u) {
+                    const float a = fmod_lim_abs(fin[c]);
+                    if (a > peak) {
+                        peak = a;
+                        fmod_store_f32(self + 0x200u, peak);
+                    }
+                    if (peak > max_in) {
+                        max_in = peak;
+                    }
+                }
+            }
+            const float scaled = inv_thresh * max_in;
+            const float prev_env = fmod_load_f32(self + 0x1fcu);
+            const float diff = prev_env - scaled;
+            const float coeff = (1.0f < scaled) ? attack_coeff : release_coeff;
+            const float env = scaled + (coeff * diff);
+            fmod_store_f32(self + 0x1fcu, env);
+            if (env > 1.0f) {
+                for (int32_t c = 0; c < channels; ++c) {
+                    float v = fin[c];
+                    if ((chan_mask & (1u << ((uint32_t)c & 31u))) != 0u) {
+                        v = (makeup_gain * v) / env;
+                    }
+                    fout[c] = v;
+                }
+            } else {
+                for (int32_t c = 0; c < channels; ++c) {
+                    float v = fin[c];
+                    if ((chan_mask & (1u << ((uint32_t)c & 31u))) != 0u) {
+                        v = makeup_gain * v;
+                    }
+                    fout[c] = v;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (channels == 1) {
+        float env = fmod_load_f32(self + 0x1fcu);
+        float peak = fmod_load_f32(self + 0x200u);
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const float decayed = peak - release_delta;
+            const float s0 = in[f];
+            peak = fmod_lim_vmaxss(fmod_lim_abs(s0), decayed);
+            const float scaled = inv_thresh * peak;
+            const float coeff = (1.0f < scaled) ? attack_coeff : release_coeff;
+            env = scaled + ((env - scaled) * coeff);
+            const float gain = (env > 1.0f) ? (makeup_gain / env) : makeup_gain;
+            out[f] = gain * s0;
+        }
+        fmod_store_f32(self + 0x200u, peak);
+        fmod_store_f32(self + 0x1fcu, env);
+        return 0;
+    }
+
+    if (channels == 2) {
+        float env = fmod_load_f32(self + 0x1fcu);
+        float peak = fmod_load_f32(self + 0x200u);
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const float decayed = peak - release_delta;
+            const float s0 = in[0];
+            const float s1 = in[1];
+            const float p0 = fmod_lim_vmaxss(fmod_lim_abs(s0), decayed);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(s1), p0);
+            const float scaled = inv_thresh * peak;
+            const float coeff = (1.0f < scaled) ? attack_coeff : release_coeff;
+            env = scaled + ((env - scaled) * coeff);
+            const float gain = (env > 1.0f) ? (makeup_gain / env) : makeup_gain;
+            out[0] = gain * s0;
+            out[1] = gain * s1;
+            in += 2;
+            out += 2;
+        }
+        fmod_store_f32(self + 0x200u, peak);
+        fmod_store_f32(self + 0x1fcu, env);
+        return 0;
+    }
+
+    if (channels == 6) {
+        float env = fmod_load_f32(self + 0x1fcu);
+        float peak = fmod_load_f32(self + 0x200u);
+        for (uint32_t f = 0u; f < frames; ++f) {
+            peak = peak - release_delta;
+            const float s0 = in[0];
+            const float s1 = in[1];
+            peak = fmod_lim_vmaxss(fmod_lim_abs(s0), peak);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(s1), peak);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(in[2]), peak);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(in[3]), peak);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(in[4]), peak);
+            peak = fmod_lim_vmaxss(fmod_lim_abs(in[5]), peak);
+            const float scaled = inv_thresh * peak;
+            const float coeff = (1.0f < scaled) ? attack_coeff : release_coeff;
+            env = scaled + ((env - scaled) * coeff);
+            const float gain = (env > 1.0f) ? (makeup_gain / env) : makeup_gain;
+            out[0] = gain * s0;
+            out[1] = gain * in[1];
+            out[2] = gain * in[2];
+            out[3] = gain * in[3];
+            out[4] = gain * in[4];
+            out[5] = gain * in[5];
+            in += 6;
+            out += 6;
+        }
+        fmod_store_f32(self + 0x200u, peak);
+        fmod_store_f32(self + 0x1fcu, env);
+        return 0;
+    }
+
+    for (uint32_t f = 0u; f < frames; ++f) {
+        const float *fin = in + (size_t)(uint32_t)(f * (uint32_t)channels);
+        float *fout = out + (size_t)(uint32_t)(f * (uint32_t)channels);
+        float peak = fmod_load_f32(self + 0x200u) - release_delta;
+        fmod_store_f32(self + 0x200u, peak);
+        float max_in = 0.0f;
+        for (int32_t c = 0; c < channels; ++c) {
+            const float a = fmod_lim_abs(fin[c]);
+            if (a > peak) {
+                peak = a;
+                fmod_store_f32(self + 0x200u, peak);
+            }
+            max_in = fmod_lim_vmaxss(peak, max_in);
+        }
+        const float scaled = inv_thresh * max_in;
+        const float prev_env = fmod_load_f32(self + 0x1fcu);
+        const float diff = prev_env - scaled;
+        const float coeff = (1.0f < scaled) ? attack_coeff : release_coeff;
+        const float env = scaled + (coeff * diff);
+        fmod_store_f32(self + 0x1fcu, env);
+        if (env > 1.0f) {
+            for (int32_t c = 0; c < channels; ++c) {
+                fout[c] = (makeup_gain * fin[c]) / env;
+            }
+        } else {
+            for (int32_t c = 0; c < channels; ++c) {
+                fout[c] = makeup_gain * fin[c];
+            }
+        }
+    }
+    return 0;
+}
+
+static ABI int32_t native_fmod_limiter(void *self_ptr, const float *in, float *out,
+                                       uint32_t frames, int32_t channels) {
+    return fmod_limiter_core((uint8_t *)self_ptr, in, out, frames, channels);
+}
+
+static void native_fmod_limiter_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uint64_t)(uint32_t)fmod_limiter_core(
+        (uint8_t *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
+        (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1], (int32_t)regs->r[8]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -2554,6 +3232,22 @@ void runtime_fmod_native_load(uint64_t image_base) {
                                FMOD_RESAMPLE_STEREO_S16_SIZE, FMOD_RESAMPLE_STEREO_S16_FNV1A,
                                (const void *)native_fmod_resample_stereo_s16,
                                native_fmod_resample_stereo_s16_rc);
+    const int ni = install_one(image_base, FMOD_RESAMPLE_NOINTERP_OFFSET,
+                               FMOD_RESAMPLE_NOINTERP_SIZE, FMOD_RESAMPLE_NOINTERP_FNV1A,
+                               (const void *)native_fmod_resample_nointerp,
+                               native_fmod_resample_nointerp_rc);
+    const int lm = install_one(image_base, FMOD_LIMITER_OFFSET,
+                               FMOD_LIMITER_SIZE, FMOD_LIMITER_FNV1A,
+                               (const void *)native_fmod_limiter,
+                               native_fmod_limiter_rc);
+    const int rl = install_one(image_base, FMOD_RESAMPLE_LINEAR_OFFSET,
+                               FMOD_RESAMPLE_LINEAR_SIZE, FMOD_RESAMPLE_LINEAR_FNV1A,
+                               (const void *)native_fmod_resample_linear,
+                               native_fmod_resample_linear_rc);
+    const int fs = install_one(image_base, FMOD_FREESLOT_OFFSET,
+                               FMOD_FREESLOT_SIZE, FMOD_FREESLOT_FNV1A,
+                               (const void *)native_fmod_freeslot,
+                               native_fmod_freeslot_rc);
 
     int rev = 0;
     const uint8_t *rev_code = (const uint8_t *)(uintptr_t)(image_base + FMOD_SFX_REVERB_OFFSET);
@@ -2575,14 +3269,19 @@ void runtime_fmod_native_load(uint64_t image_base) {
     if (!ec) printf("FMOD: unexpected Echo (0xd88290) code, left to the game\n");
     if (!rm) printf("FMOD: unexpected ResampleMonoS16 (0xdc7480) code, left to the game\n");
     if (!rs) printf("FMOD: unexpected ResampleStereoS16 (0xdc7720) code, left to the game\n");
+    if (!ni) printf("FMOD: unexpected ResampleNoInterp (0xd9b6e0) code, left to the game\n");
+    if (!lm) printf("FMOD: unexpected Limiter (0xd81a40) code, left to the game\n");
+    if (!rl) printf("FMOD: unexpected ResampleLinear (0xdc6700) code, left to the game\n");
+    if (!fs) printf("FMOD: unexpected FreeSlotScan (0xd22a30) code, left to the game\n");
     if (!rev) printf("FMOD: unexpected SFXReverb (0xe106d0) code, left to the game\n");
 
-    const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev + rm + rs;
+    const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev + rm + rs +
+                      ni + lm + rl + fs;
     if (total > 0) {
-        printf("FMOD: %d of 14 native kernels enabled "
+        printf("FMOD: %d of 18 native kernels enabled "
                "(dc5=%d/%d/%d/%d/%d/%d/%d, mixRamp=%d, mixMatrix=%d, lowpass=%d, echo=%d, "
-               "reverb=%d, resampM=%d, resampS=%d)\n",
-               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs);
+               "reverb=%d, resampM=%d, resampS=%d, noInterp=%d, limiter=%d, linear=%d, freeSlot=%d)\n",
+               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs, ni, lm, rl, fs);
     }
 }
 
@@ -2596,7 +3295,7 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[13] = {
+    const struct Entry entries[17] = {
         {FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, (const void *)native_fmod_dc54a0,
          native_fmod_dc54a0_rc},
         {FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, (const void *)native_fmod_dc5560,
@@ -2622,8 +3321,16 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
          (const void *)native_fmod_resample_mono_s16, native_fmod_resample_mono_s16_rc},
         {FMOD_RESAMPLE_STEREO_S16_OFFSET, FMOD_RESAMPLE_STEREO_S16_SIZE,
          (const void *)native_fmod_resample_stereo_s16, native_fmod_resample_stereo_s16_rc},
+        {FMOD_RESAMPLE_NOINTERP_OFFSET, FMOD_RESAMPLE_NOINTERP_SIZE,
+         (const void *)native_fmod_resample_nointerp, native_fmod_resample_nointerp_rc},
+        {FMOD_LIMITER_OFFSET, FMOD_LIMITER_SIZE,
+         (const void *)native_fmod_limiter, native_fmod_limiter_rc},
+        {FMOD_RESAMPLE_LINEAR_OFFSET, FMOD_RESAMPLE_LINEAR_SIZE,
+         (const void *)native_fmod_resample_linear, native_fmod_resample_linear_rc},
+        {FMOD_FREESLOT_OFFSET, FMOD_FREESLOT_SIZE,
+         (const void *)native_fmod_freeslot, native_fmod_freeslot_rc},
     };
-    const int n = max_count < 13 ? max_count : 13;
+    const int n = max_count < 17 ? max_count : 17;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

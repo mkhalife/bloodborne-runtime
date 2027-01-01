@@ -62,7 +62,7 @@ clang=(xcrun -sdk iphoneos clang -target arm64-apple-ios18.0)
 changed=()
 for f in "$gen"/recomp*.c; do
     o=$out/$f.o
-    [[ -e $o && $o -nt $f ]] || changed+=("$f")
+    [[ -e $o && $o -nt $f && $o -nt bbcpu/src/recomp/rc.h && $o -nt bbcpu/src/cpu/cpu.h ]] || changed+=("$f")
 done
 echo "${#changed[@]} files to compile"
 if (( ${#changed[@]} > 0 )); then

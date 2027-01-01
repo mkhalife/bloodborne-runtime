@@ -238,6 +238,13 @@ void* TextureOfView(VkImageView view) {
     if (!view) {
         return nullptr;
     }
+    const u64 gen = views_generation.load(std::memory_order_acquire);
+    thread_local VkImageView last_view_handle = VK_NULL_HANDLE;
+    thread_local u64 last_view_gen = ~0ull;
+    thread_local __unsafe_unretained id<MTLTexture> last_view_tex = nil;
+    if (view == last_view_handle && gen == last_view_gen) {
+        return (__bridge void*)last_view_tex;
+    }
     struct Entry {
         VkImageView key{};
         __unsafe_unretained id<MTLTexture> val{};
@@ -250,14 +257,19 @@ void* TextureOfView(VkImageView view) {
         u8 next_victim{};
     };
     thread_local std::array<Set, 256> cache{};
-    const u64 gen = views_generation.load(std::memory_order_acquire);
     Set& set = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 56)];
     if (set.ways[0].key == view && set.ways[0].gen == gen) {
         set.next_victim = 1;
+        last_view_handle = view;
+        last_view_gen = gen;
+        last_view_tex = set.ways[0].val;
         return (__bridge void*)set.ways[0].val;
     }
     if (set.ways[1].key == view && set.ways[1].gen == gen) {
         set.next_victim = 0;
+        last_view_handle = view;
+        last_view_gen = gen;
+        last_view_tex = set.ways[1].val;
         return (__bridge void*)set.ways[1].val;
     }
     Entry& victim = set.ways[set.next_victim & 1];
@@ -266,6 +278,9 @@ void* TextureOfView(VkImageView view) {
         if (auto it = views.find(view); it != views.end()) {
             victim = {view, it->second, gen};
             set.next_victim ^= 1;
+            last_view_handle = view;
+            last_view_gen = gen;
+            last_view_tex = it->second;
             return (__bridge void*)it->second;
         }
     }
@@ -274,10 +289,16 @@ void* TextureOfView(VkImageView view) {
         std::unique_lock lock{views_mutex};
         const auto [it, inserted] = views.try_emplace(view, texture);
         if (!inserted) {
+            last_view_handle = view;
+            last_view_gen = gen;
+            last_view_tex = it->second;
             return (__bridge void*)it->second;
         }
         victim = {view, texture, gen};
         set.next_victim ^= 1;
+        last_view_handle = view;
+        last_view_gen = gen;
+        last_view_tex = it->second;
         return (__bridge void*)it->second;
     }
     return nullptr;
@@ -543,7 +564,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
     // (o.pass == o.pass_first until then so PassShapeKey and !o.pass checks remain valid).
     MTLRenderPassDescriptor* desc = o.pass_first;
     if (o.pass_opened) {
-        if (o.pass != o.pass_storage) {
+        if (!o.pass_reopen_ready) {
             if (!o.pass_storage) {
                 o.pass_storage = [[MTLRenderPassDescriptor alloc] init];
             }
@@ -608,6 +629,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
             again.renderTargetArrayLength =
                 o.pass_custom_layers ? first.renderTargetArrayLength : 0;
             o.pass = again;
+            o.pass_reopen_ready = true;
         }
         desc = o.pass;
     }
@@ -824,7 +846,8 @@ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
         sizes.fill(0);
     }
     const bool batch_tex = (stage == Stage::Fragment || stage == Stage::Vertex);
-    std::array<__unsafe_unretained id<MTLTexture>, 32> tex_vals{};
+    // Only slots marked in tex_dirty are read below; __unsafe_unretained has no ARC zeroing need.
+    std::array<__unsafe_unretained id<MTLTexture>, 32> tex_vals;
     u32 tex_dirty = 0;
     for (const auto& b : shader->bindings) {
         if (b.kind == Kind::PushConstants) {
@@ -1947,6 +1970,7 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     u32 height = info->renderArea.offset.y + info->renderArea.extent.height;
     bool any = false;
     bool clears = false;
+    bool all_load_store = true;
     for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
         const VkRenderingAttachmentInfo& a = info->pColorAttachments[i];
         const Attachment at = a.imageView ? AttachmentOf(a.imageView) : Attachment{};
@@ -1960,11 +1984,13 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         ca.level = at.level;
         ca.slice = at.slice;
         const MTLLoadAction la = load(a.loadOp);
+        const MTLStoreAction sa = store(a.storeOp);
         ca.loadAction = la;
-        ca.storeAction = store(a.storeOp);
+        ca.storeAction = sa;
         const auto& c = a.clearValue.color.float32;
         ca.clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]);
         clears |= (la == MTLLoadActionClear);
+        all_load_store &= (la == MTLLoadActionLoad && sa == MTLStoreActionStore);
 
         width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
         height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
@@ -1980,10 +2006,12 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
             da.level = at.level;
             da.slice = at.slice;
             const MTLLoadAction la = load(depth->loadOp);
+            const MTLStoreAction sa = store(depth->storeOp);
             da.loadAction = la;
-            da.storeAction = store(depth->storeOp);
+            da.storeAction = sa;
             da.clearDepth = depth->clearValue.depthStencil.depth;
             clears |= (la == MTLLoadActionClear);
+            all_load_store &= (la == MTLLoadActionLoad && sa == MTLStoreActionStore);
 
             width = u32(std::max<NSUInteger>(1, texture.width >> at.level));
             height = u32(std::max<NSUInteger>(1, texture.height >> at.level));
@@ -1993,15 +2021,17 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         const Attachment at = AttachmentOf(stencil->imageView);
         if (id<MTLTexture> texture = at.texture) {
             any = true;
-            auto* sa = rp.stencilAttachment;
-            sa.texture = texture;
-            sa.level = at.level;
-            sa.slice = at.slice;
+            auto* sa_att = rp.stencilAttachment;
+            sa_att.texture = texture;
+            sa_att.level = at.level;
+            sa_att.slice = at.slice;
             const MTLLoadAction la = load(stencil->loadOp);
-            sa.loadAction = la;
-            sa.storeAction = store(stencil->storeOp);
-            sa.clearStencil = stencil->clearValue.depthStencil.stencil;
+            const MTLStoreAction sa = store(stencil->storeOp);
+            sa_att.loadAction = la;
+            sa_att.storeAction = sa;
+            sa_att.clearStencil = stencil->clearValue.depthStencil.stencil;
             clears |= (la == MTLLoadActionClear);
+            all_load_store &= (la == MTLLoadActionLoad && sa == MTLStoreActionStore);
         }
     }
     o.pass_color_count = std::max(o.pass_color_count, info->colorAttachmentCount);
@@ -2026,9 +2056,10 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     o.last_draw_tess = false;
     o.pass_first = rp;
     o.pass_opened = false;
+    o.pass_reopen_ready = any && all_load_store;
     o.pass_clears = clears;
     // Point o.pass at rp until a reopen actually occurs (RenderEncoder populates o.pass_storage
-    // lazily when o.pass_opened && o.pass != o.pass_storage).
+    // lazily when o.pass_opened && !o.pass_reopen_ready).
     o.pass = rp;
 }
 
@@ -2054,6 +2085,7 @@ void EndRendering(Owned& o) {
     o.rendering = false;
     o.pass = nil;
     o.pass_first = nil;
+    o.pass_reopen_ready = false;
     // BB_METAL_CHUNK=<draws> (default 0: off): commit partway through the frame. Off because the
     // renderer writes guest data into GPU memory from the CPU while it records (host copies),
     // assuming nothing of the frame runs before the submit: an early chunk read data meant for
