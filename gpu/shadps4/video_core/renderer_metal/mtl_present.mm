@@ -15,6 +15,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "platform.h"
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_present.h"
 #include "video_core/renderer_metal/mtl_vk_layer.h"
@@ -529,6 +530,9 @@ bool Present(void* layer_ptr, PresentInfo info) {
           }
         }];
         BbMetalResidency::Flush();
+        if (bb_app_is_backgrounded()) {
+            bb_app_wait_foreground();
+        }
         [cmd commit];
         return true;
     }

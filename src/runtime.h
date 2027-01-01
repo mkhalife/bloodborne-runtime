@@ -140,8 +140,11 @@ void runtime_skel_native_load(uint64_t image_base);
 void runtime_zlib_native_load(uint64_t image_base);
 void runtime_zlib_native_report(void);
 /* Native engine hot functions (runtime_engine_native.c, default enabled, BB_NATIVE_ENGINE=0 opts out). */
+typedef void (*BbEngineCommitVbPreHook)(uint64_t binder, uint64_t context, uint64_t state,
+                                        uint32_t stage_idx, uint32_t hw_stage);
 void runtime_engine_native_load(uint64_t image_base);
 void runtime_engine_native_report(void);
+void runtime_engine_native_set_commit_vb_pre_hook(BbEngineCommitVbPreHook fn);
 #ifdef __APPLE__
 void runtime_flush_pgo_profiles(void);
 #endif

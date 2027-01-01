@@ -68,6 +68,7 @@ extern "C" int runtime_memory_pool_phys(uintptr_t address, uint64_t* phys, uintp
 extern "C" const uint64_t* runtime_memory_generation(void);
 extern "C" int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end,
                                      int* mapped);
+extern "C" uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
 extern "C" int runtime_memory_pool_view(void** base, uint64_t* size);
 
 /// The layer's memory module asks the runtime where direct memory is mapped.
@@ -589,36 +590,6 @@ GpuWriteTicks& WriteTicks() {
 GpuWriteTicks& ReadTicks() {
     static GpuWriteTicks read_ticks{false};
     return read_ticks;
-}
-void NoteReadTick(u64 address, u64 size, u64 tick) {
-    if (size == 0) {
-        return;
-    }
-    struct Entry {
-        u64 addr = 0;
-        u64 size = 0;
-        u64 tick = 0;
-    };
-    struct Memo {
-        u64 cur_tick = ~0ULL;
-        u8 next = 0;
-        std::array<Entry, 8> entries{};
-    };
-    thread_local Memo memo{};
-    if (memo.cur_tick != tick) {
-        memo.cur_tick = tick;
-        memo.next = 0;
-        memo.entries = {};
-    } else {
-        for (const auto& e : memo.entries) {
-            if (e.tick == tick && e.addr == address && e.size == size) {
-                return;
-            }
-        }
-    }
-    ReadTicks().Note(address, size, tick);
-    memo.entries[memo.next & 7u] = {address, size, tick};
-    ++memo.next;
 }
 std::atomic<u64> g_unified_stream_epoch{0};
 thread_local bool g_allow_unified_stream_memo = false;
@@ -1628,14 +1599,80 @@ void PrintBufferStats() {
 }
 } // namespace
 
+void BufferCache::NoteReadTickMemoized(u64 address, u64 size, u64 tick) {
+    if (size == 0) {
+        return;
+    }
+    auto& memo = read_tick_memo;
+    if (memo.cur_tick != tick) {
+        memo.cur_tick = tick;
+        memo.next = 0;
+        memo.entries = {};
+    } else {
+        for (const auto& e : memo.entries) {
+            if (e.tick == tick && e.addr == address && e.size == size) {
+                return;
+            }
+        }
+    }
+    ReadTicks().Note(address, size, tick);
+    memo.entries[memo.next & 7u] = {address, size, tick};
+    ++memo.next;
+}
+
+u64 BufferCache::ClampRangeSize(VAddr device_addr, u64 size, bool& out_verified) {
+    if (!size) {
+        out_verified = false;
+        return 0;
+    }
+    static const uint64_t* const gen_ptr = runtime_memory_generation();
+    const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+    auto& rc = stream_region_cache;
+    if (__builtin_expect(!(gen & 1), 1)) {
+        if (__builtin_expect(rc.generation == gen && device_addr >= rc.start &&
+                                 device_addr < rc.end && size <= rc.end - device_addr,
+                             1)) {
+            out_verified = true;
+            return size;
+        }
+        uintptr_t start = 0, end = 0;
+        int mapped = 0;
+        if (runtime_memory_region(device_addr, &start, &end, &mapped) && mapped) {
+            const u64 post_gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+            if (post_gen == gen) {
+                rc.generation = post_gen;
+                rc.start = start;
+                rc.end = end;
+                if (end > device_addr && size <= end - device_addr) {
+                    out_verified = true;
+                    return size;
+                }
+            }
+        }
+    }
+    out_verified = false;
+    return runtime_memory_clamp(device_addr, size);
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
-                                                        bool is_written, bool is_texel_buffer) {
+                                                        bool is_written, bool is_texel_buffer,
+                                                        [[maybe_unused]] bool range_verified) {
     BB_SECTION(ObtainBuffer);
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
         NoteHotUse(device_addr, size);
     }
+    // Memoize IsRegionGpuModified(device_addr, size) across branches in this call.
+    bool gpu_mod_checked = false;
+    bool gpu_mod = false;
+    const auto is_gpu_modified = [&]() {
+        if (!gpu_mod_checked) {
+            gpu_mod_checked = true;
+            gpu_mod = IsRegionGpuModified(device_addr, size);
+        }
+        return gpu_mod;
+    };
     // bbport BB_GUEST_IN_PLACE: buffers in the game's direct memory are used where they are. Small
     // read-only ones (constants) are still copied when bound (the stream path below): commands
     // decoded later (WriteData, constant RAM dumps) change them on the CPU in decode order, and
@@ -1669,47 +1706,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const bool small_memo_ok = g_allow_unified_stream_memo && size > 0 && size <= STREAM_THRESHOLD;
         const bool large_memo_ok = size > STREAM_THRESHOLD && size <= unified_stream_max;
         if (!is_written && !is_texel_buffer && (small_memo_ok || large_memo_ok) &&
-            !IsRegionGpuModified(device_addr, size)) {
-            struct UnifiedStreamMemoEntry {
-                u64 tick = ~0ULL;
-                u64 epoch = ~0ULL;
-                u64 wrap = ~0ULL;
-                u64 addr = 0;
-                u64 offset = 0;
-                u32 size = 0;
-            };
-            static constexpr size_t kMemoSets = 512;
-            struct UnifiedStreamMemoSet {
-                UnifiedStreamMemoEntry ways[2]{};
-                u8 next_victim = 0;
-            };
-            struct UnifiedStreamMemoState {
-                u64 tick = ~0ULL;
-                u64 epoch = ~0ULL;
-                u64 wrap = ~0ULL;
-                StreamRegionCache region_cache{};
-                std::array<UnifiedStreamMemoSet, kMemoSets> sets{};
-            };
-            thread_local UnifiedStreamMemoState state{};
+            !is_gpu_modified()) {
+            auto& state = unified_stream_memo;
             const u64 cur_tick = device.CurrentTick();
             const u64 cur_epoch = g_unified_stream_epoch.load(std::memory_order_acquire);
             const u64 cur_wrap = stream_buffer.WrapCount();
-            if (state.tick != cur_tick || state.epoch != cur_epoch || state.wrap != cur_wrap) {
-                state.tick = cur_tick;
-                state.epoch = cur_epoch;
-                state.wrap = cur_wrap;
-                for (auto& s : state.sets) {
-                    s.ways[0].tick = ~0ULL;
-                    s.ways[0].epoch = ~0ULL;
-                    s.ways[0].wrap = ~0ULL;
-                    s.ways[1].tick = ~0ULL;
-                    s.ways[1].epoch = ~0ULL;
-                    s.ways[1].wrap = ~0ULL;
-                    s.next_victim = 0;
-                }
-            }
             const u64 mix = (device_addr >> 6) ^ ((u64(size) >> 4) * 0x9e3779b97f4a7c15ull);
-            const size_t set_idx = size_t(mix ^ (mix >> 17)) & (kMemoSets - 1);
+            const size_t set_idx = size_t(mix ^ (mix >> 17)) & (kUnifiedMemoSets - 1);
             auto& set = state.sets[set_idx];
             for (int w = 0; w < 2; ++w) {
                 auto& entry = set.ways[w];
@@ -1723,13 +1726,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             if (!stream_buffer.WouldWrapIntoCurrentTick(size, align)) {
                 const auto [data, offset] = stream_buffer.Map(size, align);
                 if (data) {
+                    auto& rc = stream_region_cache;
                     static const uint64_t* const gen_ptr = runtime_memory_generation();
                     const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
-                    auto& rc = state.region_cache;
                     bool copied = false;
-                    if (__builtin_expect(!(gen & 1) && rc.generation == gen &&
-                                             device_addr >= rc.start && device_addr < rc.end &&
-                                             size <= rc.end - device_addr,
+                    if (__builtin_expect(!(gen & 1) && rc.read_generation == gen &&
+                                             device_addr >= rc.read_start &&
+                                             device_addr < rc.read_end &&
+                                             size <= rc.read_end - device_addr,
                                          1)) {
                         std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
                         copied = true;
@@ -1739,14 +1743,27 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                         if (runtime_memory_vma_info(device_addr, &prot, &vma_type, &vma_end) &&
                             (prot & 0x1) && vma_end > device_addr && size <= vma_end - device_addr) {
                             if (!(gen & 1)) {
-                                uintptr_t reg_start = 0, reg_end = 0;
-                                int mapped = 0;
-                                if (runtime_memory_region(device_addr, &reg_start, &reg_end,
-                                                          &mapped) &&
-                                    mapped && reg_start <= device_addr && vma_end <= reg_end) {
-                                    const u64 post_gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
-                                    if (post_gen == gen) {
-                                        rc = {post_gen, device_addr, vma_end};
+                                if (rc.generation == gen && device_addr >= rc.start &&
+                                    vma_end <= rc.end) {
+                                    rc.read_generation = gen;
+                                    rc.read_start = device_addr;
+                                    rc.read_end = vma_end;
+                                } else {
+                                    uintptr_t reg_start = 0, reg_end = 0;
+                                    int mapped = 0;
+                                    if (runtime_memory_region(device_addr, &reg_start, &reg_end,
+                                                              &mapped) &&
+                                        mapped && reg_start <= device_addr && vma_end <= reg_end) {
+                                        const u64 post_gen =
+                                            __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
+                                        if (post_gen == gen) {
+                                            rc.generation = post_gen;
+                                            rc.start = reg_start;
+                                            rc.end = reg_end;
+                                            rc.read_generation = post_gen;
+                                            rc.read_start = device_addr;
+                                            rc.read_end = vma_end;
+                                        }
                                     }
                                 }
                             }
@@ -1759,18 +1776,6 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     }
                     stream_buffer.Commit();
                     const u64 post_wrap = stream_buffer.WrapCount();
-                    if (post_wrap != cur_wrap) {
-                        state.wrap = post_wrap;
-                        for (auto& s : state.sets) {
-                            s.ways[0].tick = ~0ULL;
-                            s.ways[0].epoch = ~0ULL;
-                            s.ways[0].wrap = ~0ULL;
-                            s.ways[1].tick = ~0ULL;
-                            s.ways[1].epoch = ~0ULL;
-                            s.ways[1].wrap = ~0ULL;
-                            s.next_victim = 0;
-                        }
-                    }
                     auto& dst_set = state.sets[set_idx];
                     const u8 victim = dst_set.next_victim & 1u;
                     dst_set.ways[victim] = {cur_tick, cur_epoch, post_wrap, device_addr, offset, size};
@@ -1779,12 +1784,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 }
             }
         }
-        if (is_written || size > STREAM_THRESHOLD || IsRegionGpuModified(device_addr, size)) {
+        if (is_written || size > STREAM_THRESHOLD || is_gpu_modified()) {
             if (const auto range = UnifiedRange(device_addr, size)) {
                 if (is_written) {
                     NoteWriteTick(device_addr, size);
                 } else {
-                    NoteReadTick(device_addr, size, device.CurrentTick());
+                    NoteReadTickMemoized(device_addr, size, device.CurrentTick());
                     if (is_texel_buffer) {
                         SynchronizeMemoryFromImage(range->first, range->second, device_addr, size);
                     }
@@ -1810,7 +1815,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // bbport BB_LAYER_MEMORY: the game's memory in place through its chunk buffer (the module
     // says which); what is not whole in one chunk takes the paths below (VRAM copies).
     if (LayerMode() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
-                        IsRegionGpuModified(device_addr, size) || LayerMirrored(device_addr, size))) {
+                        is_gpu_modified() || LayerMirrored(device_addr, size))) {
         if (const auto bound = LayerBind(device_addr, size, is_written, is_texel_buffer)) {
             return *bound;
         }
@@ -1841,7 +1846,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     if (GuestInPlace() && (is_written || size > STREAM_THRESHOLD || ConstantsInPlace() ||
-                           IsRegionGpuModified(device_addr, size))) {
+                           is_gpu_modified())) {
         const u64 first_block = device_addr >> block_shift;
         const u64 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -1893,7 +1898,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    if (!is_written && size <= STREAM_THRESHOLD && !is_gpu_modified()) {
         BB_SECTION(ObtainStream);
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
@@ -1929,10 +1934,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         static const uint64_t* const gen_ptr = runtime_memory_generation();
         bool copied = false;
         if (!precise_readbacks) {
-            thread_local StreamRegionCache tls_stream_region_cache{};
             const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
             if (__builtin_expect(!(gen & 1), 1)) {
-                auto& rc = tls_stream_region_cache;
+                auto& rc = stream_region_cache;
                 if (__builtin_expect(rc.generation == gen && device_addr >= rc.start &&
                                          device_addr < rc.end && size <= rc.end - device_addr,
                                      1)) {
@@ -1944,9 +1948,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     if (runtime_memory_region(device_addr, &start, &end, &mapped) && mapped) {
                         const u64 post_gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
                         if (post_gen == gen) {
-                            rc = {post_gen, start, end};
-                            if (size <= end - device_addr) {
-                                std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
+                            rc.generation = post_gen;
+                            rc.start = start;
+                            rc.end = end;
+                            if (end > device_addr && size <= end - device_addr) {
+                                std::memcpy(data, reinterpret_cast<const void*>(device_addr),
+                                            size);
                                 copied = true;
                             }
                         }
@@ -2061,7 +2068,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             CheckUnifiedOverwrites(device);
         }
         if (const auto range = UnifiedRange(device_addr, size)) {
-            NoteReadTick(device_addr, size, device.CurrentTick());
+            NoteReadTickMemoized(device_addr, size, device.CurrentTick());
             if (UnifiedOverwriteCheckEnabled()) {
                 RecordUnifiedOverwrite(device, device_addr, size, 3);
             }

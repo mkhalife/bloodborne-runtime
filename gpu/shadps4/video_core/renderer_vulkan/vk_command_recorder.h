@@ -30,6 +30,7 @@ public:
     [[nodiscard]] const VideoCore::Backend::RenderState& CurrentPass() const override;
     void SetCarriedScope(VideoCore::Backend::CarriedScope* scope) override;
     [[nodiscard]] bool InPassWith(const VideoCore::Backend::RenderState& state) const override;
+    [[nodiscard]] u64 PassEpoch() const noexcept override;
     [[nodiscard]] bool WillBeginPass(const VideoCore::Backend::RenderState& state) const override;
     void ForceNewPass() override;
     void SetPassLabel(std::string label) override;

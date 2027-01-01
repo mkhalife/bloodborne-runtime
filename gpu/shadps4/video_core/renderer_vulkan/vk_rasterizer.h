@@ -295,7 +295,7 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
-    RenderState BeginRendering(const GraphicsPipeline* pipeline);
+    const RenderState& BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
     /// bbport: a draw continuing the open render pass with the same inputs gets the same render
     /// state (RenderStateMemo); nothing can have broken the pass in between (barriers, copies and
@@ -319,12 +319,14 @@ private:
     BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline) const;
     struct BeginMemo {
         bool valid = false;
+        u64 pass_epoch = ~0ull;
         BeginSignature signature;
         RenderState state;
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
         std::array<float, 2> ui_edges{};
     } begin_memo;
+    RenderState scratch_render_state{};
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
@@ -390,7 +392,8 @@ private:
     bool BindResources(const Pipeline* pipeline);
     void ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const;
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
-                      Shader::Backend::Bindings& binding, u32& write_index);
+                      Shader::Backend::Bindings& binding, u32& write_index,
+                      u64* out_vk_samplers = nullptr);
     /// bbport: a stage's resolved textures remembered by its T# hashes
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
     struct TextureSetEntry {
@@ -442,16 +445,28 @@ private:
         u64 last_marked_tick = 0;
         u32 count = 0;
         bool valid = false;
+        bool has_samplers = false;
+        u32 samp_count = 0;
+        u64 samplers_gc_gen = ~0ull;
+        u64 ta_bc_base = 0;
+        float lod_bias = 0.0f;
         std::array<u64, TextureSet::MaxImages> tex_ptrs{};
         std::array<std::array<u64, 4>, TextureSet::MaxImages> sharp_words{};
         std::array<VideoCore::ImageId, TextureSet::MaxImages> ids{};
         std::array<VideoCore::Backend::ImageBinding, TextureSet::MaxImages> fast_bindings{};
+        std::array<u64, Shader::NUM_SAMPLERS> samp_ptrs{};
+        std::array<std::array<u64, 2>, Shader::NUM_SAMPLERS> samp_words{};
+        std::array<u64, Shader::NUM_SAMPLERS> vk_samplers{};
     };
     static constexpr size_t DirectTexMruWays = 4;
     std::array<std::array<DirectTexMru, DirectTexMruWays>, 2> direct_tex_mru{};
     std::array<u8, 2> direct_tex_mru_next{};
+    u64 samplers_gc_gen = 0;
     std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> last_prepared_targets{};
     u64 target_id_bloom = 0;
+    u64 last_prepared_bloom = 0;
+    u64 last_prepared_gen = ~0ull;
+    u32 last_prepared_mrt_mask = ~0u;
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.

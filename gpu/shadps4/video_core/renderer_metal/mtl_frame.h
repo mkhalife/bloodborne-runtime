@@ -285,6 +285,7 @@ struct Owned {
     bool pass_opened{};                          ///< an encoder of this pass was created
     bool pass_reopen_ready{};                    ///< o.pass can be reused directly on reopen
     bool pass_clears{};                          ///< pass_first clears something
+    u64 pass_shape_key{};                        ///< cached shape key from BeginRendering
     bool defer_active{};                         ///< fast flag: active DeferPass in mtl_recorder
     bool defer_entry_present{};                  ///< fast flag: entry exists in g_defer_map
     u8 stage_bindings_dirty{0x7u};               ///< bit 0=VS, 1=FS, 2=CS
@@ -327,12 +328,12 @@ struct Owned {
     BindingMap graphics_bindings, compute_bindings;
 
     struct VertexBuffer {
-        id<MTLBuffer> buffer;
+        __unsafe_unretained id<MTLBuffer> buffer{};
         u64 offset{};
         u64 stride{};
     };
     std::array<VertexBuffer, 32> vertex_buffers{};
-    id<MTLBuffer> index_buffer;
+    __unsafe_unretained id<MTLBuffer> index_buffer{};
     u64 index_offset{};
     VkIndexType index_type{VK_INDEX_TYPE_UINT16};
 

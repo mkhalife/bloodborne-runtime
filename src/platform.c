@@ -99,6 +99,8 @@ void bb_rt_unregister(int slot) { (void)slot; }
 void bb_rt_frame_tick(int slot, uint64_t period_ns) { (void)slot; (void)period_ns; }
 void bb_app_set_backgrounded(int bg) { (void)bg; }
 int bb_app_is_backgrounded(void) { return 0; }
+void bb_app_wait_foreground(void) {}
+void bb_app_wake_foreground(void) {}
 uintptr_t bb_thread_stack_top(void) {
     pthread_attr_t attr; void *base=NULL; size_t size=0;
     if (!pthread_getattr_np(pthread_self(),&attr)) { pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr); }
@@ -560,12 +562,42 @@ void bb_guest_thread_qos_self(const char *name) {
 }
 unsigned bb_thread_qos_self(void) { return (unsigned)qos_class_self(); }
 
+static pthread_mutex_t app_background_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t app_background_cond = PTHREAD_COND_INITIALIZER;
 static atomic_int app_backgrounded = 0;
+static atomic_int app_shutting_down = 0;
 void bb_app_set_backgrounded(int bg) {
-    atomic_store_explicit(&app_backgrounded, bg ? 1 : 0, memory_order_release);
+    const int v = bg ? 1 : 0;
+    pthread_mutex_lock(&app_background_mutex);
+    const int prev = atomic_exchange_explicit(&app_backgrounded, v, memory_order_release);
+    if (prev && !v) {
+        pthread_cond_broadcast(&app_background_cond);
+    }
+    pthread_mutex_unlock(&app_background_mutex);
+}
+void bb_app_wake_foreground(void) {
+    pthread_mutex_lock(&app_background_mutex);
+    atomic_store_explicit(&app_shutting_down, 1, memory_order_release);
+    pthread_cond_broadcast(&app_background_cond);
+    pthread_mutex_unlock(&app_background_mutex);
 }
 int bb_app_is_backgrounded(void) {
     return atomic_load_explicit(&app_backgrounded, memory_order_acquire);
+}
+void bb_app_wait_foreground(void) {
+    if (pthread_main_np()) {
+        return;
+    }
+    if (!atomic_load_explicit(&app_backgrounded, memory_order_acquire) ||
+        atomic_load_explicit(&app_shutting_down, memory_order_acquire)) {
+        return;
+    }
+    pthread_mutex_lock(&app_background_mutex);
+    while (atomic_load_explicit(&app_backgrounded, memory_order_acquire) &&
+           !atomic_load_explicit(&app_shutting_down, memory_order_acquire)) {
+        pthread_cond_wait(&app_background_cond, &app_background_mutex);
+    }
+    pthread_mutex_unlock(&app_background_mutex);
 }
 
 /* ---- Opt-in adaptive Mach THREAD_TIME_CONSTRAINT_POLICY (BB_RT_THREADS=1; default 0) ----

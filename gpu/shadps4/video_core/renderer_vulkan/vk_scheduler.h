@@ -702,6 +702,11 @@ public:
         return is_rendering;
     }
 
+    /// Monotonic epoch starting at 1 (0 means invalid); bumped on every pass/submit boundary.
+    [[nodiscard]] u64 PassEpoch() const noexcept {
+        return pass_epoch;
+    }
+
     /// bbport: records `func` before the open render pass began (copies the pass's earlier draws
     /// did not touch: no pass split, BB_HOIST_COPIES). False when it cannot be placed there (the
     /// pass's first chunk went to a recording thread, no room, no deferred recording): the
@@ -756,6 +761,7 @@ public:
     /// load action, Runtime::TakePendingClear).
     void ForceNewPass() {
         force_new_pass = true;
+        ++pass_epoch;
     }
 
     /// bbport BB_PASS_LABELS=1: the next render pass is recorded inside a debug label with this
@@ -965,6 +971,7 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    u64 pass_epoch = 1;
     std::string pass_label;  ///< BB_PASS_LABELS: name of the next render pass
     bool pass_label_open = false;
     /// bbport BB_PASS_BREAKS=1: who ended the last render pass, and its state. A pass started again

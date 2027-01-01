@@ -131,9 +131,17 @@ public:
     bool force_writes_in_place = false;
 
     /// Finds a buffer for the specified region.
+    /// If `range_verified` is true, the caller already confirmed `[device_addr, device_addr + size)`
+    /// is mapped via `ClampRangeSize`.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
-                                                             bool is_texel_buffer = false);
+                                                             bool is_texel_buffer = false,
+                                                             bool range_verified = false);
+
+    /// Clamps `size` to the mapped region using this cache's `stream_region_cache`.
+    /// Sets `out_verified` true when the full `[device_addr, device_addr + size)` range is
+    /// verified mapped so `ObtainBuffer` can skip a redundant generation/region lookup.
+    [[nodiscard]] u64 ClampRangeSize(VAddr device_addr, u64 size, bool& out_verified);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -529,12 +537,45 @@ private:
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     TextureCache& texture_cache;
-    /// bbport: thread-local region memo shape used by ObtainBuffer to skip sparse-map walks.
+    /// bbport: region memo used by ObtainBuffer / ClampRangeSize to skip sparse-map walks.
     struct StreamRegionCache {
         u64 generation = 1; // odd: invalid
         uintptr_t start = 0;
         uintptr_t end = 0;
+        u64 read_generation = 1; // odd: invalid
+        uintptr_t read_start = 0;
+        uintptr_t read_end = 0;
     };
+    struct UnifiedStreamMemoEntry {
+        u64 tick = ~0ULL;
+        u64 epoch = ~0ULL;
+        u64 wrap = ~0ULL;
+        u64 addr = 0;
+        u64 offset = 0;
+        u32 size = 0;
+    };
+    static constexpr size_t kUnifiedMemoSets = 512;
+    struct UnifiedStreamMemoSet {
+        UnifiedStreamMemoEntry ways[2]{};
+        u8 next_victim = 0;
+    };
+    struct UnifiedStreamMemoState {
+        std::array<UnifiedStreamMemoSet, kUnifiedMemoSets> sets{};
+    };
+    struct ReadTickMemoEntry {
+        u64 addr = 0;
+        u64 size = 0;
+        u64 tick = 0;
+    };
+    struct ReadTickMemo {
+        u64 cur_tick = ~0ULL;
+        u8 next = 0;
+        std::array<ReadTickMemoEntry, 8> entries{};
+    };
+    void NoteReadTickMemoized(u64 address, u64 size, u64 tick);
+    StreamRegionCache stream_region_cache{};
+    UnifiedStreamMemoState unified_stream_memo{};
+    ReadTickMemo read_tick_memo{};
     /// Set true once any GPU-written range is recorded in memory_tracker (sound O(1) short-circuit).
     std::atomic<bool> tracker_has_gpu_writes{false};
     /// Shared rate-limiter for RefreshTicks() in IsRegionGpuModified / IsRegionGpuReadInFlight.

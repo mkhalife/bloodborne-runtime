@@ -285,26 +285,7 @@ bool HoistTessAllPasses() {
 /// Compact pass-shape signature (resolution + attachment formats + count). Only pass shapes
 /// previously observed to contain a tessellated draw enter the defer/hoist path.
 u64 PassShapeKey(const MetalFrame::Owned& o) {
-    u64 h = (u64(o.target_width) << 32) | u64(o.target_height);
-    h ^= 0x9e3779b97f4a7c15ull;
-    MTLRenderPassDescriptor* rp = o.pass;
-    if (rp) {
-        u64 fmts = 0;
-        for (u32 i = 0; i < 8; ++i) {
-            id<MTLTexture> tex = rp.colorAttachments[i].texture;
-            if (tex) {
-                fmts = fmts * 1315423911ull + u64(tex.pixelFormat) + (u64(i + 1) << 16);
-            }
-        }
-        if (id<MTLTexture> dtex = rp.depthAttachment.texture) {
-            fmts ^= (u64(dtex.pixelFormat) * 0xbf58476d1ce4e5b9ull);
-        }
-        h ^= fmts;
-    }
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ull;
-    h ^= h >> 27;
-    return h ? h : 1;
+    return o.pass_shape_key ? o.pass_shape_key : 1;
 }
 
 constexpr size_t kTessShapeSlots = 64;
@@ -409,7 +390,7 @@ struct DeferPass {
         u64 gen{~0ull};
     };
     struct SavedIndex {
-        id<MTLBuffer> buffer;
+        __unsafe_unretained id<MTLBuffer> buffer{};
         u64 offset{};
         VkIndexType type{VK_INDEX_TYPE_UINT16};
     };
@@ -426,7 +407,7 @@ struct DeferPass {
         std::array<u8, 256> push{};
         MetalFrame::BindingMap bindings;
         std::array<MetalFrame::Owned::VertexBuffer, 32> vertex_buffers{};
-        id<MTLBuffer> index_buffer;
+        __unsafe_unretained id<MTLBuffer> index_buffer{};
         u64 index_offset{};
         VkIndexType index_type{VK_INDEX_TYPE_UINT16};
         std::vector<VkViewport> viewports;

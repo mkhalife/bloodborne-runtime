@@ -473,6 +473,7 @@ enum class PlanOpKind : std::uint8_t {
     ConstBuffer = 2,  // 4 dwords from raw template + cb_addr[slot] + (cb_size[slot] + 15) / 16
     WritableBuf = 3,  // 4 dwords from writable[slot] + 0x10
     ConstSampler = 4, // 4 constant dwords from op.raw (no guest S# slot needed)
+    SrvBuffer = 5,    // 4 dwords from texture[slot] + 0x10 (read-only compute SRV buffer)
 };
 
 struct PlanOp {
@@ -529,6 +530,7 @@ struct CompiledPlan {
     std::uint8_t cap_samp_count = 0;
     std::uint8_t cap_cb_count = 0;
     std::uint8_t cap_wb_count = 0;
+    std::uint64_t cap_tex_srv_buf_mask = 0; // bit i: cap_tex_slots[i] is an SrvBuffer V# (16B)
     mutable std::atomic<std::uint64_t> known_sigs[MaxKnownSigs] = {};
     std::vector<PlanOp> ops;
     std::vector<std::uint8_t> candidates;    // guest slot index per candidate
@@ -556,6 +558,7 @@ struct CompiledPlan {
           cap_samp_count(o.cap_samp_count),
           cap_cb_count(o.cap_cb_count),
           cap_wb_count(o.cap_wb_count),
+          cap_tex_srv_buf_mask(o.cap_tex_srv_buf_mask),
           ops(o.ops),
           candidates(o.candidates),
           compact_cands(o.compact_cands),
@@ -583,6 +586,7 @@ struct CompiledPlan {
         cap_samp_count = o.cap_samp_count;
         cap_cb_count = o.cap_cb_count;
         cap_wb_count = o.cap_wb_count;
+        cap_tex_srv_buf_mask = o.cap_tex_srv_buf_mask;
         ops = o.ops;
         candidates = o.candidates;
         compact_cands = o.compact_cands;
@@ -756,6 +760,7 @@ inline std::uint32_t MatchCompactOpCandidates(const CompiledPlan& plan,
         }
         case PlanOpKind::WritableBuf:
         case PlanOpKind::ConstSampler:
+        case PlanOpKind::SrvBuffer:
             return 0u;
         }
         if (ok) {
@@ -934,6 +939,32 @@ inline bool CompactStageReady(const CompiledPlan& plan, const CompactFlatSnapsho
         }
         case PlanOpKind::ConstSampler:
             break;
+        case PlanOpKind::SrvBuffer: {
+            if (!is_compute_snap || op.cand_count == 0) {
+                return fail(StageNotReadyReason::CbZero);
+            }
+            const std::uint64_t first_obj =
+                snap.values[tex_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return fail(StageNotReadyReason::CbZero);
+            }
+            if (op.cand_count > 1) {
+                std::uint32_t dwords[4];
+                std::memcpy(dwords, reinterpret_cast<const void*>(first_obj + 0x10u), sizeof(dwords));
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[tex_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return fail(StageNotReadyReason::CbZero);
+                    }
+                    if (obj != first_obj &&
+                        !EqualU64x2(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
+                        return fail(StageNotReadyReason::CbDisagree);
+                    }
+                }
+            }
+            break;
+        }
         }
     }
     return true;
@@ -1026,7 +1057,8 @@ inline bool ComputeOpsCoverTail(const CompiledPlan& plan, std::uint32_t ud_size 
     }
     std::uint32_t remaining = tail;
     for (const PlanOp& op : plan.ops) {
-        if (op.kind == PlanOpKind::WritableBuf && !allow_writable_buf) {
+        if ((op.kind == PlanOpKind::WritableBuf || op.kind == PlanOpKind::SrvBuffer) &&
+            !allow_writable_buf) {
             return false;
         }
         const std::uint32_t mask = op.load_mask;
@@ -1074,7 +1106,9 @@ inline bool PrepareFlatBuffer(std::vector<std::uint32_t>& flat,
         flat.resize(flat_bufsize_dw);
     }
     const std::size_t ud_n = user_data.size();
-    if (ud_n) {
+    if (ud_n == 16u) {
+        std::memcpy(flat.data(), user_data.data(), 64u);
+    } else if (ud_n) {
         std::memcpy(flat.data(), user_data.data(), ud_n * sizeof(std::uint32_t));
     }
     if (flat_bufsize_dw > ud_n && !(skip_tail_zero && size_matches)) {
@@ -1175,7 +1209,7 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             std::uint32_t dwords[8];
             const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj + 0x10u);
-            if (!plan.all_single_cand && op.cand_count > 1u) {
+            if (!allow_first_on_disagree && !plan.all_single_cand && op.cand_count > 1u) {
                 std::memcpy(dwords, src, sizeof(dwords));
                 src = dwords;
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
@@ -1186,15 +1220,15 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                     }
                     if (obj != first_obj &&
                         !EqualU64x4(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
-                        if (allow_first_on_disagree) {
-                            break;
-                        }
                         return false;
                     }
                 }
             }
-            if (op.contiguous && op.dword_count <= 8u &&
-                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+            if (op.contiguous && op.dword_count == 8u &&
+                std::uint32_t(op.offsets[0]) + 8u <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, 32u);
+            } else if (op.contiguous && op.dword_count <= 8u &&
+                       std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
                 std::memcpy(&flat[op.offsets[0]], src, std::size_t(op.dword_count) * 4u);
             } else {
                 ScatterPlanDwords(op, src, flat);
@@ -1212,7 +1246,7 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             std::uint32_t dwords[4];
             const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj);
-            if (!plan.all_single_cand && op.cand_count > 1u) {
+            if (!allow_first_on_disagree && !plan.all_single_cand && op.cand_count > 1u) {
                 std::memcpy(dwords, src, sizeof(dwords));
                 src = dwords;
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
@@ -1223,15 +1257,15 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                     }
                     if (obj != first_obj &&
                         !EqualU64x2(dwords, reinterpret_cast<const void*>(obj))) {
-                        if (allow_first_on_disagree) {
-                            break;
-                        }
                         return false;
                     }
                 }
             }
-            if (op.contiguous && op.dword_count <= 4u &&
-                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+            if (op.contiguous && op.dword_count == 4u &&
+                std::uint32_t(op.offsets[0]) + 4u <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, 16u);
+            } else if (op.contiguous && op.dword_count <= 4u &&
+                       std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
                 std::memcpy(&flat[op.offsets[0]], src, std::size_t(op.dword_count) * 4u);
             } else {
                 ScatterPlanDwords(op, src, flat);
@@ -1248,14 +1282,11 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             if (!addr) {
                 return false;
             }
-            if (!plan.all_single_cand && op.cand_count > 1u) {
+            if (!allow_first_on_disagree && !plan.all_single_cand && op.cand_count > 1u) {
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
                     const std::uint8_t idx = plan.compact_cands[op.cand_offset + c];
                     if (snap.values[cb_base + idx] != addr ||
                         snap.cb_sizes[cb_size_base + idx] != size) {
-                        if (allow_first_on_disagree) {
-                            break;
-                        }
                         return false;
                     }
                 }
@@ -1281,7 +1312,7 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             }
             std::uint32_t dwords[4];
             const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj + 0x10u);
-            if (!plan.all_single_cand && op.cand_count > 1u) {
+            if (!allow_first_on_disagree && !plan.all_single_cand && op.cand_count > 1u) {
                 std::memcpy(dwords, src, sizeof(dwords));
                 src = dwords;
                 for (std::uint32_t c = 1; c < op.cand_count; ++c) {
@@ -1292,15 +1323,15 @@ inline bool FillFromCompact(const CompiledPlan& plan,
                     }
                     if (obj != first_obj &&
                         !EqualU64x2(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
-                        if (allow_first_on_disagree) {
-                            break;
-                        }
                         return false;
                     }
                 }
             }
-            if (op.contiguous && op.dword_count <= 4u &&
-                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+            if (op.contiguous && op.dword_count == 4u &&
+                std::uint32_t(op.offsets[0]) + 4u <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, 16u);
+            } else if (op.contiguous && op.dword_count <= 4u &&
+                       std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
                 std::memcpy(&flat[op.offsets[0]], src, std::size_t(op.dword_count) * 4u);
             } else {
                 ScatterPlanDwords(op, src, flat);
@@ -1308,11 +1339,51 @@ inline bool FillFromCompact(const CompiledPlan& plan,
             break;
         }
         case PlanOpKind::ConstSampler: {
-            if (op.contiguous && op.dword_count <= 4u &&
-                std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+            if (op.contiguous && op.dword_count == 4u &&
+                std::uint32_t(op.offsets[0]) + 4u <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], op.raw, 16u);
+            } else if (op.contiguous && op.dword_count <= 4u &&
+                       std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
                 std::memcpy(&flat[op.offsets[0]], op.raw, std::size_t(op.dword_count) * 4u);
             } else {
                 ScatterPlanDwords(op, op.raw, flat);
+            }
+            break;
+        }
+        case PlanOpKind::SrvBuffer: {
+            if (!is_compute_snap || op.cand_count == 0) {
+                return false;
+            }
+            const std::uint64_t first_obj =
+                snap.values[tex_base + plan.compact_cands[op.cand_offset]];
+            if (!first_obj) {
+                return false;
+            }
+            std::uint32_t dwords[4];
+            const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(first_obj + 0x10u);
+            if (!allow_first_on_disagree && !plan.all_single_cand && op.cand_count > 1u) {
+                std::memcpy(dwords, src, sizeof(dwords));
+                src = dwords;
+                for (std::uint32_t c = 1; c < op.cand_count; ++c) {
+                    const std::uint64_t obj =
+                        snap.values[tex_base + plan.compact_cands[op.cand_offset + c]];
+                    if (!obj) {
+                        return false;
+                    }
+                    if (obj != first_obj &&
+                        !EqualU64x2(dwords, reinterpret_cast<const void*>(obj + 0x10u))) {
+                        return false;
+                    }
+                }
+            }
+            if (op.contiguous && op.dword_count == 4u &&
+                std::uint32_t(op.offsets[0]) + 4u <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, 16u);
+            } else if (op.contiguous && op.dword_count <= 4u &&
+                       std::uint32_t(op.offsets[0]) + op.dword_count <= plan.flat_bufsize_dw) {
+                std::memcpy(&flat[op.offsets[0]], src, std::size_t(op.dword_count) * 4u);
+            } else {
+                ScatterPlanDwords(op, src, flat);
             }
             break;
         }

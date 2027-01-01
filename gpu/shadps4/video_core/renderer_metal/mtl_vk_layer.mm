@@ -26,6 +26,7 @@
 // structs break vulkan.hpp; the C header alone is fine).
 #include <vulkan/vulkan_metal.h>
 #include "bbport_toggles.h"
+#include "platform.h"
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_resources.h"
 #include "video_core/renderer_metal/mtl_shadow.h"
@@ -377,12 +378,36 @@ std::shared_ptr<FenceState> FenceOf(VkFence fence) {
     return it == fences.end() ? nullptr : it->second;
 }
 
-void CompleteFence(id<MTLCommandBuffer> cmd, const std::shared_ptr<FenceState>& fence) {
-    if (!fence) return;
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-      fence->signaled.store(true, std::memory_order_release);
-      fences_cv.notify_all();
-    }];
+void HandleCompletedError(id<MTLCommandBuffer> cb, const std::vector<EventSignal>& sigs) {
+    if (cb.status != MTLCommandBufferStatusError) {
+        return;
+    }
+    NSError* err = cb.error;
+    NSString* domain = err ? err.domain : @"<nil>";
+    const long code = err ? static_cast<long>(err.code) : -1;
+    NSString* label = cb.label ? cb.label : @"<nil>";
+    const char* desc = (err && err.localizedDescription) ? err.localizedDescription.UTF8String : "";
+    std::fprintf(stdout,
+                 "Metal layer: command buffer error label='%s' domain='%s' code=%ld desc='%s'\n",
+                 label.UTF8String, domain.UTF8String, code, desc);
+    // Only advance signaled events on foreground->background commit races (NotPermitted).
+    // Never advance MTLSharedEvent on GPU hang/fault/timeout error codes.
+    // Metal FIFO queue guarantee: addCompletedHandler runs strictly after all prior CBs on this
+    // queue have completed (or failed and had their own NotPermitted signals advanced in order).
+    if (err && [err.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+        err.code == MTLCommandBufferErrorNotPermitted) {
+        for (const auto& s : sigs) {
+            if (s.event && s.event.signaledValue < s.value) {
+                std::fprintf(stdout,
+                             "Metal layer: advancing MTLSharedEvent from %llu to %llu after "
+                             "NotPermitted\n",
+                             static_cast<unsigned long long>(s.event.signaledValue),
+                             static_cast<unsigned long long>(s.value));
+                s.event.signaledValue = s.value;
+            }
+        }
+    }
+    std::fflush(stdout);
 }
 
 /// Commits the Metal command buffers of the owned command buffers in `buffers`, in order, and
@@ -430,7 +455,19 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
                         [cmd encodeSignalEvent:s.event value:s.value];
                     }
                 }
-                CompleteFence(cmd, fence);
+                __block std::vector<EventSignal> tracked_signals;
+                if (signals && !signals->empty()) {
+                    tracked_signals = *signals;
+                }
+                __block std::shared_ptr<FenceState> tracked_fence = fence;
+                [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                  HandleCompletedError(cb, tracked_signals);
+                  if (tracked_fence) {
+                      std::scoped_lock lock{fences_mutex};
+                      tracked_fence->signaled.store(true, std::memory_order_release);
+                      fences_cv.notify_all();
+                  }
+                }];
                 BbMetalResidency::Flush();
                 [cmd commit];
             }
@@ -459,21 +496,32 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
         }
         @autoreleasepool {
         MetalFrame::EndEncoders(*o);
-        if (i == last) {
-            if (signals) for (const auto& s : *signals) {
+        const std::vector<EventSignal>* cb_signals = (i == last) ? signals : nullptr;
+        const std::shared_ptr<FenceState> cb_fence = (i == last) ? fence : nullptr;
+        if (cb_signals) {
+            for (const auto& s : *cb_signals) {
                 [o->cmd encodeSignalEvent:s.event value:s.value];
             }
-            CompleteFence(o->cmd, fence);
         }
         MetalFrame::RetainFencesUntilDone(*o);
         MetalFrame::ReturnScratchWhenDone(*o);
-        if (!o->keep.empty()) {
-            // Our temporary buffers live until the GPU is done with them.
-            __block std::vector<id<MTLBuffer>> keep = std::move(o->keep);
-            [o->cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-              MetalFrame::TimedRelease("temporary buffers", keep);
-            }];
+        __block std::vector<id<MTLBuffer>> keep = std::move(o->keep);
+        __block std::vector<EventSignal> tracked_signals;
+        if (cb_signals && !cb_signals->empty()) {
+            tracked_signals = *cb_signals;
         }
+        __block std::shared_ptr<FenceState> tracked_fence = cb_fence;
+        [o->cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+          HandleCompletedError(completed, tracked_signals);
+          if (tracked_fence) {
+              std::scoped_lock lock{fences_mutex};
+              tracked_fence->signaled.store(true, std::memory_order_release);
+              fences_cv.notify_all();
+          }
+          if (!keep.empty()) {
+              MetalFrame::TimedRelease("temporary buffers", keep);
+          }
+        }];
         BbMetalResidency::Flush();
         [o->cmd commit];
         }
@@ -544,6 +592,9 @@ bool SubmitInMetal(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
     }();
     if (!enabled || (fence && !FenceOf(fence))) {
         return false;
+    }
+    if (bb_app_is_backgrounded()) {
+        bb_app_wait_foreground();
     }
     // One at a time: a submit's values are committed before another can count on them.
     static std::mutex submit_mutex;
@@ -630,6 +681,9 @@ struct Hook<I, R (*)(A...)> {
                 stripped[s].commandBufferCount = uint32_t(kept[s].size());
                 stripped[s].pCommandBuffers = kept[s].data();
             }
+            if (bb_app_is_backgrounded()) {
+                bb_app_wait_foreground();
+            }
             for (uint32_t s = 0; s < count; ++s) {
                 CommitOwned(submits[s].commandBufferCount,
                             [&](uint32_t i) { return submits[s].pCommandBuffers[i]; });
@@ -638,6 +692,9 @@ struct Hook<I, R (*)(A...)> {
         } else if constexpr (I == Id_vkQueueSubmit2 || I == Id_vkQueueSubmit2KHR) {
             Report();
             const auto [vkqueue, count, submits, fence] = std::tuple{args...};
+            if (bb_app_is_backgrounded()) {
+                bb_app_wait_foreground();
+            }
             for (uint32_t s = 0; s < count; ++s) {
                 CommitOwned(submits[s].commandBufferInfoCount, [&](uint32_t i) {
                     return submits[s].pCommandBufferInfos[i].commandBuffer;
@@ -1607,6 +1664,9 @@ VKAPI_ATTR void VKAPI_CALL NativeGetDeviceQueue(VkDevice, uint32_t, uint32_t, Vk
     *out = reinterpret_cast<VkQueue>(NativeQueueTag);
 }
 VKAPI_ATTR VkResult VKAPI_CALL NativeWaitIdle(VkDevice) {
+    if (bb_app_is_backgrounded()) {
+        bb_app_wait_foreground();
+    }
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
     if (!cmd) return VK_ERROR_DEVICE_LOST;
     [cmd commit];

@@ -336,6 +336,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     EndRendering();
     CarrySuspend(false);
     is_rendering = true;
+    ++pass_epoch;
     render_state = new_state;
     // bbport (BB_HOIST_COPIES): room before the pass's first command for copies hoisted there.
     pass_anchor = {};
@@ -458,6 +459,7 @@ __attribute__((noinline)) void Scheduler::EndRendering() {
     }
     CarrySuspend(true);
     is_rendering = false;
+    ++pass_epoch;
     Record([enc = encoder](vk::CommandBuffer cmdbuf) { enc->EndRendering(cmdbuf); });
     if (pass_label_open) {
         pass_label_open = false;
@@ -684,6 +686,7 @@ void Scheduler::WaitHostCopies() {
 
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
+    ++pass_epoch;
     if (workers.empty()) {
         return;
     }
@@ -720,6 +723,7 @@ void Scheduler::MaybeSplit() {
         CarrySuspend(true);
         Record([enc = encoder](vk::CommandBuffer cmdbuf) { enc->EndRendering(cmdbuf); });
         is_rendering = false;
+        ++pass_epoch;
         resume_rendering = true;
     } else {
         CarrySuspend(false);
@@ -877,6 +881,7 @@ void Scheduler::EnterDirectMode() {
             CarrySuspend(true);
             Record([enc = encoder](vk::CommandBuffer cmdbuf) { enc->EndRendering(cmdbuf); });
             is_rendering = false;
+            ++pass_epoch;
             resume_rendering = true;
         } else {
             CarrySuspend(false);
@@ -935,6 +940,7 @@ void Scheduler::LeaveDirectSegment() {
         CarrySuspend(true);
         encoder->EndRendering(current_cmdbuf);
         is_rendering = false;
+        ++pass_epoch;
         resume_rendering = true;
     } else {
         CarrySuspend(false);
@@ -1021,7 +1027,11 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
         return !worker.queue.empty() || OrderedReady();
     };
     static const u32 spin_us = [] {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        const u32 fallback = 0u;
+#else
         const u32 fallback = BbThreads::Available() >= 12 ? 200u : 20u;
+#endif
         const char* env = std::getenv("BB_RECORDER_SPIN_US");
         if (!env || !*env) {
             return fallback;
@@ -1285,6 +1295,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
+    ++pass_epoch;
     if (async_submit) {
         SubmitAsync(info);
         return;

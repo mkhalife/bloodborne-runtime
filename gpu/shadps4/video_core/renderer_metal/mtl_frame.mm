@@ -6,6 +6,7 @@
 #include <xxhash.h>
 #include <mach-o/dyld.h>
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <unordered_set>
 #include <string>
 #include <set>
+#include "platform.h"
 #include "video_core/renderer_backend/binding.h"
 #include "video_core/renderer_metal/mtl_frame.h"
 #include "video_core/renderer_metal/mtl_recorder.h"
@@ -71,6 +73,7 @@ struct ViewInfo {
     VkImageSubresourceRange range;
 };
 std::unordered_map<VkImageView, ViewInfo> view_infos;
+std::atomic<u64> view_infos_generation{0};
 /// Buffers the shaders reach by device address (the guest arena, the BDA page table, ...):
 /// kept resident via the residency set. When fenced ordering is off (or BB_METAL_RENDER_WRITES=1),
 /// encoders also declare buffers >= 16 MiB via useResources for hazard tracking.
@@ -315,19 +318,22 @@ void* TextureOfImage(VkImage image) {
         return nullptr;
     }
     // Copies, clears and blits name the same images over and over.
-    thread_local VkImage cached_image = VK_NULL_HANDLE;
-    thread_local __unsafe_unretained id<MTLTexture> cached_texture = nil;
-    thread_local u64 cached_generation = ~0ull;
+    struct Entry {
+        VkImage key{};
+        __unsafe_unretained id<MTLTexture> val{};
+        u64 gen{~0ull};
+    };
+    thread_local std::array<Entry, 64> cache{};
     const u64 generation = images_generation.load(std::memory_order_acquire);
-    if (image == cached_image && generation == cached_generation) {
-        return (__bridge void*)cached_texture;
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(image), 58)];
+    if (slot.key == image && slot.gen == generation) {
+        return (__bridge void*)slot.val;
     }
     {
         std::shared_lock lock{images_mutex};
+        const u64 locked_gen = images_generation.load(std::memory_order_relaxed);
         if (auto it = image_textures.find(image); it != image_textures.end()) {
-            cached_image = image;
-            cached_texture = it->second;
-            cached_generation = generation;
+            slot = {image, it->second, locked_gen};
             return (__bridge void*)it->second;
         }
     }
@@ -1410,17 +1416,41 @@ void ReturnScratchWhenDone(Owned& o) {
 }
 
 void CommitChunk(Owned& o) {
+    assert(!o.defer_active);
     EndEncoders(o);
     RetainFencesUntilDone(o);
     ReturnScratchWhenDone(o);
     if (!o.keep.empty()) {
         __block std::vector<id<MTLBuffer>> keep = std::move(o.keep);
         o.keep.clear();
+        // Re-retain any still-bound fallback vertex/index buffer for the next chunk before the
+        // committed chunk's completion handler can release `keep`.
+        const auto keep_if_temporary = [](Owned& dst, const std::vector<id<MTLBuffer>>& keep_vec,
+                                          __unsafe_unretained id<MTLBuffer> buf) {
+            if (!buf) {
+                return;
+            }
+            for (id<MTLBuffer> k : keep_vec) {
+                if (k == buf) {
+                    if (std::find(dst.keep.begin(), dst.keep.end(), k) == dst.keep.end()) {
+                        dst.keep.push_back(k);
+                    }
+                    break;
+                }
+            }
+        };
+        for (const auto& vb : o.vertex_buffers) {
+            keep_if_temporary(o, keep, vb.buffer);
+        }
+        keep_if_temporary(o, keep, o.index_buffer);
         [o.cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
           MetalFrame::TimedRelease("temporary buffers", keep);
         }];
     }
     BbMetalResidency::Flush();
+    if (bb_app_is_backgrounded()) {
+        bb_app_wait_foreground();
+    }
     [o.cmd commit];
     ResetOrderState(o);
     o.cmd = [queue commandBufferWithUnretainedReferences];
@@ -1509,6 +1539,7 @@ void ImageViewCreated(VkImageView view, const VkImageViewCreateInfo* info) {
     }
     std::scoped_lock lock{maps_mutex};
     view_infos[view] = {info->image, info->format, info->subresourceRange};
+    view_infos_generation.fetch_add(1, std::memory_order_release);
     {
         // Which views MoltenVK still makes (images Metal does not make), once per kind.
         static std::set<std::pair<int, int>> kinds;
@@ -1537,6 +1568,7 @@ void ImageViewDestroyed(VkImageView view) {
     }
     std::scoped_lock lock{maps_mutex};
     view_infos.erase(view);
+    view_infos_generation.fetch_add(1, std::memory_order_release);
     slice_views.erase(view);
     slice_views_count.store(slice_views.size(), std::memory_order_release);
 }
@@ -1663,6 +1695,7 @@ bool MakeView(VkImageView view, const VkImageViewCreateInfo* info) {
     }
     std::scoped_lock lock{maps_mutex};
     view_infos[view] = {info->image, info->format, range};
+    view_infos_generation.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1889,30 +1922,57 @@ namespace {
 /// when it has the view's pixel format (MoltenVK's exported view textures can lack render-target
 /// usage), else the view's.
 struct Attachment {
-    id<MTLTexture> texture;
+    __unsafe_unretained id<MTLTexture> texture{};
     u32 level{}, slice{};
 };
 Attachment AttachmentOf(VkImageView view) {
     NoteSliceView(view, "drawn into (a render target)");
+    struct Entry {
+        VkImageView key{};
+        __unsafe_unretained id<MTLTexture> texture{};
+        u32 level{};
+        u32 slice{};
+        u64 vi_gen{~0ull};
+        u64 v_gen{~0ull};
+        u64 img_gen{~0ull};
+    };
+    thread_local std::array<Entry, 64> cache{};
+    const u64 vi_gen = view_infos_generation.load(std::memory_order_acquire);
+    const u64 v_gen = views_generation.load(std::memory_order_acquire);
+    const u64 img_gen = images_generation.load(std::memory_order_acquire);
+    Entry& slot = cache[HandleHashSlot(reinterpret_cast<uintptr_t>(view), 58)];
+    if (slot.key == view && slot.vi_gen == vi_gen && slot.v_gen == v_gen &&
+        slot.img_gen == img_gen) {
+        return {slot.texture, slot.level, slot.slice};
+    }
     ViewInfo vi{};
     bool known = false;
+    u64 locked_vi_gen = 0;
     {
         std::scoped_lock lock{maps_mutex};
+        locked_vi_gen = view_infos_generation.load(std::memory_order_relaxed);
         if (auto it = view_infos.find(view); it != view_infos.end()) {
             vi = it->second;
             known = true;
         }
     }
+    const u64 cur_v_gen = views_generation.load(std::memory_order_acquire);
     __unsafe_unretained id<MTLTexture> view_texture =
         (__bridge id<MTLTexture>)TextureOfView(view);
+    const u64 cur_img_gen = images_generation.load(std::memory_order_acquire);
+    Attachment result{view_texture, 0, 0};
     if (known) {
         __unsafe_unretained id<MTLTexture> image =
             (__bridge id<MTLTexture>)TextureOfImage(vi.image);
         if (image && (!view_texture || image.pixelFormat == view_texture.pixelFormat)) {
-            return {image, vi.range.baseMipLevel, vi.range.baseArrayLayer};
+            result = {image, vi.range.baseMipLevel, vi.range.baseArrayLayer};
         }
     }
-    return {view_texture, 0, 0};
+    if (result.texture) {
+        slot = {view, result.texture, result.level, result.slice, locked_vi_gen, cur_v_gen,
+                cur_img_gen};
+    }
+    return result;
 }
 } // namespace
 
@@ -1971,6 +2031,8 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     bool any = false;
     bool clears = false;
     bool all_load_store = true;
+    u64 shape_fmts = 0;
+    u64 shape_depth_fmt = 0;
     for (u32 i = 0; i < info->colorAttachmentCount; ++i) {
         const VkRenderingAttachmentInfo& a = info->pColorAttachments[i];
         const Attachment at = a.imageView ? AttachmentOf(a.imageView) : Attachment{};
@@ -1979,6 +2041,9 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
             continue;
         }
         any = true;
+        if (i < 8) {
+            shape_fmts = shape_fmts * 1315423911ull + u64(texture.pixelFormat) + (u64(i + 1) << 16);
+        }
         auto* ca = rp.colorAttachments[i];
         ca.texture = texture;
         ca.level = at.level;
@@ -2001,6 +2066,7 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
         const Attachment at = AttachmentOf(depth->imageView);
         if (id<MTLTexture> texture = at.texture) {
             any = true;
+            shape_depth_fmt = u64(texture.pixelFormat);
             auto* da = rp.depthAttachment;
             da.texture = texture;
             da.level = at.level;
@@ -2049,6 +2115,19 @@ void BeginRendering(Owned& o, const VkRenderingInfo* info) {
     }
     o.target_width = width;
     o.target_height = height;
+    {
+        u64 h = (u64(width) << 32) | u64(height);
+        h ^= 0x9e3779b97f4a7c15ull;
+        u64 fmts = shape_fmts;
+        if (shape_depth_fmt) {
+            fmts ^= (shape_depth_fmt * 0xbf58476d1ce4e5b9ull);
+        }
+        h ^= fmts;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 27;
+        o.pass_shape_key = h ? h : 1;
+    }
     o.viewports_dirty = true;
     o.scissors_dirty = true;
     o.last_scissor_empty = false;
@@ -2086,6 +2165,7 @@ void EndRendering(Owned& o) {
     o.pass = nil;
     o.pass_first = nil;
     o.pass_reopen_ready = false;
+    o.pass_shape_key = 0;
     // BB_METAL_CHUNK=<draws> (default 0: off): commit partway through the frame. Off because the
     // renderer writes guest data into GPU memory from the CPU while it records (host copies),
     // assuming nothing of the frame runs before the submit: an early chunk read data meant for

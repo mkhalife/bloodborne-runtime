@@ -141,6 +141,8 @@ public:
     [[nodiscard]] virtual const RenderState& CurrentPass() const = 0;
     /// A pass with `state`'s targets is open (BeginPass would continue it).
     [[nodiscard]] virtual bool InPassWith(const RenderState& state) const = 0;
+    /// Monotonic epoch bumped whenever the open render pass begins, ends, or resets.
+    [[nodiscard]] virtual u64 PassEpoch() const noexcept = 0;
     /// BeginPass(state) would start a new pass.
     [[nodiscard]] virtual bool WillBeginPass(const RenderState& state) const = 0;
     /// The next BeginPass starts a new pass (a deferred clear taken as its load action).

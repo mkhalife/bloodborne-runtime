@@ -286,6 +286,10 @@ bool CommandRecorder::InPassWith(const Backend::RenderState& state) const {
     return scheduler.IsRenderingWith(state);
 }
 
+u64 CommandRecorder::PassEpoch() const noexcept {
+    return scheduler.PassEpoch();
+}
+
 bool CommandRecorder::WillBeginPass(const Backend::RenderState& state) const {
     return scheduler.WillBeginRendering(state);
 }

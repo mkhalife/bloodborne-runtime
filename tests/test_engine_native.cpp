@@ -58,10 +58,14 @@ struct BbCpu {
     uint8_t v1[0x20];
     uint8_t pad_fs[0x298 - 0xd0];
     uint64_t fs_base;
-    uint8_t tail[0x20];
+    uint64_t gs_base;
+    uint64_t tcb;
+    uint8_t tail[0x10];
 };
 static_assert(offsetof(BbCpu, v0) == 0x90, "BbCpu::v0 offset mismatch");
 static_assert(offsetof(BbCpu, v1) == 0xb0, "BbCpu::v1 offset mismatch");
+static_assert(offsetof(BbCpu, fs_base) == 0x298, "BbCpu::fs_base offset mismatch");
+static_assert(offsetof(BbCpu, tcb) == 0x2a8, "BbCpu::tcb offset mismatch");
 
 using BbNativeRc = void (*)(BbCpu *);
 
@@ -101,6 +105,20 @@ static uint64_t g_mock_refill_second = 0;
 static int g_mock_refill_calls = 0;
 static uint64_t g_mock_flush_handle = 0;
 static uint64_t g_mock_ef_assert_fn = 0;
+static int32_t g_mock_mutex_lock_ret = 0;
+static int32_t g_mock_mutex_unlock_ret = 0;
+static int32_t g_mock_rw_rdlock_ret = 0;
+static int32_t g_mock_rw_unlock_ret = 0;
+static int g_mock_mutex_lock_calls = 0;
+static int g_mock_mutex_unlock_calls = 0;
+static int g_mock_rw_rdlock_calls = 0;
+static int g_mock_rw_unlock_calls = 0;
+static uint64_t g_mock_commit_vb_fb_ret = 0;
+static uint64_t g_mock_heap_mgr_ret = 0;
+static uint64_t g_mock_heap_miss_ret = 0;
+static uint64_t g_mock_custom_vfn_ret = 0;
+static uint32_t g_mock_last_clear[2]{};
+static uint64_t g_mock_fmt_bytes_ret = 0;
 
 static constexpr uint64_t OFF_UPLOAD_CONST = 0x26adb90u;
 static constexpr size_t SZ_UPLOAD_CONST = 557u;
@@ -230,8 +248,70 @@ static constexpr size_t SZ_RET0_LEAF = 0x003u;
 static constexpr uint64_t OFF_NOP_LEAF = 0x292a8e0u;
 static constexpr size_t SZ_NOP_LEAF = 0x001u;
 
+static constexpr uint64_t OFF_COMMIT_VB = 0x26cfcf0u;
+static constexpr size_t SZ_COMMIT_VB = 0x5d2u;
+static constexpr uint64_t OFF_COMMIT_VB_FB = 0x26d0ff0u;
+static constexpr uint64_t OFF_GNM_GET_BASE = 0x1071180u;
+static constexpr size_t SZ_GNM_GET_BASE = 0x014u;
+static constexpr uint64_t OFF_GNM_SET_BASE = 0x1070710u;
+static constexpr size_t SZ_GNM_SET_BASE = 0x01au;
+static constexpr uint64_t OFF_GNM_SET_STRIDE = 0x1070730u;
+static constexpr size_t SZ_GNM_SET_STRIDE = 0x017u;
+static constexpr uint64_t OFF_GNM_SET_NUM_ELEM = 0x10707b0u;
+static constexpr size_t SZ_GNM_SET_NUM_ELEM = 0x004u;
+static constexpr uint64_t OFF_GNM_SET_MEM_TYPE = 0x10710c0u;
+static constexpr size_t SZ_GNM_SET_MEM_TYPE = 0x045u;
+static constexpr uint64_t OFF_GNM_SET_VSH_SHARP = 0x10761a0u;
+static constexpr uint64_t OFF_GNM_SET_PTR_USER = 0x1076390u;
+
+static constexpr uint64_t OFF_LIGHT_MUTEX_LOCK = 0x207ee90u;
+static constexpr size_t SZ_LIGHT_MUTEX_LOCK = 0x0e2u;
+static constexpr uint64_t OFF_LIGHT_MUTEX_UNLOCK = 0x207f070u;
+static constexpr size_t SZ_LIGHT_MUTEX_UNLOCK = 0x07cu;
+static constexpr uint64_t OFF_MUTEX_LOCK_PLT = 0x2bbfef8u;
+static constexpr uint64_t OFF_MUTEX_UNLOCK_PLT = 0x2bbff08u;
+
+static constexpr uint64_t OFF_MAT_HAS_X = 0x21c4200u;
+static constexpr size_t SZ_MAT_HAS_X = 0x047u;
+static constexpr uint64_t OFF_MAT_END = 0x21c41a0u;
+static constexpr size_t SZ_MAT_END = 0x052u;
+
+static constexpr uint64_t OFF_HEAP_OF_PTR = 0x207b720u;
+static constexpr size_t SZ_HEAP_OF_PTR = 0x152u;
+static constexpr uint64_t OFF_HEAP_GET_MGR = 0x207bbf0u;
+static constexpr uint64_t OFF_HEAP_MGR_PTR = 0x56a1c10u;
+static constexpr uint64_t OFF_HEAP_MGR_INIT = 0x56a1c0bu;
+static constexpr uint64_t OFF_HEAP_TLS_SLOT = 0x53e4568u;
+static constexpr uint64_t OFF_HEAP_RDLOCK_FN = 0x207f640u;
+static constexpr uint64_t OFF_HEAP_MISS_FN = 0x207fa50u;
+static constexpr uint64_t OFF_RWLOCK_UNLOCK_PLT = 0x2bc0ca8u;
+
+static constexpr uint64_t OFF_RES_MAP_FIND = 0x26ae840u;
+static constexpr size_t SZ_RES_MAP_FIND = 0x0c0u;
+static constexpr uint64_t OFF_BIND_GFX_STAGE = 0x26d04e0u;
+static constexpr size_t SZ_BIND_GFX_STAGE = 0x174u;
+static constexpr uint64_t OFF_ZERO_CLEAR = 0x268f210u;
+static constexpr size_t SZ_ZERO_CLEAR = 0x043u;
+static constexpr uint64_t OFF_APPLY_CLEAR_COLORS = 0x26d1f80u;
+static constexpr size_t SZ_APPLY_CLEAR_COLORS = 0x182u;
+static constexpr uint64_t OFF_FMT_BYTES = 0x2164ed0u;
+static constexpr size_t SZ_FMT_BYTES = 0x019u;
+static constexpr uint64_t OFF_FMT_BYTES_TABLE = 0x47388d0u;
+static constexpr uint64_t OFF_GNM_SET_CLEAR_COLOR = 0x1073840u;
+static constexpr uint64_t OFF_LIST_FLAG_QUERY = 0x12ec5a0u;
+static constexpr size_t SZ_LIST_FLAG_QUERY = 0x0bfu;
+static constexpr uint64_t OFF_VEC88_FIND = 0x0f89b60u;
+static constexpr size_t SZ_VEC88_FIND = 0x054u;
+static constexpr uint64_t OFF_VSNPRINTF_WIDE = 0x20e77f0u;
+static constexpr size_t SZ_VSNPRINTF_WIDE = 0x0fdu;
+static constexpr uint64_t OFF_STR_WIDE_NULL = 0x47384b4u;
+static constexpr uint64_t OFF_MB_TO_WIDE_LEN = 0x20e2ff0u;
+static constexpr size_t SZ_MB_TO_WIDE_LEN = 0x2f4u;
+
 static constexpr uint64_t OFF_FAKE_VTBL_68 = 0x3333068u;
 static constexpr uint64_t OFF_FAKE_VTBL_88 = 0x3333088u;
+static constexpr uint64_t OFF_CUSTOM_VFN1 = 0x3334001u;
+static constexpr uint64_t OFF_CUSTOM_VFN3 = 0x3334003u;
 
 extern "C" {
 void runtime_engine_native_load(uint64_t image_base);
@@ -240,9 +320,28 @@ void runtime_engine_native_set_test_base(uint64_t image_base, int has_yebis_fact
 void runtime_engine_native_set_test_upload_const(int has_upload_const);
 void runtime_engine_native_set_test_upload_fast(int direct_memcpy, int has_alloc_bucket);
 void runtime_engine_native_set_test_gparam_lerp_mask(uint32_t mask);
+void runtime_engine_native_set_test_sync_flags(int has_mutex_is_init, int has_ret0, int has_nop,
+                                               int has_heap_mgr_fast, int has_fmt_bytes);
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                           uint64_t *out_offsets, size_t *out_sizes,
                                           int max_count, int *out_count);
+
+static int32_t mock_host_mutex_lock(void *) { ++g_mock_mutex_lock_calls; return g_mock_mutex_lock_ret; }
+static int32_t mock_host_mutex_unlock(void *) { ++g_mock_mutex_unlock_calls; return g_mock_mutex_unlock_ret; }
+static int32_t mock_host_rw_rdlock(void *) { ++g_mock_rw_rdlock_calls; return g_mock_rw_rdlock_ret; }
+static int32_t mock_host_rw_unlock(void *) { ++g_mock_rw_unlock_calls; return g_mock_rw_unlock_ret; }
+
+uintptr_t runtime_mutex_resolve(const char *name) {
+    if (std::strcmp(name, "9UK1vLZQft4#p#J") == 0) return reinterpret_cast<uintptr_t>(mock_host_mutex_lock);
+    if (std::strcmp(name, "tn3VlD0hG60#p#J") == 0) return reinterpret_cast<uintptr_t>(mock_host_mutex_unlock);
+    return 0;
+}
+
+uintptr_t runtime_rwlock_resolve(const char *name) {
+    if (std::strcmp(name, "Ox9i0c7L5w0#p#J") == 0) return reinterpret_cast<uintptr_t>(mock_host_rw_rdlock);
+    if (std::strcmp(name, "+L98PIbGttk#p#J") == 0) return reinterpret_cast<uintptr_t>(mock_host_rw_unlock);
+    return 0;
+}
 
 void runtime_guest_memcpy(void *dst, const void *src, size_t size) {
     ++g_mock_guest_memcpy_calls;
@@ -368,6 +467,59 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     }
     if (off == 0x1234000u) {
         assert(count == 2);
+        return 0;
+    }
+    if (off == OFF_COMMIT_VB_FB) {
+        assert(count == 2);
+        return g_mock_commit_vb_fb_ret;
+    }
+    if (off == OFF_GNM_SET_VSH_SHARP || off == OFF_GNM_SET_PTR_USER) {
+        assert(count == 4);
+        return 0;
+    }
+    if (off == OFF_EVENT_FLAG_ASSERT) {
+        assert(count == 3);
+        return 0;
+    }
+    if (off == OFF_MUTEX_LOCK_PLT) {
+        assert(count == 1);
+        return static_cast<uint32_t>(g_mock_mutex_lock_ret);
+    }
+    if (off == OFF_MUTEX_UNLOCK_PLT) {
+        assert(count == 1);
+        return static_cast<uint32_t>(g_mock_mutex_unlock_ret);
+    }
+    if (off == OFF_CUSTOM_VFN1) {
+        assert(count == 1);
+        return g_mock_custom_vfn_ret;
+    }
+    if (off == OFF_CUSTOM_VFN3) {
+        assert(count == 3);
+        return 0;
+    }
+    if (off == OFF_HEAP_GET_MGR) {
+        assert(count == 0);
+        return g_mock_heap_mgr_ret;
+    }
+    if (off == OFF_HEAP_RDLOCK_FN) {
+        assert(count == 2);
+        return 0;
+    }
+    if (off == OFF_HEAP_MISS_FN) {
+        assert(count == 1);
+        return g_mock_heap_miss_ret;
+    }
+    if (off == OFF_RWLOCK_UNLOCK_PLT) {
+        assert(count == 1);
+        return static_cast<uint32_t>(g_mock_rw_unlock_ret);
+    }
+    if (off == OFF_FMT_BYTES) {
+        assert(count == 1);
+        return g_mock_fmt_bytes_ret;
+    }
+    if (off == OFF_GNM_SET_CLEAR_COLOR) {
+        assert(count == 3);
+        std::memcpy(g_mock_last_clear, reinterpret_cast<const void *>(args[2]), 8);
         return 0;
     }
     std::fprintf(stderr, "Unexpected mocked bbcpu_call offset 0x%llx\n",
@@ -600,6 +752,29 @@ void test_live_eboot_hashes() {
     load_slice(OFF_MUTEX_IS_INIT, SZ_MUTEX_IS_INIT);
     load_slice(OFF_RET0_LEAF, SZ_RET0_LEAF);
     load_slice(OFF_NOP_LEAF, SZ_NOP_LEAF);
+    load_slice(OFF_COMMIT_VB, SZ_COMMIT_VB);
+    load_slice(OFF_GNM_GET_BASE, SZ_GNM_GET_BASE);
+    load_slice(OFF_GNM_SET_BASE, SZ_GNM_SET_BASE);
+    load_slice(OFF_GNM_SET_STRIDE, SZ_GNM_SET_STRIDE);
+    load_slice(OFF_GNM_SET_NUM_ELEM, SZ_GNM_SET_NUM_ELEM);
+    load_slice(OFF_GNM_SET_MEM_TYPE, SZ_GNM_SET_MEM_TYPE);
+    load_slice(OFF_LIGHT_MUTEX_LOCK, SZ_LIGHT_MUTEX_LOCK);
+    load_slice(OFF_LIGHT_MUTEX_UNLOCK, SZ_LIGHT_MUTEX_UNLOCK);
+    load_slice(OFF_MAT_HAS_X, SZ_MAT_HAS_X);
+    load_slice(OFF_MAT_END, SZ_MAT_END);
+    load_slice(OFF_HEAP_OF_PTR, SZ_HEAP_OF_PTR);
+    load_slice(0x207bc01u, 0x07u);
+    load_slice(0x207bdaeu, 0x0eu);
+    load_slice(0x207bfc5u, 0x12u);
+    load_slice(OFF_RES_MAP_FIND, SZ_RES_MAP_FIND);
+    load_slice(OFF_BIND_GFX_STAGE, SZ_BIND_GFX_STAGE);
+    load_slice(OFF_ZERO_CLEAR, SZ_ZERO_CLEAR);
+    load_slice(OFF_APPLY_CLEAR_COLORS, SZ_APPLY_CLEAR_COLORS);
+    load_slice(OFF_FMT_BYTES, SZ_FMT_BYTES);
+    load_slice(OFF_LIST_FLAG_QUERY, SZ_LIST_FLAG_QUERY);
+    load_slice(OFF_VEC88_FIND, SZ_VEC88_FIND);
+    load_slice(OFF_VSNPRINTF_WIDE, SZ_VSNPRINTF_WIDE);
+    load_slice(OFF_MB_TO_WIDE_LEN, SZ_MB_TO_WIDE_LEN);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -612,7 +787,7 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 32);
+    assert(g_hooks.size() == 46);
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
     assert(g_hooks.count(base + OFF_SKIN_UPDATE) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
@@ -647,6 +822,28 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_MUTEX_IS_INIT].excl_size == SZ_MUTEX_IS_INIT);
     assert(g_hooks[base + OFF_RET0_LEAF].excl_size == SZ_RET0_LEAF);
     assert(g_hooks[base + OFF_NOP_LEAF].excl_size == SZ_NOP_LEAF);
+    assert(g_hooks[base + OFF_COMMIT_VB].excl_size == SZ_COMMIT_VB);
+    assert(g_hooks[base + OFF_LIGHT_MUTEX_LOCK].excl_size == SZ_LIGHT_MUTEX_LOCK);
+    assert(g_hooks[base + OFF_LIGHT_MUTEX_UNLOCK].excl_size == SZ_LIGHT_MUTEX_UNLOCK);
+    assert(g_hooks[base + OFF_MAT_HAS_X].excl_size == SZ_MAT_HAS_X);
+    assert(g_hooks[base + OFF_MAT_END].excl_size == SZ_MAT_END);
+    assert(g_hooks[base + OFF_HEAP_OF_PTR].excl_size == SZ_HEAP_OF_PTR);
+    assert(g_hooks[base + OFF_RES_MAP_FIND].excl_size == SZ_RES_MAP_FIND);
+    assert(g_hooks[base + OFF_BIND_GFX_STAGE].excl_size == SZ_BIND_GFX_STAGE);
+    assert(g_hooks[base + OFF_ZERO_CLEAR].excl_size == SZ_ZERO_CLEAR);
+    assert(g_hooks[base + OFF_APPLY_CLEAR_COLORS].excl_size == SZ_APPLY_CLEAR_COLORS);
+    assert(g_hooks[base + OFF_LIST_FLAG_QUERY].excl_size == SZ_LIST_FLAG_QUERY);
+    assert(g_hooks[base + OFF_VEC88_FIND].excl_size == SZ_VEC88_FIND);
+    assert(g_hooks[base + OFF_VSNPRINTF_WIDE].excl_size == SZ_VSNPRINTF_WIDE);
+    assert(g_hooks[base + OFF_MB_TO_WIDE_LEN].excl_size == SZ_MB_TO_WIDE_LEN);
+
+    // Post-patch_fs_loads check for 0x207b720 (0x64 -> 0x65 at +0x16).
+    image[OFF_HEAP_OF_PTR + 0x16] = 0x65u;
+    g_hooks.clear();
+    runtime_engine_native_load(base);
+    assert(g_hooks.size() == 46);
+    assert(g_hooks.count(base + OFF_HEAP_OF_PTR) == 1);
+    image[OFF_HEAP_OF_PTR + 0x16] = 0x64u;
 
     // 1-byte flip rejection check on each kernel and helper.
     auto check_flip = [&](uint64_t off, uint64_t target_disabled, size_t expected_remaining) {
@@ -657,43 +854,62 @@ void test_live_eboot_hashes() {
         assert(g_hooks.count(base + target_disabled) == 0);
         image[off] ^= 0x55u;
     };
-    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 31);
-    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 31);
-    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 31);
-    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 31);
-    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 31);
-    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 30); // disables occUpdate too
-    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 31);
-    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 31);
-    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 31);
-    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 31);
-    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 31);
-    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 31);
-    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 31);
-    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 31);
-    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 31);
-    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 31);
-    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 31);
-    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 31);
-    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 31);
-    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 31);
-    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 31);
-    check_flip(OFF_FD4_RESREPO_FIND + 4, OFF_FD4_RESREPO_FIND, 31);
-    check_flip(OFF_FD4_RESNAME_EQUALS + 4, OFF_FD4_RESNAME_EQUALS, 30); // disables resRepoFind too
-    check_flip(OFF_EVENT_FLAG_GET + 4, OFF_EVENT_FLAG_GET, 31);
-    check_flip(OFF_HASHSET13_SCAN + 4, OFF_HASHSET13_SCAN, 31);
-    check_flip(OFF_SET_PIXEL_TEX + 4, OFF_SET_PIXEL_TEX, 31);
-    check_flip(OFF_SET_PIXEL_CB + 4, OFF_SET_PIXEL_CB, 31);
-    check_flip(OFF_SET_DOMAIN_CB + 4, OFF_SET_DOMAIN_CB, 31);
-    check_flip(OFF_SET_VERTEX_CB + 4, OFF_SET_VERTEX_CB, 31);
-    check_flip(OFF_AABB_OBB_INTERSECT + 4, OFF_AABB_OBB_INTERSECT, 31);
-    check_flip(OFF_DLHEAP_ALLOC + 4, OFF_DLHEAP_ALLOC, 31);
-    check_flip(OFF_DLHEAP_FREE + 4, OFF_DLHEAP_FREE, 31);
-    check_flip(OFF_DLHEAP_ALLOC_ALIGNED + 4, OFF_DLHEAP_ALLOC_ALIGNED, 31);
-    check_flip(OFF_STD_SORT_PAIR16 + 4, OFF_STD_SORT_PAIR16, 31);
-    check_flip(OFF_MUTEX_IS_INIT + 0, OFF_MUTEX_IS_INIT, 31);
-    check_flip(OFF_RET0_LEAF + 0, OFF_RET0_LEAF, 31);
-    check_flip(OFF_NOP_LEAF + 0, OFF_NOP_LEAF, 31);
+    check_flip(OFF_YEBIS_WRAP + 10, OFF_YEBIS_WRAP, 45);
+    check_flip(OFF_FRUSTUM_TEST + 4, OFF_FRUSTUM_TEST, 45);
+    check_flip(OFF_MAT_APPLY_TEX + 4, OFF_MAT_APPLY_TEX, 45);
+    check_flip(OFF_MAT_APPLY_TEX_ONE + 4, OFF_MAT_APPLY_TEX, 45);
+    check_flip(OFF_UPDATE_CB + 4, OFF_UPDATE_CB, 45);
+    check_flip(OFF_OCC_MARK_INVIS + 4, OFF_OCC_MARK_INVIS, 44); // disables occUpdate too
+    check_flip(OFF_OCC_UPDATE + 4, OFF_OCC_UPDATE, 45);
+    check_flip(OFF_OCC_MARK_VIS + 4, OFF_OCC_UPDATE, 45);
+    check_flip(OFF_OCC_MARK_STATE6 + 4, OFF_OCC_UPDATE, 45);
+    check_flip(OFF_OCC_PUSH_BACK + 4, OFF_OCC_UPDATE, 45);
+    check_flip(OFF_GPARAM_BLEND + 4, OFF_GPARAM_BLEND, 45);
+    check_flip(OFF_GPARAM_ARRAY_HELPER + 4, OFF_GPARAM_BLEND, 45);
+    check_flip(OFF_ALLOC_BUCKET + 4, OFF_ALLOC_BUCKET, 45);
+    check_flip(OFF_FRUSTUM_AABB + 4, OFF_FRUSTUM_AABB, 45);
+    check_flip(OFF_GPARAM_LOOKUP + 4, OFF_GPARAM_LOOKUP, 45);
+    check_flip(OFF_CULL_SPHERE + 4, OFF_CULL_SPHERE, 45);
+    check_flip(OFF_CULL_BOX + 4, OFF_CULL_BOX, 45);
+    check_flip(OFF_PARAM_LOOKUP_U32 + 4, OFF_PARAM_LOOKUP_U32, 45);
+    check_flip(OFF_PARAM_GET_U32 + 4, OFF_PARAM_LOOKUP_U32, 45);
+    check_flip(OFF_PARAM_LOOKUP_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 45);
+    check_flip(OFF_PARAM_GET_PTR3 + 4, OFF_PARAM_LOOKUP_PTR3, 45);
+    check_flip(OFF_FD4_RESREPO_FIND + 4, OFF_FD4_RESREPO_FIND, 45);
+    check_flip(OFF_FD4_RESNAME_EQUALS + 4, OFF_FD4_RESNAME_EQUALS, 44); // disables resRepoFind too
+    check_flip(OFF_EVENT_FLAG_GET + 4, OFF_EVENT_FLAG_GET, 45);
+    check_flip(OFF_HASHSET13_SCAN + 4, OFF_HASHSET13_SCAN, 45);
+    check_flip(OFF_SET_PIXEL_TEX + 4, OFF_SET_PIXEL_TEX, 45);
+    check_flip(OFF_SET_PIXEL_CB + 4, OFF_SET_PIXEL_CB, 45);
+    check_flip(OFF_SET_DOMAIN_CB + 4, OFF_SET_DOMAIN_CB, 45);
+    check_flip(OFF_SET_VERTEX_CB + 4, OFF_SET_VERTEX_CB, 45);
+    check_flip(OFF_AABB_OBB_INTERSECT + 4, OFF_AABB_OBB_INTERSECT, 45);
+    check_flip(OFF_DLHEAP_ALLOC + 4, OFF_DLHEAP_ALLOC, 45);
+    check_flip(OFF_DLHEAP_FREE + 4, OFF_DLHEAP_FREE, 45);
+    check_flip(OFF_DLHEAP_ALLOC_ALIGNED + 4, OFF_DLHEAP_ALLOC_ALIGNED, 45);
+    check_flip(OFF_STD_SORT_PAIR16 + 4, OFF_STD_SORT_PAIR16, 45);
+    check_flip(OFF_MUTEX_IS_INIT + 0, OFF_MUTEX_IS_INIT, 45);
+    check_flip(OFF_RET0_LEAF + 0, OFF_RET0_LEAF, 45);
+    check_flip(OFF_NOP_LEAF + 0, OFF_NOP_LEAF, 45);
+    check_flip(OFF_COMMIT_VB + 4, OFF_COMMIT_VB, 45);
+    check_flip(OFF_GNM_GET_BASE + 2, OFF_COMMIT_VB, 45);
+    check_flip(OFF_GNM_SET_BASE + 2, OFF_COMMIT_VB, 45);
+    check_flip(OFF_GNM_SET_STRIDE + 2, OFF_COMMIT_VB, 45);
+    check_flip(OFF_GNM_SET_NUM_ELEM + 0, OFF_COMMIT_VB, 45);
+    check_flip(OFF_GNM_SET_MEM_TYPE + 2, OFF_COMMIT_VB, 45);
+    check_flip(OFF_LIGHT_MUTEX_LOCK + 4, OFF_LIGHT_MUTEX_LOCK, 45);
+    check_flip(OFF_LIGHT_MUTEX_UNLOCK + 4, OFF_LIGHT_MUTEX_UNLOCK, 45);
+    check_flip(OFF_MAT_HAS_X + 4, OFF_MAT_HAS_X, 45);
+    check_flip(OFF_MAT_END + 4, OFF_MAT_END, 45);
+    check_flip(OFF_HEAP_OF_PTR + 4, OFF_HEAP_OF_PTR, 45);
+    check_flip(OFF_RES_MAP_FIND + 4, OFF_RES_MAP_FIND, 45);
+    check_flip(OFF_BIND_GFX_STAGE + 4, OFF_BIND_GFX_STAGE, 45);
+    check_flip(OFF_ZERO_CLEAR + 4, OFF_ZERO_CLEAR, 45);
+    check_flip(OFF_APPLY_CLEAR_COLORS + 4, OFF_APPLY_CLEAR_COLORS, 45);
+    check_flip(OFF_LIST_FLAG_QUERY + 4, OFF_LIST_FLAG_QUERY, 45);
+    check_flip(OFF_VEC88_FIND + 4, OFF_VEC88_FIND, 45);
+    check_flip(OFF_VSNPRINTF_WIDE + 4, OFF_VSNPRINTF_WIDE, 45);
+    check_flip(OFF_MB_TO_WIDE_LEN + 4, OFF_MB_TO_WIDE_LEN, 45);
 
     // Flipping a lerp leaf keeps gparamBlendWorker installed (falls back via bbcpu_call_full).
     for (uint64_t leaf : {OFF_LERP_F32, OFF_LERP_F4, OFF_LERP_U32, OFF_LERP_U8_COPY,
@@ -701,14 +917,14 @@ void test_live_eboot_hashes() {
         image[leaf + 4] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == 32);
+        assert(g_hooks.size() == 46);
         assert(g_hooks.count(base + OFF_GPARAM_BLEND) == 1);
         image[leaf + 4] ^= 0x55u;
     }
 
-    // Restore full state (all 25 enabled, lerp mask = 0x7f).
+    // Restore full state (all 46 enabled, lerp mask = 0x7f).
     runtime_engine_native_set_test_gparam_lerp_mask(0x7fu);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 25 kernels + 7 helpers + 7 lerp leaves)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 46 kernels + helpers + 7 lerp leaves)\n", found);
 }
 
 void test_upload_constants(UploadFn abi_fn, BbNativeRc rc_fn) {
@@ -3022,18 +3238,639 @@ void test_trivial_leaves(MutexIsInitFn mi_abi, BbNativeRc mi_rc,
     std::printf("PASS trivial leaves (0x207ee80 mutexIsInit, 0x292a920 ret0, 0x292a8e0 nop)\n");
 }
 
+using CommitVbFn = void (*)(void *, void *, const void *, uint32_t, uint32_t);
+using LightMutexFn = int32_t (*)(void *);
+using MatHasXFn = uint8_t (*)(const void *);
+using MatEndFn = void (*)(const void *, uint64_t, uint64_t);
+using HeapOfPtrFn = uint64_t (*)(uint64_t);
+using ResMapFindFn = uint64_t (*)(const void *, const void *);
+using BindGfxStageFn = uint8_t (*)(void *, uint32_t, const void *);
+using ZeroClearFn = void (*)(const void *);
+using ApplyClearColorsFn = void (*)(void *, void *);
+using ListFlagQueryFn = uint32_t (*)(const void *, uint32_t);
+using Vec88FindFn = uint64_t (*)(const void *, uint32_t);
+using VsnprintfWideFn = uint8_t (*)(void *, const void *);
+using MbToWideLenFn = uint64_t (*)(const void *, uint64_t, const void *);
+
+void test_commit_vertex_buffers(CommitVbFn abi_fn, BbNativeRc rc_fn) {
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    runtime_engine_native_set_test_upload_fast(1, 0);
+
+    std::vector<uint8_t> state(0xb000, 0);
+    std::vector<uint8_t> ctx(0xc000, 0);
+    std::vector<uint8_t> vb_table(0x300, 0);
+    std::vector<uint8_t> buf0(0x60, 0), buf1(0x60, 0);
+    std::vector<uint8_t> alloc_dst(0x100, 0);
+    uint32_t reg_slot = 0x12u; // >= 0x10 -> user-data path
+
+    // buf0: non-dynamic (offset 0x40 == 0), size=160, stride=16 -> num_elem=10
+    put_u32(buf0.data() + 0x2c, 160u);
+    put_u64(buf0.data() + 0x20, 0x100000000ull);
+    buf0[0x40] = 0u;
+    // buf1: dynamic (offset 0x40 == 1), size=96, stride=32 -> num_elem=3
+    put_u32(buf1.data() + 0x2c, 96u);
+    buf1[0x40] = 1u;
+    g_mock_commit_vb_fb_ret = 0x200000000ull;
+
+    put_u64(vb_table.data() + 0x20 + 0 * 8, reinterpret_cast<uint64_t>(buf0.data()));
+    put_u32(vb_table.data() + 0x120 + 0 * 4, 16u);
+    put_u32(vb_table.data() + 0x1a0 + 0 * 4, 0x40u);
+    put_u64(vb_table.data() + 0x20 + 1 * 8, reinterpret_cast<uint64_t>(buf1.data()));
+    put_u32(vb_table.data() + 0x120 + 1 * 4, 32u);
+    put_u32(vb_table.data() + 0x1a0 + 1 * 4, 0x80u);
+
+    put_u32(state.data() + 0x25a0, 0x03u); // dirty bits 0 and 1
+    put_u32(state.data() + 0x25b0, 0x01u); // m1 = bit 0
+    put_u32(state.data() + 0x25b4, 0x02u); // m2 = bit 1
+    put_u32(state.data() + 0x25b8 + 0 * 4, (1u << 8) | 0u); // first=0, count=1
+    put_u32(state.data() + 0x25b8 + 1 * 4, (1u << 8) | 1u); // first=1, count=1
+    // map[0]: dst_slot=2, reg_idx=0x14 (user data)
+    put_u32(state.data() + 0x2638 + 0 * 4, (0x14u << 8) | 2u);
+    // map[1]: dst_slot=3, reg_idx=0x05
+    put_u32(state.data() + 0x2638 + 1 * 4, (0x05u << 8) | 3u);
+    // vsharp_src[0]: old_base = 0x12300000010, d3 = 0x08000000
+    put_u32(state.data() + 0x26c0 + 0, 0x00000010u);
+    put_u32(state.data() + 0x26c0 + 4, 0x00000123u);
+    put_u32(state.data() + 0x26c0 + 12, 0x08000000u);
+    // vsharp_src[1]: old_base = 0x00000000020, d3 = 0x40000000
+    put_u32(state.data() + 0x26c0 + 16, 0x00000020u);
+    put_u32(state.data() + 0x26c0 + 20, 0x00000000u);
+    put_u32(state.data() + 0x26c0 + 28, 0x40000000u);
+
+    put_u64(state.data() + 1 * 0x640 + 0x648, 0x800ull);
+    put_u64(state.data() + 1 * 0x640 + 0x30, 0x1ull);
+    put_u64(state.data() + 0x28c0, reinterpret_cast<uint64_t>(&reg_slot));
+    state[0x28cc] = 2u; // off = 0x20
+    state[0x28cd] = 2u; // len = 0x20
+
+    g_calls.clear();
+    g_mock_alloc_bucket_ret = reinterpret_cast<uint64_t>(alloc_dst.data());
+    abi_fn(state.data(), ctx.data(), vb_table.data(), 1u, 0u);
+    assert(get_u32(state.data() + 0x25a0) == 0u);
+    // m1 dst_slot 2: base = 0x100000000 + 0x12300000010 + 0x40 = 0x12400000050
+    const uint8_t *v0 = state.data() + 0xa260 + 2 * 16;
+    assert(get_u32(v0 + 0) == 0x00000050u);
+    assert((get_u32(v0 + 4) & 0xfffu) == 0x124u);
+    assert(((get_u32(v0 + 4) >> 16) & 0x3fffu) == 16u);
+    assert((get_u32(v0 + 4) & 0xf000u) == 0x3000u); // mtype=0x10, l2=0
+    assert(get_u32(v0 + 8) == 10u);
+    // user data slot 0x14 -> offset (0x14-0x10)*4 = 0x10
+    assert(get_u32(state.data() + 0xa4a0 + 0x10) == get_u32(v0 + 0));
+    assert(get_u32(state.data() + 0xa4a0 + 0x14) == get_u32(v0 + 4));
+    assert(get_u32(state.data() + 0xa4a0 + 0x18) == get_u32(v0 + 8));
+    assert(get_u32(state.data() + 0xa4a0 + 0x1c) == get_u32(v0 + 12));
+    // m2 dst_slot 3: base = 0x200000000 + 0x20 + 0x80 = 0x2000000a0, mtype=0x6e, l2=1
+    const uint8_t *v1 = state.data() + 0xa260 + 3 * 16;
+    assert(get_u32(v1 + 0) == 0x000000a0u);
+    assert((get_u32(v1 + 4) & 0xfffu) == 0x2u);
+    assert(((get_u32(v1 + 4) >> 16) & 0x3fffu) == 32u);
+    assert((get_u32(v1 + 4) & 0xf000u) == 0x8000u); // mtype=0x6e & 3 = 2 << 14, l2=1
+    assert(get_u32(v1 + 8) == 3u);
+    assert(std::memcmp(alloc_dst.data() + 0x20, state.data() + 0xa260 + 0x20, 0x20) == 0);
+    assert(get_u64(state.data() + 1 * 0x640 + 0x30) == 0x801ull);
+    assert(g_calls.size() == 2); // 0x26d0ff0 + 0x26addc0
+    assert(g_calls[0].fn == g_mock_base + OFF_COMMIT_VB_FB);
+    assert(g_calls[1].fn == g_mock_base + OFF_ALLOC_BUCKET);
+
+    // _rc path with reg_idx < 0x10 (bridges 0x10761a0 and 0x1076390).
+    reg_slot = 0x04u;
+    put_u32(state.data() + 0x2638 + 0 * 4, (0x03u << 8) | 2u);
+    put_u32(state.data() + 0x25a0, 0x03u);
+    g_calls.clear();
+    uint64_t stk[2] = {0x26cfcf000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(state.data());
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(ctx.data());
+    cpu.regs.r[2] = reinterpret_cast<uint64_t>(vb_table.data());
+    cpu.regs.r[1] = 1u;
+    cpu.regs.r[8] = 0u;
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x26cfcf000011ull);
+    assert(get_u32(state.data() + 0x25a0) == 0u);
+    assert(g_calls.size() == 4); // setVshSharp, fallback, allocBucket, setPtrUser
+    assert(g_calls[0].fn == g_mock_base + OFF_GNM_SET_VSH_SHARP);
+    assert(g_calls[3].fn == g_mock_base + OFF_GNM_SET_PTR_USER);
+    std::printf("PASS CG::ResourceBinder::commitVertexBuffers (0x26cfcf0)\n");
+}
+
+void test_light_mutex(LightMutexFn lock_abi, BbNativeRc lock_rc,
+                      LightMutexFn unlock_abi, BbNativeRc unlock_rc) {
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    runtime_engine_native_set_test_sync_flags(1, 1, 1, 1, 1);
+
+    uint64_t vtbl_std[4] = {0, 0, g_mock_base + OFF_MUTEX_IS_INIT, 0};
+    uint64_t vtbl_custom[4] = {0, 0, g_mock_base + OFF_CUSTOM_VFN1, 0};
+    uint8_t mtx[0x20]{};
+    put_u64(mtx + 0, reinterpret_cast<uint64_t>(vtbl_std));
+    mtx[0x10] = 1u;
+
+    // Fast path lock & unlock
+    g_calls.clear();
+    g_mock_mutex_lock_calls = 0;
+    g_mock_mutex_unlock_calls = 0;
+    g_mock_mutex_lock_ret = 0;
+    g_mock_mutex_unlock_ret = 0;
+    assert(lock_abi(mtx) == 0 && g_mock_mutex_lock_calls == 1 && g_calls.empty());
+    assert(unlock_abi(mtx) == 0 && g_mock_mutex_unlock_calls == 1 && g_calls.empty());
+
+    // EOWNERDEAD -> -3
+    g_mock_mutex_lock_ret = static_cast<int32_t>(0x8002003cu);
+    assert(lock_abi(mtx) == -3);
+    // EDEADLK -> assert bridged, returns 0
+    g_calls.clear();
+    g_mock_mutex_lock_ret = static_cast<int32_t>(0x8002000bu);
+    assert(lock_abi(mtx) == 0 && g_calls.size() == 1 && g_calls[0].fn == g_mock_base + OFF_EVENT_FLAG_ASSERT);
+    assert(g_calls[0].args[1] == 0x80u);
+
+    // Unlock ignores 0x80020001 (EPERM) without assert, asserts on EINVAL
+    g_calls.clear();
+    g_mock_mutex_unlock_ret = static_cast<int32_t>(0x80020001u);
+    assert(unlock_abi(mtx) == 0 && g_calls.empty());
+    g_mock_mutex_unlock_ret = static_cast<int32_t>(0x80020016u);
+    assert(unlock_abi(mtx) == 0 && g_calls.size() == 1 && g_calls[0].args[1] == 0xc0u);
+
+    // Custom vtable & uninitialized assert via _rc
+    put_u64(mtx + 0, reinterpret_cast<uint64_t>(vtbl_custom));
+    g_mock_custom_vfn_ret = 0u;
+    g_mock_mutex_lock_ret = 0;
+    g_mock_mutex_unlock_ret = 0;
+    g_calls.clear();
+    uint64_t stk[2] = {0x207ee9000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(mtx);
+    lock_rc(&cpu);
+    assert(cpu.regs.rip == 0x207ee9000011ull && cpu.regs.r[0] == 0u);
+    assert(g_calls.size() == 2 && g_calls[0].fn == g_mock_base + OFF_CUSTOM_VFN1);
+    assert(g_calls[1].fn == g_mock_base + OFF_EVENT_FLAG_ASSERT && g_calls[1].args[1] == 0x7eu);
+
+    g_calls.clear();
+    stk[0] = 0x207f07000011ull;
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    unlock_rc(&cpu);
+    assert(cpu.regs.rip == 0x207f07000011ull && cpu.regs.r[0] == 0u);
+    assert(g_calls.size() == 2 && g_calls[1].args[1] == 0x99u);
+    std::printf("PASS DL::LightMutex::lock/unlock (0x207ee90, 0x207f070)\n");
+}
+
+void test_mat_has_x_and_end(MatHasXFn hx_abi, BbNativeRc hx_rc,
+                            MatEndFn end_abi, BbNativeRc end_rc) {
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    runtime_engine_native_set_test_sync_flags(1, 1, 1, 1, 1);
+
+    uint64_t vtbl_skip[10]{};
+    vtbl_skip[4] = g_mock_base + OFF_NOP_LEAF;  // +0x20
+    vtbl_skip[8] = g_mock_base + OFF_RET0_LEAF; // +0x40
+    uint64_t vtbl_call[10]{};
+    vtbl_call[4] = g_mock_base + OFF_CUSTOM_VFN3;
+    vtbl_call[8] = g_mock_base + OFF_CUSTOM_VFN1;
+
+    uint8_t e0[0x10]{}, e1[0x10]{}, e2[0x10]{};
+    put_u64(e0, reinterpret_cast<uint64_t>(vtbl_skip));
+    put_u64(e1, reinterpret_cast<uint64_t>(vtbl_call));
+    put_u64(e2, reinterpret_cast<uint64_t>(vtbl_skip));
+    uint64_t elems[3] = {reinterpret_cast<uint64_t>(e0),
+                         reinterpret_cast<uint64_t>(e1),
+                         reinterpret_cast<uint64_t>(e2)};
+    uint8_t obj[0xd0]{};
+    put_u64(obj + 0xb8, reinterpret_cast<uint64_t>(&elems[0]));
+    put_u64(obj + 0xc0, reinterpret_cast<uint64_t>(&elems[3]));
+
+    // hasX skips e0, calls e1 (returns 1 -> stops before e2)
+    g_calls.clear();
+    g_mock_custom_vfn_ret = 1u;
+    assert(hx_abi(obj) == 1u);
+    assert(g_calls.size() == 1 && g_calls[0].args[0] == elems[1]);
+
+    // hasX skips e0, calls e1 (returns 0), skips e2 -> returns 0 via _rc
+    g_calls.clear();
+    g_mock_custom_vfn_ret = 0u;
+    uint64_t stk[2] = {0x21c420000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(obj);
+    hx_rc(&cpu);
+    assert(cpu.regs.rip == 0x21c420000011ull && cpu.regs.r[0] == 0u);
+    assert(g_calls.size() == 1);
+
+    // end walks reverse: skips e2, calls e1 with (e1, 0xaa, 0xbb), skips e0
+    g_calls.clear();
+    end_abi(obj, 0xaau, 0xbbu);
+    assert(g_calls.size() == 1 && g_calls[0].args[0] == elems[1]);
+    assert(g_calls[0].args[1] == 0xaau && g_calls[0].args[2] == 0xbbu);
+    g_calls.clear();
+    stk[0] = 0x21c41a000011ull;
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(obj);
+    cpu.regs.r[6] = 0x11u;
+    cpu.regs.r[2] = 0x22u;
+    end_rc(&cpu);
+    assert(cpu.regs.rip == 0x21c41a000011ull && g_calls.size() == 1);
+    assert(g_calls[0].args[1] == 0x11u && g_calls[0].args[2] == 0x22u);
+    std::printf("PASS FD4::MaterialParameters::hasX/end (0x21c4200, 0x21c41a0)\n");
+}
+
+void test_heap_of_pointer(HeapOfPtrFn abi_fn, BbNativeRc rc_fn) {
+    // Allocate a mock image buffer containing the global slots referenced by 0x207b720.
+    std::vector<uint8_t> mock_img(0x56a2000, 0);
+    const uint64_t saved_base = g_mock_base;
+    const uint64_t base = reinterpret_cast<uint64_t>(mock_img.data());
+    g_mock_base = base;
+    runtime_engine_native_set_test_base(base, 1);
+    runtime_engine_native_set_test_sync_flags(1, 1, 1, 1, 1);
+
+    uint64_t vtbl_std[4] = {0, 0, base + OFF_MUTEX_IS_INIT, 0};
+    std::vector<uint8_t> mgr(0x500, 0);
+    put_u64(mgr.data() + 0x470, reinterpret_cast<uint64_t>(vtbl_std));
+    mgr[0x480] = 1u; // rwlock initialized at rw+0x10 = mgr+0x480
+
+    uint64_t entries[6] = {
+        0xaaaau, 0x1000u, 0x2000u,
+        0xbbbbu, 0x3000u, 0x4000u,
+    };
+    uint8_t vec[0x20]{};
+    put_u64(vec + 0x08, reinterpret_cast<uint64_t>(&entries[0]));
+    put_u64(vec + 0x10, reinterpret_cast<uint64_t>(&entries[6]));
+    put_u64(mgr.data() + 0x468, reinterpret_cast<uint64_t>(vec));
+
+    put_u64(mock_img.data() + OFF_HEAP_MGR_PTR, reinterpret_cast<uint64_t>(mgr.data()));
+    mock_img[OFF_HEAP_MGR_INIT] = 1u;
+    put_u64(mock_img.data() + OFF_HEAP_TLS_SLOT, 0x10u);
+
+    uint8_t tcb[0x40]{};
+    uint8_t cached_node[0x40]{};
+    put_u64(cached_node + 0x00, 0x5000u);
+    put_u64(cached_node + 0x08, 0x6000u);
+    put_u64(tcb + 0x10, reinterpret_cast<uint64_t>(cached_node));
+
+    // 1. _rc TLS MRU cache hit -> returns cached_node + 0x20, skips rwlock!
+    g_mock_rw_rdlock_calls = 0;
+    g_mock_rw_unlock_calls = 0;
+    g_mock_rw_rdlock_ret = 0;
+    g_mock_rw_unlock_ret = 0;
+    uint64_t stk[2] = {0x207b72000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = 0x5500u;
+    cpu.tcb = reinterpret_cast<uint64_t>(tcb);
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x207b72000011ull);
+    assert(cpu.regs.r[0] == reinterpret_cast<uint64_t>(cached_node + 0x20));
+    assert(g_mock_rw_rdlock_calls == 0 && g_mock_rw_unlock_calls == 0);
+
+    // 2. Vector scan hit via ABI (no tcb) -> returns entry.heap directly (0xbbbb / 0xaaaa)
+    assert(abi_fn(0x3fffu) == 0xbbbbu);
+    assert(g_mock_rw_rdlock_calls == 1 && g_mock_rw_unlock_calls == 1);
+    assert(abi_fn(0x1000u) == 0xaaaau);
+    assert(g_mock_rw_rdlock_calls == 2 && g_mock_rw_unlock_calls == 2);
+
+    // 3. Vector scan miss -> unlocks and calls 0x207fa50 (boundary 0x4000 is exclusive!)
+    g_calls.clear();
+    g_mock_heap_miss_ret = 0x9999ull;
+    assert(abi_fn(0x4000u) == 0x9999ull);
+    assert(g_calls.size() == 1 && g_calls[0].fn == base + OFF_HEAP_MISS_FN);
+
+    // 4. Cold mgr init (init byte == 0) calls 0x207bbf0
+    mock_img[OFF_HEAP_MGR_INIT] = 0u;
+    g_mock_heap_mgr_ret = reinterpret_cast<uint64_t>(mgr.data());
+    g_calls.clear();
+    assert(abi_fn(0x1500u) == 0xaaaau);
+    assert(g_calls.size() == 1 && g_calls[0].fn == base + OFF_HEAP_GET_MGR);
+
+    g_mock_base = saved_base;
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    std::printf("PASS DL::Heap::ofPointer (0x207b720: TLS hit, rwlock scan, miss, cold init)\n");
+}
+
+void test_res_map_find(ResMapFindFn abi_fn, BbNativeRc rc_fn) {
+    uint8_t map[0x20]{}, key_obj[0x40]{};
+    uint16_t cache[16]{};
+    uint8_t b0[128 * 16]{}, b1[128 * 16]{};
+    uint64_t bptrs[3] = {reinterpret_cast<uint64_t>(b0), reinterpret_cast<uint64_t>(b1), 0};
+    put_u64(key_obj + 0x08, 0xdeadbeefull);
+    put_u64(key_obj + 0x38, reinterpret_cast<uint64_t>(cache));
+    put_u64(map + 0x08, reinterpret_cast<uint64_t>(bptrs));
+
+    // Cached fast path hit (eidx = 3)
+    put_u16(map + 0x18, 3u);
+    put_u32(map + 0x10, 5u);
+    cache[3] = 3u; // pos = 2
+    put_u64(b0 + 2 * 16 + 0, reinterpret_cast<uint64_t>(key_obj));
+    put_u64(b0 + 2 * 16 + 8, 0x12345678ull);
+    assert(abi_fn(map, key_obj) == 0x12345678ull);
+
+    // Cached miss (stale key) -> default key_obj+8
+    put_u64(b0 + 2 * 16 + 0, 0x777ull);
+    assert(abi_fn(map, key_obj) == 0xdeadbeefull);
+
+    // Linear multi-bucket scan (eidx = 20, count = 130 -> tail_limit = 2)
+    put_u16(map + 0x18, 20u);
+    put_u32(map + 0x10, 130u);
+    put_u64(b1 + 1 * 16 + 0, reinterpret_cast<uint64_t>(key_obj));
+    put_u64(b1 + 1 * 16 + 8, 0xfeedfaceull);
+    uint64_t stk[2] = {0x26ae84000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(map);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(key_obj);
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x26ae84000011ull && cpu.regs.r[0] == 0xfeedfaceull);
+    std::printf("PASS CG::ResourceMap::find (0x26ae840)\n");
+}
+
+void test_bind_gfx_stage(BindGfxStageFn abi_fn, BbNativeRc rc_fn) {
+    std::vector<uint8_t> state(0x1000, 0), prog(0xe0, 0);
+    uint64_t ptrs[8] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    put_u64(prog.data() + 0x00, (1ull << 0) | (1ull << 5) | (1ull << 63));
+    put_u64(prog.data() + 0x08, (1ull << 2));
+    put_u64(prog.data() + 0x10, (1ull << 1) | (1ull << 3));
+    prog[0x18 + 0] = 1; prog[0x18 + 5] = 4; prog[0x18 + 63] = 7;
+    prog[0x58 + 2] = 3;
+    prog[0x98 + 1] = 0; prog[0x98 + 3] = 6;
+    prog[0xd3] = 63; prog[0xd4] = 64; // 64 -> 0
+    put_u64(prog.data() + 0xd8, reinterpret_cast<uint64_t>(ptrs));
+
+    assert(abi_fn(state.data(), 1u, prog.data()) == 1u);
+    const uint8_t *s = state.data() + 0x640;
+    assert(get_u64(s + 0x78 + 0 * 8) == 0x20);
+    assert(get_u64(s + 0x78 + 5 * 8) == 0x50);
+    assert(get_u64(s + 0x78 + 63 * 8) == 0x80);
+    assert(get_u64(s + 0x278 + 2 * 8) == 0x40);
+    assert(get_u64(s + 0x478 + 1 * 8) == 0x10);
+    assert(get_u64(s + 0x478 + 3 * 8) == 0x70);
+    assert(get_u64(s + 0x30) == ~0ull);
+    assert(get_u64(s + 0x648) == (1ull << 63));
+    assert(get_u64(s + 0x650) == 0ull);
+    // Re-binding same prog returns 0
+    assert(abi_fn(state.data(), 1u, prog.data()) == 0u);
+    // Binding NULL clears masks via _rc
+    uint64_t stk[2] = {0x26d04e000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(state.data());
+    cpu.regs.r[6] = 1u;
+    cpu.regs.r[2] = 0u;
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x26d04e000011ull && cpu.regs.r[0] == 1u);
+    assert(get_u64(s + 0x30) == 0u && get_u64(s + 0x38) == 0u && get_u64(s + 0x60) == 0u);
+    std::printf("PASS CG::ResourceBinder::bindGraphicsStage (0x26d04e0)\n");
+}
+
+void test_zero_clear(ZeroClearFn abi_fn, BbNativeRc rc_fn) {
+    std::vector<uint32_t> arr(8, 0xdeadbeefu);
+    std::vector<uint8_t> buf(37, 0xaau);
+    uint8_t obj[0x50]{};
+    put_u64(obj + 0x18, reinterpret_cast<uint64_t>(arr.data()));
+    put_u64(obj + 0x20, reinterpret_cast<uint64_t>(arr.data() + 6));
+    put_u64(obj + 0x40, 31u);
+    put_u64(obj + 0x48, reinterpret_cast<uint64_t>(buf.data() + 2));
+    abi_fn(obj);
+    for (int i = 0; i < 6; ++i) assert(arr[i] == 0u);
+    assert(arr[6] == 0xdeadbeefu && arr[7] == 0xdeadbeefu);
+    assert(buf[0] == 0xaau && buf[1] == 0xaau);
+    for (int i = 2; i < 33; ++i) assert(buf[i] == 0u);
+    assert(buf[33] == 0xaau);
+
+    // Empty range + zero size via _rc
+    put_u64(obj + 0x20, reinterpret_cast<uint64_t>(arr.data()));
+    put_u64(obj + 0x40, 0u);
+    put_u64(obj + 0x48, 0u);
+    uint64_t stk[2] = {0x268f21000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(obj);
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x268f21000011ull);
+    std::printf("PASS zeroClear (0x268f210)\n");
+}
+
+void test_apply_clear_colors(ApplyClearColorsFn abi_fn, BbNativeRc rc_fn) {
+    runtime_engine_native_set_test_base(g_mock_base, 1);
+    runtime_engine_native_set_test_sync_flags(1, 1, 1, 1, 0); // use mocked 0x2164ed0
+
+    std::vector<uint8_t> state(0x200, 0), ctx(0x40, 0), rt0(0x50, 0), rt1(0x50, 0);
+    state[0x146] = 2u;
+    put_u32(state.data() + 0x188, 0x30u); // bank 0, dirty bits 0 and 1
+    put_u64(state.data() + 0x60 + 0 * 8, reinterpret_cast<uint64_t>(rt0.data()));
+    put_u64(state.data() + 0x60 + 1 * 8, reinterpret_cast<uint64_t>(rt1.data()));
+    put_u64(state.data() + 0x100 + 0 * 8, 0x1122334455667788ull);
+    put_u64(state.data() + 0x100 + 1 * 8, 0xaabbccddeeff0011ull);
+
+    // First test 64-bit format (8 bytes -> 64 bits)
+    g_calls.clear();
+    g_mock_fmt_bytes_ret = 8u;
+    abi_fn(state.data(), ctx.data());
+    assert(get_u32(state.data() + 0x188) == 0u);
+    assert(get_u64(state.data() + 0x148) == 0x1122334455667788ull);
+    assert(get_u64(state.data() + 0x150) == 0xaabbccddeeff0011ull);
+    assert(g_mock_last_clear[0] == 0xeeff0011u && g_mock_last_clear[1] == 0xaabbccddu);
+
+    // Next test 32-bit packed format (4 bytes -> 32 bits) via _rc
+    put_u32(state.data() + 0x188, 0x10u); // only slot 0
+    g_mock_fmt_bytes_ret = 4u;
+    g_mock_last_clear[0] = g_mock_last_clear[1] = 0u;
+    uint64_t stk[2] = {0x26d1f8000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(state.data());
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(ctx.data());
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x26d1f8000011ull);
+    // color = 0x1122334455667788 -> bytes 77, 55, 33, 11 -> 0x11335577
+    assert(g_mock_last_clear[0] == 0x11335577u && g_mock_last_clear[1] == 0u);
+    // Also test inlined 0x2164ed0 format-bytes table lookup (has_fmt_bytes = 1).
+    {
+        std::vector<uint8_t> mock_img(OFF_FMT_BYTES_TABLE + 0x400, 0);
+        const uint64_t saved_base = g_mock_base;
+        const uint64_t tbl_base = reinterpret_cast<uint64_t>(mock_img.data());
+        g_mock_base = tbl_base;
+        put_u64(mock_img.data() + OFF_FMT_BYTES_TABLE + 4 * 8, 8u); // fmt=5 -> 8 bytes -> 64 bits
+        put_u32(rt0.data() + 0x3c, 5u);
+        put_u32(state.data() + 0x188, 0x10u);
+        put_u64(state.data() + 0x100, 0x0102030405060708ull);
+        g_mock_last_clear[0] = g_mock_last_clear[1] = 0u;
+        runtime_engine_native_set_test_base(tbl_base, 1);
+        runtime_engine_native_set_test_sync_flags(1, 1, 1, 1, 1);
+        abi_fn(state.data(), ctx.data());
+        assert(g_mock_last_clear[0] == 0x05060708u && g_mock_last_clear[1] == 0x01020304u);
+        g_mock_base = saved_base;
+        runtime_engine_native_set_test_base(g_mock_base, 1);
+    }
+    std::printf("PASS CG::OutputMergerState::applyClearColors (0x26d1f80)\n");
+}
+
+void test_list_flag_query(ListFlagQueryFn abi_fn, BbNativeRc rc_fn) {
+    // Nodes: [0]=next, [8]=tag, [0x10]=sublist, [0x18]=next
+    // Subnode: [0x08]=next, [0x10]=flagA, [0x18]=flagB
+    uint8_t root[0x20]{}, n0[0x20]{}, n1[0x20]{}, s0[0x20]{}, s1[0x20]{};
+    put_i32(root + 0x18, 10);
+    put_i32(root + 0x1c, 5);
+    put_u64(root + 0x00, reinterpret_cast<uint64_t>(n0));
+    n0[0x08] = 0x80u; // negative int8_t
+    put_u64(n0 + 0x10, reinterpret_cast<uint64_t>(s0));
+    put_u64(n0 + 0x18, reinterpret_cast<uint64_t>(n1));
+    n1[0x08] = 0x00u;
+    put_u64(n1 + 0x10, reinterpret_cast<uint64_t>(s0));
+
+    s0[0x18] = 0x01u; // fl&1 set, fl&2 clear
+    put_u64(s0 + 0x08, reinterpret_cast<uint64_t>(s1));
+    s1[0x18] = 0x03u; // fl&1 and fl&2 set
+    assert(abi_fn(root, 0x80u) == 1u); // matches on s1
+    assert(abi_fn(root, 0x00u) == 0u); // fails on s0 (fl&1 && !(fl&2))
+    put_i32(root + 0x1c, 10);
+    assert(abi_fn(root, 0x00u) == 2u); // target==0 && [18] <= [1c] -> 2
+
+    // Not found
+    uint64_t stk[2] = {0x12ec5a000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(root);
+    cpu.regs.r[6] = 0x42u;
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x12ec5a000011ull && cpu.regs.r[0] == 1u);
+    std::printf("PASS listFlagQuery (0x12ec5a0)\n");
+}
+
+void test_vec88_find(Vec88FindFn abi_fn, BbNativeRc rc_fn) {
+    std::vector<uint8_t> storage(5 * 0x88u, 0);
+    for (uint32_t i = 0; i < 5; ++i) put_u32(storage.data() + i * 0x88u, (i + 1) * 100u);
+    uint8_t vec[0x30]{};
+    put_u64(vec + 0x18, reinterpret_cast<uint64_t>(storage.data()));
+    put_u64(vec + 0x20, reinterpret_cast<uint64_t>(storage.data() + 5 * 0x88u));
+
+    assert(abi_fn(vec, 0u) == 0u);
+    assert(abi_fn(vec, 100u) == reinterpret_cast<uint64_t>(storage.data() + 4));
+    assert(abi_fn(vec, 500u) == reinterpret_cast<uint64_t>(storage.data() + 4 * 0x88u + 4));
+    assert(abi_fn(vec, 999u) == 0u);
+    uint64_t stk[2] = {0x0f89b6000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(vec);
+    cpu.regs.r[6] = 300u;
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x0f89b6000011ull);
+    assert(cpu.regs.r[0] == reinterpret_cast<uint64_t>(storage.data() + 2 * 0x88u + 4));
+    std::printf("PASS vec88Find (0x0f89b60)\n");
+}
+
+void test_vsnprintf_wide(VsnprintfWideFn abi_fn, BbNativeRc rc_fn) {
+    uint16_t out[16]{};
+    uint8_t ctx[0x30]{};
+    const uint16_t src[4] = {'H', 'i', '!', 0};
+
+    // Right-aligned with zero-fill (flags=1, width=6, prec=10)
+    put_u64(ctx + 0x08, reinterpret_cast<uint64_t>(out));
+    put_i32(ctx + 0x10, 10);
+    put_u32(ctx + 0x18, 1u);
+    put_i32(ctx + 0x1c, 6);
+    put_u32(ctx + 0x20, 10u);
+    ctx[0x28] = 0u;
+    assert(abi_fn(ctx, src) == 1u);
+    assert(out[0] == '0' && out[1] == '0' && out[2] == '0');
+    assert(out[3] == 'H' && out[4] == 'i' && out[5] == '!');
+    assert(get_i32(ctx + 0x10) == 4);
+
+    // Left-aligned with spaces (flags=0x10, width=5) via _rc
+    std::memset(out, 0, sizeof(out));
+    put_u64(ctx + 0x08, reinterpret_cast<uint64_t>(out));
+    put_i32(ctx + 0x10, 8);
+    put_u32(ctx + 0x18, 0x10u);
+    put_i32(ctx + 0x1c, 5);
+    put_u32(ctx + 0x20, 2u);
+    uint64_t stk[2] = {0x20e77f000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(ctx);
+    cpu.regs.r[6] = reinterpret_cast<uint64_t>(src);
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x20e77f000011ull && cpu.regs.r[0] == 1u);
+    assert(out[0] == 'H' && out[1] == 'i' && out[2] == ' ' && out[3] == ' ' && out[4] == ' ');
+
+    // NULL string emits "<NULL>" from base + OFF_STR_WIDE_NULL.
+    {
+        std::vector<uint8_t> mock_img(OFF_STR_WIDE_NULL + 0x20, 0);
+        const uint16_t lit_null[7] = {'<', 'N', 'U', 'L', 'L', '>', 0};
+        std::memcpy(mock_img.data() + OFF_STR_WIDE_NULL, lit_null, sizeof(lit_null));
+        std::memset(out, 0, sizeof(out));
+        put_u64(ctx + 0x08, reinterpret_cast<uint64_t>(out));
+        put_i32(ctx + 0x10, 10);
+        put_u32(ctx + 0x18, 0u);
+        put_i32(ctx + 0x1c, 0);
+        put_u32(ctx + 0x20, 10u);
+        ctx[0x28] = 0u;
+        runtime_engine_native_set_test_base(reinterpret_cast<uint64_t>(mock_img.data()), 1);
+        assert(abi_fn(ctx, nullptr) == 1u);
+        assert(std::memcmp(out, lit_null, 6 * sizeof(uint16_t)) == 0);
+        runtime_engine_native_set_test_base(g_mock_base, 1);
+    }
+    // cap < width returns 0
+    put_i32(ctx + 0x10, 3);
+    put_i32(ctx + 0x1c, 5);
+    assert(abi_fn(ctx, src) == 0u);
+    std::printf("PASS DL::vsnprintf_wide (0x20e77f0)\n");
+}
+
+void test_mb_to_wide_len(MbToWideLenFn abi_fn, BbNativeRc rc_fn) {
+    uint8_t enc = 0;
+    // UTF-8: "A" (1) + U+00E9 (2) + U+3042 (3) + NUL (1) = 7 bytes -> 4 wide units
+    const uint8_t utf8[] = {'A', 0xc3, 0xa9, 0xe3, 0x81, 0x82, 0};
+    assert(abi_fn(utf8, 0, &enc) == 4u);
+    assert(abi_fn(utf8, 6, &enc) == 3u);
+    assert(abi_fn(utf8, 2, &enc) == 1u); // truncated 2-byte seq stops
+    assert(abi_fn(utf8, 5, &enc) == 2u); // truncated 3-byte seq stops
+    // Exact-size non-NUL buffers (must not read past src + len)
+    {
+        std::vector<uint8_t> one_ascii = {'A'};
+        assert(abi_fn(one_ascii.data(), 1, &enc) == 1u);
+        std::vector<uint8_t> one_lead2 = {0xc3};
+        assert(abi_fn(one_lead2.data(), 1, &enc) == 0u);
+        std::vector<uint8_t> two_lead3 = {0xe3, 0x81};
+        assert(abi_fn(two_lead3.data(), 2, &enc) == 0u);
+    }
+
+    // enc = 1 -> 0; enc = 2 -> len (or strlen+1)
+    enc = 1; assert(abi_fn(utf8, 5, &enc) == 0u);
+    enc = 2; assert(abi_fn(utf8, 0, &enc) == 7u);
+    enc = 2; assert(abi_fn(utf8, 4, &enc) == 4u);
+
+    // enc = 3 (Shift-JIS): 'A' (1) + 0x81 0x40 (2) + halfwidth 0xa1 (1) + NUL (1)
+    // Note: original loop stops at src[1]==0 and counts only src[0] (0xa1), returning 3.
+    const uint8_t sjis[] = {'A', 0x81, 0x40, 0xa1, 0};
+    enc = 3; assert(abi_fn(sjis, 0, &enc) == 3u);
+    const uint8_t sjis_b[] = {'A', 0x81, 0x40, 0xa1, 'B', 0};
+    assert(abi_fn(sjis_b, 0, &enc) == 4u);
+    const uint8_t sjis_trunc[] = {0x81, 0};
+    assert(abi_fn(sjis_trunc, 1, &enc) == 0u);
+    const uint8_t sjis_hw[] = {0xa1, 0};
+    assert(abi_fn(sjis_hw, 1, &enc) == 1u);
+
+    // enc = 4 (DBCS) via _rc
+    const uint8_t dbcs[] = {'Z', 0xa1, 0xb2, 0};
+    enc = 4;
+    uint64_t stk[2] = {0x20e2ff000011ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+    cpu.regs.r[7] = reinterpret_cast<uint64_t>(dbcs);
+    cpu.regs.r[6] = 0u;
+    cpu.regs.r[2] = reinterpret_cast<uint64_t>(&enc);
+    rc_fn(&cpu);
+    assert(cpu.regs.rip == 0x20e2ff000011ull && cpu.regs.r[0] == 3u);
+    std::printf("PASS DL::Encoding::multibyteToWideLength (0x20e2ff0)\n");
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[32]{};
-    BbNativeRc rc_fns[32]{};
-    uint64_t offsets[32]{};
-    size_t sizes[32]{};
+    const void *native_fns[46]{};
+    BbNativeRc rc_fns[46]{};
+    uint64_t offsets[46]{};
+    size_t sizes[46]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 32, &count);
-    assert(count == 32);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 46, &count);
+    assert(count == 46);
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
@@ -3066,6 +3903,20 @@ int main() {
     assert(offsets[29] == OFF_MUTEX_IS_INIT && sizes[29] == SZ_MUTEX_IS_INIT);
     assert(offsets[30] == OFF_RET0_LEAF && sizes[30] == SZ_RET0_LEAF);
     assert(offsets[31] == OFF_NOP_LEAF && sizes[31] == SZ_NOP_LEAF);
+    assert(offsets[32] == OFF_COMMIT_VB && sizes[32] == SZ_COMMIT_VB);
+    assert(offsets[33] == OFF_LIGHT_MUTEX_LOCK && sizes[33] == SZ_LIGHT_MUTEX_LOCK);
+    assert(offsets[34] == OFF_LIGHT_MUTEX_UNLOCK && sizes[34] == SZ_LIGHT_MUTEX_UNLOCK);
+    assert(offsets[35] == OFF_MAT_HAS_X && sizes[35] == SZ_MAT_HAS_X);
+    assert(offsets[36] == OFF_MAT_END && sizes[36] == SZ_MAT_END);
+    assert(offsets[37] == OFF_HEAP_OF_PTR && sizes[37] == SZ_HEAP_OF_PTR);
+    assert(offsets[38] == OFF_RES_MAP_FIND && sizes[38] == SZ_RES_MAP_FIND);
+    assert(offsets[39] == OFF_BIND_GFX_STAGE && sizes[39] == SZ_BIND_GFX_STAGE);
+    assert(offsets[40] == OFF_ZERO_CLEAR && sizes[40] == SZ_ZERO_CLEAR);
+    assert(offsets[41] == OFF_APPLY_CLEAR_COLORS && sizes[41] == SZ_APPLY_CLEAR_COLORS);
+    assert(offsets[42] == OFF_LIST_FLAG_QUERY && sizes[42] == SZ_LIST_FLAG_QUERY);
+    assert(offsets[43] == OFF_VEC88_FIND && sizes[43] == SZ_VEC88_FIND);
+    assert(offsets[44] == OFF_VSNPRINTF_WIDE && sizes[44] == SZ_VSNPRINTF_WIDE);
+    assert(offsets[45] == OFF_MB_TO_WIDE_LEN && sizes[45] == SZ_MB_TO_WIDE_LEN);
 
     test_upload_constants(reinterpret_cast<UploadFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_yebis_factor(reinterpret_cast<YebisFactorFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
@@ -3099,6 +3950,20 @@ int main() {
     test_trivial_leaves(reinterpret_cast<MutexIsInitFn>(const_cast<void *>(native_fns[29])), rc_fns[29],
                         reinterpret_cast<Ret0Fn>(const_cast<void *>(native_fns[30])), rc_fns[30],
                         reinterpret_cast<NopFn>(const_cast<void *>(native_fns[31])), rc_fns[31]);
+    test_commit_vertex_buffers(reinterpret_cast<CommitVbFn>(const_cast<void *>(native_fns[32])), rc_fns[32]);
+    test_light_mutex(reinterpret_cast<LightMutexFn>(const_cast<void *>(native_fns[33])), rc_fns[33],
+                     reinterpret_cast<LightMutexFn>(const_cast<void *>(native_fns[34])), rc_fns[34]);
+    test_mat_has_x_and_end(reinterpret_cast<MatHasXFn>(const_cast<void *>(native_fns[35])), rc_fns[35],
+                           reinterpret_cast<MatEndFn>(const_cast<void *>(native_fns[36])), rc_fns[36]);
+    test_heap_of_pointer(reinterpret_cast<HeapOfPtrFn>(const_cast<void *>(native_fns[37])), rc_fns[37]);
+    test_res_map_find(reinterpret_cast<ResMapFindFn>(const_cast<void *>(native_fns[38])), rc_fns[38]);
+    test_bind_gfx_stage(reinterpret_cast<BindGfxStageFn>(const_cast<void *>(native_fns[39])), rc_fns[39]);
+    test_zero_clear(reinterpret_cast<ZeroClearFn>(const_cast<void *>(native_fns[40])), rc_fns[40]);
+    test_apply_clear_colors(reinterpret_cast<ApplyClearColorsFn>(const_cast<void *>(native_fns[41])), rc_fns[41]);
+    test_list_flag_query(reinterpret_cast<ListFlagQueryFn>(const_cast<void *>(native_fns[42])), rc_fns[42]);
+    test_vec88_find(reinterpret_cast<Vec88FindFn>(const_cast<void *>(native_fns[43])), rc_fns[43]);
+    test_vsnprintf_wide(reinterpret_cast<VsnprintfWideFn>(const_cast<void *>(native_fns[44])), rc_fns[44]);
+    test_mb_to_wide_len(reinterpret_cast<MbToWideLenFn>(const_cast<void *>(native_fns[45])), rc_fns[45]);
     runtime_engine_native_report();
     return 0;
 }
