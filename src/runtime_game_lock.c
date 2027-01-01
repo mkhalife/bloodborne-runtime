@@ -19,10 +19,20 @@ enum {
     LOCK = 0x20368c0, LOCK_SIZE = 0xe8,     /* lock(mutex) -> 0 */
     UNLOCK = 0x2036a40, UNLOCK_SIZE = 0x94, /* unlock(mutex) -> 0 */
     THREAD_ID = 0x2bbfe78,                  /* the import stub the game's version calls */
-    SPINS = 128,
 };
 #define OWNER 0xffffffffffull
 #define WAITER (1ull << 40)
+
+static pthread_once_t spins_once = PTHREAD_ONCE_INIT;
+static int lock_spins = 128;
+static void init_lock_spins(void) {
+    const char *value = getenv("BB_GAME_LOCK_SPINS");
+    if (!value || !*value) return;
+    char *end;
+    long spins = strtol(value, &end, 10);
+    if (end != value && !*end)
+        lock_spins = spins < 0 ? 0 : spins > 1024 ? 1024 : (int)spins;
+}
 
 static uint64_t image;
 static uint64_t game(uint64_t offset, int count, uint64_t a, uint64_t b) {
@@ -44,7 +54,7 @@ static ABI int32_t game_lock(uint64_t mutex) {
         if (!owner || owner == self) {
             if (__atomic_compare_exchange_n(word, &w, (w & ~OWNER) | self, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
                 return 0;
-        } else if (spin < SPINS) {
+        } else if (spin < lock_spins) {
             __builtin_arm_yield();
         } else if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             /* Woken by unlock, which hands the mutex over (owner all ones). */
@@ -96,6 +106,7 @@ void runtime_game_lock_load(uint64_t image_base) {
         printf("Game lock: unexpected code, left to the game\n");
         return;
     }
+    pthread_once(&spins_once, init_lock_spins);
     image = image_base;
     bbcpu_set_native(image_base + LOCK, (const void *)game_lock);
     bbcpu_set_native_rc(image_base + LOCK, game_lock_rc);
@@ -103,7 +114,7 @@ void runtime_game_lock_load(uint64_t image_base) {
     bbcpu_set_native_rc(image_base + UNLOCK, game_unlock_rc);
     bbcpu_recomp_exclude(image_base + LOCK, LOCK_SIZE);
     bbcpu_recomp_exclude(image_base + UNLOCK, UNLOCK_SIZE);
-    printf("Game lock: host version (spin %d, then the game's semaphore)\n", SPINS);
+    printf("Game lock: host version (spin %d, then the game's semaphore)\n", lock_spins);
 }
 #else
 void runtime_game_lock_load(uint64_t image_base) { (void)image_base; }

@@ -355,13 +355,18 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
 void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
+static BbCpu *g_mock_current_cpu;
+BbCpu *bbcpu_current_cpu_if_any(void) { return g_mock_current_cpu; }
 
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
 uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
     return bbcpu_call(fn, count, args);
 }
 uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
-    (void)cpu;
+    if (fn == g_mock_base + OFF_EVENT_FLAG_ASSERT && count == 3 &&
+        args[0] == g_mock_base + 0x493c8e8) {
+        assert(cpu && (cpu->regs.r[0] & 0xff) == 0);
+    }
     return bbcpu_call(fn, count, args);
 }
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
@@ -372,6 +377,18 @@ uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args) {
     g_calls.push_back(rc);
 
     const uint64_t off = fn - g_mock_base;
+    if (off == 0x12e85a0) {
+        assert(count == 2);
+        auto vec = reinterpret_cast<uint64_t *>(args[0]);
+        assert(vec[2] < vec[3]);
+        std::memcpy(reinterpret_cast<void *>(vec[2]), reinterpret_cast<void *>(args[1]), 4);
+        vec[2] += 4;
+        return 0;
+    }
+    if (off == 0x2084de0 || off == 0x2088cf0) {
+        assert(count == (off == 0x2084de0 ? 2 : 1));
+        return g_mock_custom_vfn_ret;
+    }
     if (off == OFF_ALLOC_BUCKET) {
         assert(count == 3);
         uint64_t handle = 0;
@@ -645,9 +662,25 @@ int32_t call_yebis_factor_rc(BbNativeRc fn, void *self, float *out, int32_t src_
     return static_cast<int32_t>(cpu.regs.r[0]);
 }
 
+static constexpr struct { uint64_t offset; size_t size; } extra_hooks[] = {
+    {0xb75740, 1283}, // pack_fx
+    {0x287cb70, 275}, // eval_lut
+    {0x20e2dc0, 552}, // wide_len
+    {0x20e2b90, 557}, // wide_mb
+    {0x20e88c0, 246}, // utf16
+    {0xe4b060, 31}, // set_vectors
+    {0x20e6c70, 641}, // format_int
+    {0x2088900, 1000}, // biheap_free
+    {0x12e82f0, 233}, // collect_ids
+    {0x12ec380, 280}, // eval_events
+    {0x191a440, 244}, // find_chr
+};
+static constexpr int hook_count = 46 + sizeof(extra_hooks) / sizeof(extra_hooks[0]);
+
 void test_live_eboot_hashes() {
     std::vector<const char *> paths;
     if (const char *env = std::getenv("BB_EBOOT_ELF")) paths.push_back(env);
+    paths.push_back("recomp/out/recomp/image.elf");
     paths.push_back("recomp/out/eboot.elf");
     paths.push_back("../../recomp/out/eboot.elf");
     paths.push_back("bloodborne-ios/runtime/recomp/out/eboot.elf");
@@ -700,7 +733,7 @@ void test_live_eboot_hashes() {
     }
     assert(seg_filesz > img_size);
 
-    // Sparse buffer mapped at offset 0 covering all 12 verified functions + helpers + lerp leaves.
+    // Sparse buffer mapped at offset 0 covering the verified functions and their helpers.
     std::vector<uint8_t> image(img_size, 0);
     auto load_slice = [&](uint64_t va, size_t sz) {
         f.seekg(static_cast<std::streamoff>(seg_off + (va - seg_vaddr)));
@@ -775,6 +808,9 @@ void test_live_eboot_hashes() {
     load_slice(OFF_VEC88_FIND, SZ_VEC88_FIND);
     load_slice(OFF_VSNPRINTF_WIDE, SZ_VSNPRINTF_WIDE);
     load_slice(OFF_MB_TO_WIDE_LEN, SZ_MB_TO_WIDE_LEN);
+    for (auto h : extra_hooks) load_slice(h.offset, h.size);
+    load_slice(0xf5b900, 25);
+    load_slice(0xf5b920, 41);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -787,7 +823,9 @@ void test_live_eboot_hashes() {
     // Default enabled check.
     unsetenv("BB_NATIVE_ENGINE");
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 46);
+    assert(g_hooks.size() == hook_count);
+    for (auto h : extra_hooks) assert(g_hooks.at(base + h.offset).excl_size == h.size);
+    assert(!g_hooks.count(base + 0x20e59f0));
     assert(g_hooks.count(base + OFF_MODEL_SUBMIT) == 0);
     assert(g_hooks.count(base + OFF_SKIN_UPDATE) == 0);
     assert(g_hooks[base + OFF_UPLOAD_CONST].excl_size == SZ_UPLOAD_CONST);
@@ -841,7 +879,7 @@ void test_live_eboot_hashes() {
     image[OFF_HEAP_OF_PTR + 0x16] = 0x65u;
     g_hooks.clear();
     runtime_engine_native_load(base);
-    assert(g_hooks.size() == 46);
+    assert(g_hooks.size() == hook_count);
     assert(g_hooks.count(base + OFF_HEAP_OF_PTR) == 1);
     image[OFF_HEAP_OF_PTR + 0x16] = 0x64u;
 
@@ -850,7 +888,7 @@ void test_live_eboot_hashes() {
         image[off] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == expected_remaining);
+        assert(g_hooks.size() == expected_remaining + hook_count - 46);
         assert(g_hooks.count(base + target_disabled) == 0);
         image[off] ^= 0x55u;
     };
@@ -910,6 +948,9 @@ void test_live_eboot_hashes() {
     check_flip(OFF_VEC88_FIND + 4, OFF_VEC88_FIND, 45);
     check_flip(OFF_VSNPRINTF_WIDE + 4, OFF_VSNPRINTF_WIDE, 45);
     check_flip(OFF_MB_TO_WIDE_LEN + 4, OFF_MB_TO_WIDE_LEN, 45);
+    for (auto h : extra_hooks) check_flip(h.offset + h.size - 1, h.offset, 45);
+    check_flip(0xf5b900, 0x12e82f0, 45);
+    check_flip(0xf5b920, 0x12e82f0, 45);
 
     // Flipping a lerp leaf keeps gparamBlendWorker installed (falls back via bbcpu_call_full).
     for (uint64_t leaf : {OFF_LERP_F32, OFF_LERP_F4, OFF_LERP_U32, OFF_LERP_U8_COPY,
@@ -917,14 +958,31 @@ void test_live_eboot_hashes() {
         image[leaf + 4] ^= 0x55u;
         g_hooks.clear();
         runtime_engine_native_load(base);
-        assert(g_hooks.size() == 46);
+        assert(g_hooks.size() == hook_count);
         assert(g_hooks.count(base + OFF_GPARAM_BLEND) == 1);
         image[leaf + 4] ^= 0x55u;
     }
 
-    // Restore full state (all 46 enabled, lerp mask = 0x7f).
+    // Exercise two actual Shift-JIS pages with the loader's relative relocations.
+    constexpr uintptr_t first = 0x512e880, pages = 0x535ca00;
+    std::vector<uint8_t> data(pages - first + 2048);
+    uintptr_t guest = reinterpret_cast<uintptr_t>(data.data()) - first;
+    f.seekg(static_cast<std::streamoff>(seg_off + first - seg_vaddr));
+    f.read(reinterpret_cast<char *>(data.data()), 98 * 512);
+    assert(f.good());
+    put_u64(data.data() + (pages - first) + 8 * 0x30, guest + 0x512fc80);
+    put_u64(data.data() + (pages - first) + 8 * 0xff, guest + 0x513aa80);
+    runtime_engine_native_set_test_base(guest, 0);
+    using Write = uint64_t (*)(const uint8_t *, uint8_t *, uint64_t, const uint16_t *, uint64_t *);
+    auto write = reinterpret_cast<Write>(const_cast<void *>(g_hooks.at(base + 0x20e2b90).native_fn));
+    const uint16_t input[] = {0x3042, 0xff61, 0xff9f};
+    uint8_t output[4], enc = 3;
+    uint64_t units = 3;
+    assert(write(&enc, output, 4, input, &units) == 4 && units == 3);
+    assert(get_u32(output) == 0xdfa1a082);
+    runtime_engine_native_set_test_base(0, 0);
     runtime_engine_native_set_test_gparam_lerp_mask(0x7fu);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 46 kernels + helpers + 7 lerp leaves)\n", found);
+    std::printf("PASS live ELF FNV-1a check (%d kernels plus helpers and lerp leaves)\n", hook_count);
 }
 
 void test_upload_constants(UploadFn abi_fn, BbNativeRc rc_fn) {
@@ -3859,18 +3917,410 @@ void test_mb_to_wide_len(MbToWideLenFn abi_fn, BbNativeRc rc_fn) {
     std::printf("PASS DL::Encoding::multibyteToWideLength (0x20e2ff0)\n");
 }
 
+static uintptr_t addr(const void *p) { return reinterpret_cast<uintptr_t>(p); }
+
+static BbCpu invoke_engine(BbNativeRc fn, uint64_t a, uint64_t b = 0, uint64_t c = 0,
+                           uint64_t d = 0, uint64_t e = 0) {
+    uint64_t stack[] = {0x1122334455667788ull, 0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = addr(stack);
+    cpu.regs.r[7] = a;
+    cpu.regs.r[6] = b;
+    cpu.regs.r[2] = c;
+    cpu.regs.r[1] = d;
+    cpu.regs.r[8] = e;
+    for (int i : {3, 5, 12, 13, 14, 15}) cpu.regs.r[i] = ~uint64_t(i);
+    std::memset(cpu.v0, 0xff, sizeof cpu.v0);
+    fn(&cpu);
+    assert(cpu.regs.rip == stack[0] && cpu.regs.r[4] == addr(stack + 1));
+    for (int i : {3, 5, 12, 13, 14, 15}) assert(cpu.regs.r[i] == ~uint64_t(i));
+    return cpu;
+}
+
+template<typename T> static T engine_fn(const void *p) {
+    return reinterpret_cast<T>(const_cast<void *>(p));
+}
+
+static void test_encoding(const void **abi, BbNativeRc *rc) {
+    auto length = engine_fn<uint64_t (*)(const uint16_t *, uint64_t, const uint8_t *)>(abi[2]);
+    auto write = engine_fn<uint64_t (*)(const uint8_t *, uint8_t *, uint64_t,
+                                        const uint16_t *, uint64_t *)>(abi[3]);
+    auto decode = engine_fn<uint64_t (*)(uint16_t *, uint64_t, const uint8_t *, uint64_t *)>(abi[4]);
+    const uint16_t wide[] = {0x7f, 0x80, 0x7ff, 0x800, 0xd800, 0xffff};
+    const uint8_t bytes[] = {127, 0xc2, 128, 0xdf, 191, 0xe0, 160, 128,
+                             0xed, 160, 128, 0xef, 191, 191};
+    uint8_t mode = 0;
+    uint8_t out[20];
+    uint16_t buf[40];
+    const unsigned ends[] = {0, 1, 3, 5, 8, 11, 14};
+    assert(invoke_engine(rc[2], addr(wide), 6, addr(&mode)).regs.r[0] == 14);
+    for (unsigned cap = 0; cap <= 14; ++cap) {
+        std::memset(out, 0xcc, sizeof out);
+        uint64_t n = 6;
+        unsigned used = 0;
+        while (used < 6 && ends[used + 1] <= cap) ++used;
+        assert(write(&mode, out, cap, wide, &n) == ends[used] && n == used);
+        assert(!std::memcmp(bytes, out, ends[used]) && out[ends[used]] == 0xcc);
+        n = cap;
+        assert(decode(buf, 40, bytes, &n) == used && n == ends[used]);
+        assert(!std::memcmp(buf, wide, 2 * used));
+    }
+    for (unsigned size : {1, 15, 16, 17, 31, 32, 33}) {
+        std::vector<uint8_t> ascii(size, 'q');
+        std::vector<uint16_t> units(size, 'q');
+        uint64_t n = size;
+        assert(invoke_engine(rc[4], addr(buf), size, addr(ascii.data()), addr(&n)).regs.r[0] == size);
+        assert(n == size && !std::memcmp(units.data(), buf, size * 2));
+        assert(length(units.data(), size, &mode) == size);
+        assert(invoke_engine(rc[3], addr(&mode), addr(ascii.data()), size, addr(units.data()),
+                             addr(&n)).regs.r[0] == size && n == size);
+        for (uint8_t lead : {0x80, 0xc0, 0xe0, 0xf0}) {
+            ascii.back() = lead;
+            n = size;
+            assert(decode(buf, 40, ascii.data(), &n) == size - 1 && n == size - 1);
+        }
+    }
+    const uint8_t truncated[] = {0xef, 0x80};
+    uint64_t n = 2;
+    assert(!decode(buf, 1, truncated, &n) && !n);
+    const uint8_t malformed[] = {0xc0, 0x41, 0, 0xe1, 1, 2, 0xf0};
+    n = sizeof malformed;
+    assert(decode(buf, 3, malformed, &n) == 3 && n == 6);
+    assert(buf[0] == 1 && !buf[1] && buf[2] == 0x1042);
+    const uint16_t embedded[] = {'a', 0, 'b'};
+    assert(length(embedded, 0, &mode) == 2 && length(embedded, 3, &mode) == 2);
+    n = 3;
+    assert(write(&mode, out, 3, embedded, &n) == 3 && out[2] == 'b');
+    n = 0;
+    assert(write(&mode, out, 3, embedded, &n) == 2 && n == 2);
+    const uint16_t japanese[] = {0xff60, 0xff61, 0xff9f, 0xffa0};
+    for (uint8_t enc : {1, 2, 3, 4, 5}) {
+        const unsigned expected[] = {0, 0, 4, 6, 8, 0};
+        assert(length(japanese, 4, &enc) == expected[enc]);
+    }
+    std::vector<uint8_t> data(0x535ca00 - 0x512e880 + 2048);
+    auto pages = data.data() + (0x535ca00 - 0x512e880);
+    put_u64(pages + 8 * 255, addr(data.data()));
+    put_u16(data.data() + 2 * 0x60, 0x8140);
+    put_u16(data.data() + 2 * 0x61, 0xa1);
+    runtime_engine_native_set_test_base(addr(data.data()) - 0x512e880, 0);
+    for (uint8_t enc : {2, 3}) {
+        n = 4;
+        assert(write(&enc, out, 10, japanese, &n) == 3 && n == 2);
+        assert(out[0] == 0x81 && out[1] == 0x40 && out[2] == 0xa1);
+        n = 4;
+        assert(!write(&enc, out, 1, japanese, &n) && n == 1);
+        n = 4;
+        assert(!write(&enc, out, 0, japanese, &n) && !n);
+        n = 6;
+        assert(write(&enc, out, 8, wide, &n) == 1 && n == 1);
+        n = 3;
+        assert(write(&enc, out, 3, embedded, &n) == 2 && n == 2);
+    }
+    mode = 3;
+    for (auto invalid : {addr(data.data()) + 1, addr(data.data()) + 98 * 512}) {
+        put_u64(pages + 8 * 255, invalid);
+        n = 4;
+        assert(!write(&mode, out, 8, japanese, &n) && !n);
+    }
+    mode = 4;
+    n = 0;
+    assert(!write(&mode, out, 8, embedded, &n) && n == 2);
+    runtime_engine_native_set_test_base(g_mock_base, 0);
+}
+
+static void test_vector_copy_and_format(const void **abi, BbNativeRc *rc) {
+    auto copy = engine_fn<uint64_t (*)(const uint8_t *, uint32_t, uint32_t, const void *)>(abi[5]);
+    uint8_t cb[16]{}, data[64]{}, src[32];
+    std::memset(src, 0x55, sizeof src);
+    assert(!copy(cb, 1, 2, nullptr));
+    put_u64(cb + 8, addr(data));
+    assert(invoke_engine(rc[5], addr(cb), 0x40000001, 0x100000002ull, addr(src)).regs.r[0] == addr(data + 16));
+    assert(!data[15] && !data[48] && !std::memcmp(data + 16, src, 32));
+    assert(copy(cb, 3, 0, src) == addr(data + 48));
+    auto format = engine_fn<uint64_t (*)(uint16_t *, uint64_t, uint32_t, uint32_t)>(abi[6]);
+    auto check = [&](uint64_t x, uint32_t base, uint32_t flags, const char *expect) {
+        uint16_t dst[68];
+        std::memset(dst, 0xcc, sizeof dst);
+        size_t n = std::strlen(expect);
+        assert(format(dst, x, base, flags) == n);
+        for (size_t i = 0; i < n; ++i) assert(dst[i] == expect[i]);
+        assert(dst[n] == 0xcccc);
+        assert(invoke_engine(rc[6], addr(dst), x, base, flags).regs.r[0] == n);
+    };
+    check(0, 8, 32, "00");
+    check(0, 10, 6, "+0");
+    check(-255, 16, 102, "-0XFF");
+    check(255, 16, 36, "0xff");
+    check(INT64_MIN, 10, 2, "-9223372036854775808");
+    check(UINT64_MAX, 10, 0, "18446744073709551615");
+    check(UINT64_MAX, 2, 0, "1111111111111111111111111111111111111111111111111111111111111111");
+    check(35, 36, 64, "Z");
+    check(1, 1, 6, "");
+    check(1, 37, 6, "");
+}
+
+static void test_fx_lut(const void **abi, BbNativeRc *rc) {
+    using Vec = float __attribute__((vector_size(16)));
+    auto lut = engine_fn<Vec (*)(const uint8_t *, const uint8_t *)>(abi[1]);
+    uint8_t table[28]{}, obj[16]{};
+    put_u64(obj + 8, addr(table));
+    put_u32(table, 3);
+    float knots[] = {1, 3, 4, 10, 20, 18};
+    std::memcpy(table + 4, knots, sizeof knots);
+    Vec x = {-1, 2, 3, 5};
+    Vec y = lut(reinterpret_cast<uint8_t *>(&x), obj);
+    assert(y[0] == 0 && y[1] == 15 && y[2] == 20 && y[3] == 18);
+    x = Vec{4, INFINITY, -INFINITY, NAN};
+    auto cpu = invoke_engine(rc[1], addr(&x), addr(obj));
+    std::memcpy(&y, cpu.v0, 16);
+    assert(y[0] == 18 && std::isnan(y[1]) && y[2] == -INFINITY && std::isnan(y[3]));
+    assert(!get_u64(cpu.v0 + 16) && !get_u64(cpu.v0 + 24));
+    put_f32(table + 4, 0);
+    for (float knot : {0.f, -0.f}) {
+        put_f32(table + 8, knot);
+        x = Vec{-1, 0, 2, 4};
+        y = lut(reinterpret_cast<uint8_t *>(&x), obj);
+        assert(y[0] == 10 && y[1] == 20 && y[2] == 19 && y[3] == 18);
+    }
+    auto pack = engine_fn<uint64_t (*)(uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *)>(abi[0]);
+    uint8_t state[14]{}, src[128]{}, cfg[128]{}, dir[16]{};
+    state[11] = 255;
+    assert(!pack(state, nullptr, nullptr, nullptr) && state[11] == 255);
+    state[11] = 0;
+    put_u16(src + 0x38, 1);
+    uint8_t *p = cfg + 64;
+    p[0x38] = 2;
+    put_f32(p + 0x30, 1);
+    put_f32(p + 0x28, -1);
+    put_f32(src, -0.25f);
+    put_f32(src + 4, 1.5f);
+    put_f32(src + 8, 0.125f);
+    put_f32(src + 16, -2);
+    put_f32(src + 20, 2);
+    put_f32(src + 24, NAN);
+    put_f32(src + 28, INFINITY);
+    state[10] = 3;
+    assert(!invoke_engine(rc[0], addr(state), addr(src), addr(cfg), addr(dir)).regs.r[0]);
+    assert(get_u32(state) == (768u | (512u << 10) | (128u << 20)));
+    assert(get_u32(state + 4) == 0xff00 && state[10] == 4 && !state[11]);
+    put_f32(src, NAN);
+    put_f32(src + 4, INFINITY);
+    put_f32(src + 8, -INFINITY);
+    put_f32(src + 16, 0);
+    state[10] = 7;
+    pack(state, src, cfg, dir);
+    assert(get_u32(state) == (1023u << 10) && state[4] == 127);
+    put_f32(p + 0x28, INFINITY);
+    put_f32(p + 0x2c, INFINITY);
+    state[10] = 3;
+    pack(state, src, cfg, dir);
+    assert(!state[10] && state[11] == 1);
+    put_f32(src + 0x60, 2);
+    put_f32(dir, 3);
+    pack(state, src, cfg, dir);
+    assert(state[10] == 1 && state[12] == 129 && get_u32(state + 8) % 65536 == 2048);
+    put_u16(state + 8, 32760);
+    pack(state, src, cfg, dir);
+    assert((get_u32(state + 8) & 65535) == 32767);
+    put_f32(dir, -1);
+    put_u16(state + 8, 0x8000);
+    pack(state, src, cfg, dir);
+    assert((get_u32(state + 8) & 65535) == 0x8000);
+    put_f32(src + 0x60, 0);
+    pack(state, src, cfg, dir);
+    assert(state[11] == 2);
+    state[11] = 9;
+    assert(pack(state, src, cfg, dir) == UINT32_MAX);
+    state[11] = 4;
+    state[10] = 3;
+    put_u16(state + 8, 0xffff);
+    assert(pack(state, src, cfg, dir) == UINT32_MAX);
+    assert(state[11] == 9 && !state[10] && !state[8] && !state[9]);
+    // At the limit a high score resets the phase but retains the tick.
+    state[11] = 8;
+    state[10] = 7;
+    put_u16(state + 8, 32767);
+    assert(pack(state, src, cfg, dir) == 0 && !state[11] && state[10] == 8);
+    // Unordered length compares equal to zero in the guest's UCOMISS/JE.
+    put_f32(src + 0x60, NAN);
+    state[11] = 1;
+    state[10] = 0;
+    put_u16(state + 8, 77);
+    pack(state, src, cfg, nullptr);
+    assert(state[12] == 255 && state[8] == 77 && !state[9]);
+    // Only the color error forces a repack here.
+    state[11] = 0;
+    state[10] = 3;
+    put_f32(p + 0x2c, 0);
+    put_f32(src + 16, 1.1f);
+    put_f32(src + 20, -1.1f);
+    put_f32(src + 24, -INFINITY);
+    put_f32(src + 28, 0x1p31f);
+    pack(state, src, cfg, nullptr);
+    assert(!state[11] && get_u32(state + 4) == 255);
+}
+
+static void test_biheap(const void **abi, BbNativeRc *rc) {
+    auto release = engine_fn<uint64_t (*)(uint8_t *, uint64_t)>(abi[7]);
+    alignas(8) uint8_t heap[192]{}, nodes[3][40]{};
+    uint8_t *root = heap + 0x68;
+    put_u64(heap + 0xa0, 100);
+    put_u64(heap + 0xa8, 400);
+    g_calls.clear();
+    assert(!release(heap, 0) && g_calls.empty());
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        std::memset(nodes, 0, sizeof nodes);
+        for (int i = 0; i < 3; ++i) {
+            put_u64(nodes[i], 100 + 100 * i);
+            put_u64(nodes[i] + 8, addr(i ? nodes[i - 1] : root));
+            put_u64(nodes[i] + 16, addr(i < 2 ? nodes[i + 1] : root));
+        }
+        put_u64(root + 24, addr(root));
+        put_u64(root + 32, addr(root));
+        if (mask & 1) put_u64(nodes[0] + 24, addr(root));
+        if (mask & 2) put_u64(nodes[2] + 24, addr(root));
+        put_u64(heap + 0x90, 0);
+        put_u64(heap + 0x98, 0);
+        unsigned head = mask & 1 ? 0x98 : 0x90;
+        put_u64(heap + head, addr(nodes[1]));
+        put_u64(heap + 0xb0, 5);
+        put_u64(heap + 0xb8, 20);
+        g_calls.clear();
+        assert(invoke_engine(rc[7], addr(heap), 200).regs.r[0] == addr(root));
+        assert(!get_u64(heap + head) && get_u64(heap + 0xb0) == 4 && get_u64(heap + 0xb8) == 120);
+        auto kept = nodes[mask & 1 ? 0 : 1];
+        assert(get_u64(root + 24) == addr(kept) && get_u64(root + 32) == addr(kept));
+        assert(get_u64(kept + 24) == addr(root) && get_u64(kept + 32) == addr(root));
+        assert(get_u64(kept + 16) == addr(mask & 2 ? root : nodes[2]));
+        assert(g_calls.size() == (mask & 1) + (mask >> 1));
+        if (mask & 2) assert(g_calls.front().args[1] == addr(nodes[2]));
+        if (mask & 1) assert(g_calls.back().args[1] == addr(nodes[1]) && !get_u64(nodes[1]));
+        for (auto &call : g_calls)
+            assert(call.fn == g_mock_base + 0x2084de0 && call.args[0] == addr(heap));
+    }
+    g_calls.clear();
+    g_mock_custom_vfn_ret = 0;
+    BbCpu cpu{};
+    cpu.regs.r[0] = 0x1ff;
+    g_mock_current_cpu = &cpu;
+    release(heap, 400);
+    g_mock_current_cpu = nullptr;
+    assert(g_calls.size() == 4 && g_calls[0].args[1] == 0x3e6);
+    assert(g_calls[1].fn == g_mock_base + 0x2088cf0 && g_calls[2].args[1] == 0x41d);
+    assert(g_calls[3].args[1] == 0x426 && g_calls[3].args[2] == g_mock_base + 0x493ca17);
+    g_calls.clear();
+    g_mock_custom_vfn_ret = 1;
+    uint64_t stack[] = {0x1122334455667788ull, 0};
+    cpu.regs.r[0] = 0x1ff;
+    cpu.regs.r[4] = addr(stack);
+    cpu.regs.r[7] = addr(heap);
+    cpu.regs.r[6] = 100;
+    rc[7](&cpu);
+    assert(g_calls.size() == 2 && g_calls[1].fn == g_mock_base + OFF_EVENT_FLAG_ASSERT &&
+           g_calls[1].args[1] == 0x426);
+}
+
+static void test_collect_and_events(const void **abi, BbNativeRc *rc) {
+    uint8_t self[0x968 + 300 * 8]{}, slot[16]{}, info[40]{}, table[16]{};
+    uint32_t ids[12] = {1, 2, 3, 4};
+    uint64_t vec[] = {0, addr(ids), addr(ids + 4), addr(ids + 12)};
+    uint32_t records[5][4] = {{2}, {9}, {9}, {UINT32_MAX}, {0xfffffffe}};
+    put_u64(self + 0x968, addr(slot));
+    put_u64(self + 0x968 + 299 * 8, addr(slot));
+    put_u64(slot + 8, addr(info));
+    put_u64(info + 32, addr(table));
+    put_u32(table + 4, 5);
+    put_u64(table + 8, addr(records));
+    g_calls.clear();
+    auto collect = engine_fn<void (*)(const uint8_t *, uint8_t *)>(abi[8]);
+    collect(self, reinterpret_cast<uint8_t *>(vec));
+    assert(g_calls.empty());
+    put_u32(info + 24, 1);
+    put_u64(table + 8, 0);
+    collect(self, reinterpret_cast<uint8_t *>(vec));
+    assert(g_calls.empty() && vec[2] == addr(ids + 4));
+    put_u64(table + 8, addr(records));
+    invoke_engine(rc[8], addr(self), addr(vec));
+    assert(g_calls.size() == 6 && vec[2] == addr(ids + 10));
+    assert(ids[4] == 9 && ids[5] == UINT32_MAX && ids[6] == 0xfffffffe);
+    assert(ids[7] == 299000002 && ids[8] == 299000009 && ids[9] == 298999998);
+    collect(self, reinterpret_cast<uint8_t *>(vec));
+    assert(g_calls.size() == 6);
+
+    uint8_t nodes[5][40]{}, ctx[40]{}, conditions[2][32]{};
+    uint64_t fn = g_mock_base + OFF_CUSTOM_VFN3;
+    uint32_t bits = 0;
+    put_u64(ctx + 32, addr(&bits));
+    put_u64(self + 8, addr(nodes));
+    put_u32(self + 24, 1);
+    const int groups[] = {0, 1, -1, 32, -18};
+    for (int i = 0; i < 5; ++i) {
+        put_u64(nodes[i], addr(&fn));
+        nodes[i][8] = uint8_t(groups[i]);
+        if (i < 4) put_u64(nodes[i] + 32, addr(nodes[i + 1]));
+        if (i < 3) put_u64(nodes[i] + 16, addr(conditions));
+    }
+    conditions[0][16] = 1;
+    conditions[0][24] = 1;
+    put_u64(conditions[0] + 8, addr(conditions[1]));
+    conditions[1][16] = 1;
+    g_calls.clear();
+    invoke_engine(rc[9], addr(self), 77, addr(ctx));
+    assert(g_calls.size() == 5 && bits == 0x80010002);
+    for (unsigned i = 0; i < 5; ++i)
+        assert(g_calls[i].args[0] == addr(nodes[i]) && g_calls[i].args[1] == 77 &&
+               g_calls[i].args[2] == addr(ctx));
+    conditions[0][24] = 3;
+    auto eval = engine_fn<void (*)(uint8_t *, uint64_t, uint8_t *)>(abi[9]);
+    eval(self, 77, ctx);
+    assert(bits == 0x80010003);
+    bits = 0;
+    put_u32(self + 28, 1);
+    eval(self, 77, ctx);
+    assert(!bits && g_calls.size() == 15);
+}
+
+static void test_chr(const void **abi, BbNativeRc *rc) {
+    auto find = engine_fn<uint64_t (*)(const uint8_t *, int32_t)>(abi[10]);
+    uint8_t self[176]{}, obj[240]{}, empty[240]{}, list[3][56]{};
+    int32_t pairs[][2] = {{-2, 4}, {0, 9}, {5, -7}, {10, 11}, {INT32_MAX, 0}};
+    put_u32(self + 0x90, 2);
+    put_u64(self + 0x98, addr(empty));
+    put_u64(self + 0xa0, addr(obj));
+    put_u32(obj + 0xe0, 5);
+    put_u64(obj + 0xe8, addr(pairs));
+    uint64_t vtable[143]{};
+    vtable[142] = g_mock_base + OFF_CUSTOM_VFN1;
+    uint64_t chr = addr(vtable);
+    put_u32(self + 0x30, 3);
+    put_u64(self + 0x38, addr(list));
+    put_u64(list[1], addr(&chr));
+    put_u64(list[2], addr(&chr));
+    g_calls.clear();
+    assert(find(self, -2) == UINT32_MAX && find(self, 0) == 9 && find(self, INT32_MAX) == 0);
+    assert(invoke_engine(rc[10], addr(self), 10).regs.r[0] == 11 && g_calls.empty());
+    g_mock_custom_vfn_ret = 5;
+    assert(find(self, 5) == uint32_t(-7) && g_calls.size() == 1);
+    assert(find(self, 6) == UINT32_MAX && g_calls.size() == 3);
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[46]{};
-    BbNativeRc rc_fns[46]{};
-    uint64_t offsets[46]{};
-    size_t sizes[46]{};
+    const void *native_fns[hook_count]{};
+    BbNativeRc rc_fns[hook_count]{};
+    uint64_t offsets[hook_count]{};
+    size_t sizes[hook_count]{};
     int count = 0;
-    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 46, &count);
-    assert(count == 46);
+    runtime_engine_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, hook_count, &count);
+    assert(count == hook_count);
+    for (int i = 46; i < count; ++i) {
+        assert(offsets[i] == extra_hooks[i - 46].offset && sizes[i] == extra_hooks[i - 46].size);
+        assert(native_fns[i] && rc_fns[i]);
+    }
     assert(offsets[0] == OFF_UPLOAD_CONST && sizes[0] == SZ_UPLOAD_CONST);
     assert(offsets[1] == OFF_YEBIS_WRAP && sizes[1] == SZ_YEBIS_WRAP);
     assert(offsets[2] == OFF_YEBIS_FACTOR && sizes[2] == SZ_YEBIS_FACTOR);
@@ -3963,6 +4413,13 @@ int main() {
     test_list_flag_query(reinterpret_cast<ListFlagQueryFn>(const_cast<void *>(native_fns[42])), rc_fns[42]);
     test_vec88_find(reinterpret_cast<Vec88FindFn>(const_cast<void *>(native_fns[43])), rc_fns[43]);
     test_vsnprintf_wide(reinterpret_cast<VsnprintfWideFn>(const_cast<void *>(native_fns[44])), rc_fns[44]);
+    test_encoding(native_fns + 46, rc_fns + 46);
+    test_vector_copy_and_format(native_fns + 46, rc_fns + 46);
+    test_fx_lut(native_fns + 46, rc_fns + 46);
+    test_biheap(native_fns + 46, rc_fns + 46);
+    test_collect_and_events(native_fns + 46, rc_fns + 46);
+    test_chr(native_fns + 46, rc_fns + 46);
+    std::puts("PASS engine SIMD, encoding, formatting, heap, event and character kernels");
     test_mb_to_wide_len(reinterpret_cast<MbToWideLenFn>(const_cast<void *>(native_fns[45])), rc_fns[45]);
     runtime_engine_native_report();
     return 0;

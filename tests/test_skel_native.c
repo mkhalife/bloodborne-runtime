@@ -58,6 +58,19 @@ void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
 uint64_t bbcpu_tsc(void) { return g_mock_tsc++; }
 
 uint64_t bbcpu_call(uintptr_t fn, int count, const uint64_t *args);
+static float mock_bone[12];
+static uint32_t mock_result;
+static struct BbCpu *expected_cpu;
+
+void bbcpu_note_native_call_cpu(struct BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
+uint64_t bbcpu_call_abi_cpu(struct BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
+    if (fn == 0x44440000) {
+        assert(cpu == expected_cpu && count == 3 && args[2] == 0xfffffffeu);
+        memcpy((void *)args[1], mock_bone, sizeof(mock_bone));
+        return 0x123400000000ull | mock_result;
+    }
+    return bbcpu_call(fn, count, args);
+}
 uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
     return bbcpu_call(fn, count, args);
 }
@@ -506,14 +519,14 @@ static void test_skeleton_and_world(void) {
     memset(out, 0, sizeof(out));
     uint8_t skel_null[0x90];
     memset(skel_null, 0, sizeof(skel_null));
-    assert(get_bone_matrices_core(skel_null, (uint8_t *)out, 4, 0) == 0);
-    assert(get_bone_matrices_core(skel, (uint8_t *)out, 0, 0) == 0);
-    assert(get_bone_matrices_core(skel, (uint8_t *)out, 4, 4) == 0);
-    assert(get_bone_matrices_core(skel, (uint8_t *)out, 4, 10) == 0);
+    assert(get_bone_matrices_core(NULL, skel_null, (uint8_t *)out, 4, 0) == 0);
+    assert(get_bone_matrices_core(NULL, skel, (uint8_t *)out, 0, 0) == 0);
+    assert(get_bone_matrices_core(NULL, skel, (uint8_t *)out, 4, 4) == 0);
+    assert(get_bone_matrices_core(NULL, skel, (uint8_t *)out, 4, 10) == 0);
 
     /* Request first=1, count=10 (clamps to 3: map indices 1(-1 fallback), 2(bone 0), 3(bone 1)). */
     g_mock_fallback_bone_calls = 0;
-    uint32_t n = get_bone_matrices_core(skel, (uint8_t *)out, 10, 1);
+    uint32_t n = get_bone_matrices_core(NULL, skel, (uint8_t *)out, 10, 1);
     assert(n == 3);
     assert(pose[0x38] == 1);
     assert(g_mock_fallback_bone_calls == 1);
@@ -545,15 +558,15 @@ static void test_skeleton_and_world(void) {
     g_mock_get_world_calls = 0;
     g_mock_get_bones_calls = 0;
     g_mock_get_world_ret = 0;
-    assert(get_world_bone_matrices_core(skel, (uint8_t *)out, 2, 0) == 0);
+    assert(get_world_bone_matrices_core(NULL, skel, (uint8_t *)out, 2, 0) == 0);
     assert(g_mock_get_world_calls == 1 && g_mock_get_bones_calls == 0);
 
     g_mock_get_world_ret = 1;
     g_mock_get_bones_ret = 0;
-    assert(get_world_bone_matrices_core(skel, (uint8_t *)out, 2, 0) == 0);
+    assert(get_world_bone_matrices_core(NULL, skel, (uint8_t *)out, 2, 0) == 0);
 
     g_mock_get_bones_ret = 2;
-    assert(get_world_bone_matrices_core(skel, (uint8_t *)out, 2, 1) == 2);
+    assert(get_world_bone_matrices_core(NULL, skel, (uint8_t *)out, 2, 1) == 2);
     assert(g_mock_last_bones_args[0] == 2.0f && g_mock_last_bones_args[1] == 1.0f);
     for (int b = 0; b < 2; ++b) {
         const float r[12] = {
@@ -591,7 +604,7 @@ static void test_skeleton_and_world(void) {
     memcpy(skel2 + 0x60, &fake_h60, 8);
     g_mock_get_bones_calls = 0;
     g_mock_fallback_bone_calls = 0;
-    assert(get_world_bone_matrices_core(skel2, (uint8_t *)out, 1, 2) == 1);
+    assert(get_world_bone_matrices_core(NULL, skel2, (uint8_t *)out, 1, 2) == 1);
     assert(g_mock_get_bones_calls == 0);
     assert(g_mock_fallback_bone_calls == 0);
     for (int c = 0; c < 4; ++c) {
@@ -609,10 +622,80 @@ static void test_skeleton_and_world(void) {
     printf("PASS: test_skeleton_and_world (syncModelSpace + getBoneMatrices + getWorldBoneMatrices + direct fast-path, bit-exact)\n");
 }
 
+static void test_inverse_bone(void) {
+    uint64_t skel[13] = {0}, vt[7] = {0};
+    uint64_t obj = (uintptr_t)vt, holder = (uintptr_t)&obj;
+    vt[5] = MOCK_FN_GET_WORLD;
+    vt[6] = 0x44440000;
+    float out[13] = {0};
+    out[12] = 77;
+    assert(!native_inverse_bone(skel, out, -2));
+    skel[8] = (uintptr_t)&holder;
+    g_mock_get_world_ret = 1;
+    assert(!native_inverse_bone(skel, out, -2));
+    skel[12] = (uintptr_t)&holder;
+    g_mock_get_world_ret = 0;
+    assert(!native_inverse_bone(skel, out, -2));
+    g_mock_get_world_ret = 1;
+    const float world[16] = {2,0,0,0, 1,1,0,0, 0,0,-1,0, 4,2,3,1};
+    memcpy(g_mock_world_mat, world, sizeof(world));
+    for (int i = 0; i < 12; ++i) mock_bone[i] = (float)i + 1;
+    assert(!native_inverse_bone(skel, out, -2));
+    assert(!memcmp(out, mock_bone, sizeof(mock_bone)));
+    mock_result = 0x80000007u;
+    struct BbCpu cpu = {0};
+    uint64_t stack[] = {0x9988, 0};
+    cpu.r[4] = (uintptr_t)stack;
+    cpu.r[7] = (uintptr_t)skel;
+    cpu.r[6] = (uintptr_t)out;
+    cpu.r[2] = UINT64_MAX - 1;
+    cpu.r[3] = 123;
+    cpu.r[15] = 456;
+    expected_cpu = &cpu;
+    native_inverse_bone_rc(&cpu);
+    expected_cpu = NULL;
+    assert(cpu.r[0] == mock_result && cpu.rip == stack[0] && cpu.r[4] == (uintptr_t)(stack + 1));
+    assert(cpu.r[3] == 123 && cpu.r[15] == 456 && out[12] == 77);
+    for (int j = 0; j < 4; ++j) {
+        assert(out[j] == -2 - (j == 3));
+        assert(out[4+j] == mock_bone[4+j] - 2*(j == 3));
+        assert(out[8+j] == -mock_bone[8+j] + 3*(j == 3));
+    }
+    /* A dense projective matrix exercises all minors, including the last row. */
+    const float dense[16] = {1,2,4,1, 3,1,1,0, 1,0,2,3, 2,1,3,1};
+    memcpy(g_mock_world_mat, dense, sizeof(dense));
+    memset(mock_bone, 0, sizeof(mock_bone));
+    mock_bone[0] = mock_bone[5] = mock_bone[10] = 1;
+    assert(native_inverse_bone(skel, out, -2) == mock_result);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 4; ++j) {
+        float dot = 0;
+        for (int k = 0; k < 4; ++k) dot += out[4*i+k] * dense[4*j+k];
+        assert(fabsf(dot - (i == j)) < 1e-5f);
+    }
+    memset(g_mock_world_mat, 0, sizeof(g_mock_world_mat));
+    native_inverse_bone(skel, out, -2);
+    for (int i = 0; i < 12; ++i) assert(isnan(out[i]));
+    g_mock_world_mat[0] = NAN;
+    native_inverse_bone(skel, out, -2);
+    for (int i = 0; i < 12; ++i) assert(isnan(out[i]));
+    const char *path = getenv("BB_EBOOT_ELF");
+    if (path && *path) {
+        FILE *f = fopen(path, "rb");
+        uint8_t code[0x3a5];
+        assert(f && !fseek(f, 0x4000 + 0x1d333b0, SEEK_SET));
+        assert(fread(code, 1, sizeof(code), f) == sizeof(code));
+        fclose(f);
+        assert(skel_fnv1a_64(code, sizeof(code)) == 0x46bcd51b314d06e7ull);
+        code[sizeof(code)-1] ^= 1;
+        assert(skel_fnv1a_64(code, sizeof(code)) != 0x46bcd51b314d06e7ull);
+    }
+}
+
 int main(void) {
     test_qs_transform_to_matrix();
     test_solve_bend_stiffness();
     test_skeleton_and_world();
+    test_inverse_bone();
     printf("ALL SKEL/HAVOK UNIT TESTS PASSED!\n");
     return 0;
 }

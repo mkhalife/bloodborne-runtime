@@ -4652,6 +4652,611 @@ static void native_mb_to_wide_len_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
+/* Match the recompiler's IEEE RCPPS / RSQRTPS and pairwise DPPS order.
+ * Keep the multiply and subtract in the guest's reciprocal refinement separate. */
+typedef float EngineVec4 __attribute__((vector_size(16)));
+
+static inline EngineVec4 engine_vec4(const uint8_t *p) {
+    EngineVec4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline float fx_dot(EngineVec4 a, EngineVec4 b, int xyz) {
+    EngineVec4 p = a * b;
+    if (xyz) p[3] = 0.0f;
+    return (p[0] + p[1]) + (p[2] + p[3]);
+}
+
+static inline float fx_recip(float x) {
+    float r = 1.0f / x;
+    return r * (2.0f - r * x);
+}
+
+/* CVTTPS2DQ followed by XOR with the ordered >= 2^31 mask. */
+static inline int32_t fx_trunc(float x) {
+    if (x >= 0x1p31f) return INT32_MAX;
+    return x >= -0x1p31f ? (int32_t)x : INT32_MIN;
+}
+
+static inline uint32_t fx_color(EngineVec4 color) {
+#if defined(__ARM_NEON)
+    int32x4_t lanes = vbslq_s32(vceqq_f32(color, color), vcvtq_s32_f32(color),
+                                 vdupq_n_s32(INT32_MIN));
+    int16x4_t words = vqmovn_s32(vaddq_s32(lanes, vdupq_n_s32(127)));
+    return vget_lane_u32(vreinterpret_u32_u8(vqmovun_s16(vcombine_s16(words, words))), 0);
+#else
+    uint32_t rgba = 0;
+    for (int i = 0; i < 4; ++i) {
+        int32_t c = (int32_t)((uint32_t)fx_trunc(color[i]) + 127u);
+        rgba |= (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c) << (8 * i);
+    }
+    return rgba;
+#endif
+}
+
+/* The packed values are part of a temporal filter. The two byte counters
+ * advance independently, and most calls only update the signed accumulator. */
+static uint64_t pack_fx_core(uint8_t *s, const uint8_t *src, const uint8_t *table,
+                             const uint8_t *direction) {
+    uint32_t phase = s[11];
+    if (phase == 255) return 0;
+    const uint8_t *cfg = table + 64u * engine_load_u16(src + 0x38);
+    uint32_t tick = s[10] + 1u;
+    const uint8_t limit = (uint8_t)(cfg[0x38] * 4u);
+    uint32_t shift = 0;
+    if (phase) {
+        shift = (phase - 1u) >> 2;
+        if (shift > cfg[0x38]) shift = cfg[0x38];
+        shift &= 31u;
+        EngineVec4 a = engine_vec4(src + 0x60);
+        float aa = fx_dot(a, a, 1);
+        uint32_t exponent = (engine_f32_bits(aa) >> 23) & 255u;
+        if (aa > 0.0f) {
+            EngineVec4 b = engine_vec4(direction);
+            float bb = fx_dot(b, b, 1);
+            a *= 1.0f / sqrtf(aa);
+            b *= bb <= 0.0f ? 0.0f : 1.0f / sqrtf(bb);
+            float scale = (float)(int32_t)(16u << shift);
+            float dot = fx_dot(a, b, 1) * (1.0f / scale);
+            int32_t sum = (int32_t)((uint32_t)fx_trunc(dot * 32767.0f + 0.5f)
+                                    + (uint32_t)engine_load_i16(s + 8));
+            engine_store_u16(s + 8, (uint16_t)(sum > 32767 ? 32767 : sum < -32768 ? -32768 : sum));
+        }
+        unsigned side = ((phase - 1) >> 1) & 1;
+        uint32_t other = s[12 + (side ^ 1)];
+        if (phase <= limit && (s[10] == (8u << shift) || exponent > s[12 + side]))
+            s[12 + side] = (uint8_t)exponent;
+        if (phase >= 3 && exponent > cfg[0x3c] && exponent > cfg[0x3b] + other)
+            phase = 0;
+    }
+    if (!(tick & ((4u << shift) - 1))) {
+        float scale = engine_load_f32(cfg + 0x30);
+        float period = fx_recip(scale);
+        float step = period * (1.0f / 1024.0f);
+        EngineVec4 normal = engine_vec4(src) * (scale * 1024.0f);
+        uint32_t old = engine_load_u32(s), packed = 0;
+        EngineVec4 delta = {0};
+        for (int i = 0; i < 3; ++i) {
+            uint32_t q = (uint32_t)fx_trunc(normal[i]) & 1023u;
+            packed |= q << (10 * i);
+            float d = fabsf((float)((old >> (10 * i)) & 1023u) * step - (float)q * step);
+            delta[i] = d < period * 0.5f ? d : period - d;
+        }
+        const float color_scale = fx_recip(1.1f) * 128.0f;
+        const float color_step = fx_recip(128.0f) * 1.1f;
+        int reset = fx_dot(delta, delta, 1) > engine_load_f32(cfg + 0x28);
+        if (!reset) {
+            EngineVec4 color = engine_vec4(src + 16) * color_scale;
+            for (int i = 0; i < 4; ++i)
+                delta[i] = ((int)s[4 + i] - 127) * color_step - (float)fx_trunc(color[i]) * color_step;
+            reset = fx_dot(delta, delta, 0) > engine_load_f32(cfg + 0x2c);
+        }
+        if (!reset && !phase) {
+            engine_store_u16(s + 8, 0);
+            s[12] = s[13] = 0;
+            tick = 0;
+            phase = 1;
+        } else if (reset || !(phase & 3)) {
+            if (!reset) {
+                int threshold = 32767 - ((32767 - engine_load_i16(cfg + 0x34)) >> shift);
+                int score = engine_load_i16(s + 8);
+                if (score > threshold) {
+                    reset = phase == limit && (s[12] >= cfg[0x3a] || s[13] >= cfg[0x3a]);
+                } else if (score < engine_load_i16(cfg + 0x36) ||
+                           (s[12] < cfg[0x39] && s[13] < cfg[0x39])) {
+                    phase = limit;
+                }
+            }
+            engine_store_u32(s, packed);
+            engine_store_u32(s + 4, fx_color(engine_vec4(src + 16) * color_scale));
+            if (reset) {
+                phase = 0;
+            } else {
+                tick = 0;
+                s[12] = phase < limit ? 0 : s[13];
+                engine_store_u16(s + 8, 0);
+                ++phase;
+            }
+        } else {
+            ++phase;
+        }
+        if (phase > 254) phase = 254;
+    }
+    s[10] = (uint8_t)tick;
+    s[11] = (uint8_t)phase;
+    return phase > 4u * cfg[0x38] ? UINT32_MAX : 0;
+}
+
+static ABI EngineVec4 native_eval_lut(const uint8_t *input, const uint8_t *obj) {
+    const uint8_t *table = (const uint8_t *)(uintptr_t)engine_load_u64(obj + 8);
+    int64_t n = engine_load_i32(table);
+    EngineVec4 x = engine_vec4(input), lo, hi, a, b;
+    for (int lane = 0; lane < 4; ++lane) {
+        int64_t i = n;
+        while (i > 1 && !(x[lane] >= engine_load_f32(table + 4 * i))) --i;
+        lo[lane] = engine_load_f32(table + 4 * i);
+        a[lane] = engine_load_f32(table + 4 * (n + i));
+        hi[lane] = i == n ? x[lane] : engine_load_f32(table + 4 * (i + 1));
+        b[lane] = i == n ? a[lane] : engine_load_f32(table + 4 * (n + i + 1));
+    }
+    EngineVec4 inv = 1.0f / (hi - lo);
+#if defined(__ARM_NEON)
+    uint32x4_t inf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(inv), vdupq_n_u32(0x7fffffff)),
+                                vdupq_n_u32(0x7f800000));
+    inv = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(inv), inf));
+#else
+    for (int i = 0; i < 4; ++i) if (isinf(inv[i])) inv[i] = 0;
+#endif
+    return a + (b - a) * ((x - lo) * inv);
+}
+
+static void native_eval_lut_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    EngineVec4 result = native_eval_lut((const uint8_t *)r->r[7], (const uint8_t *)r->r[6]);
+    memcpy((uint8_t *)cpu + BBCPU_OFF_V0_F0, &result, 16);
+    memset((uint8_t *)cpu + BBCPU_OFF_V0_F0 + 16, 0, 16);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* DL encoding uses UTF-16 code units independently, including surrogates.
+ * Only the wide entry points treat a zero length as a request to scan. */
+static uint64_t wide_len_core(const uint16_t *src, uint64_t n, const uint8_t *enc) {
+    if (!n) n = eng_utf16_len(src) + 1;
+    uint8_t mode = *enc;
+    if (mode == 2) return n;
+    if (mode == 1 || mode > 4) return 0;
+    uint64_t bytes = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint16_t c = src[i];
+        ++bytes;
+        if (!c) break;
+        if (c <= 127 || (mode == 3 && (uint16_t)(c + 0x9f) < 0x3f)) continue;
+        bytes += 1 + (mode == 0 && c > 0x7ff);
+    }
+    return bytes;
+}
+
+static uint64_t wide_mb_core(const uint8_t *enc, uint8_t *dst, uint64_t cap,
+                             const uint16_t *src, uint64_t *len) {
+    uint64_t n = *len, i = 0, out = 0;
+    if (!n) *len = n = eng_utf16_len(src) + 1;
+    if (*enc == 0) {
+        for (; i < n && out < cap; ++i) {
+            uint16_t c = src[i];
+            if (c < 128) {
+                dst[out++] = (uint8_t)c;
+                continue;
+            }
+            if (cap - out < (c < 2048 ? 2u : 3u)) break;
+            if (c < 2048) {
+                dst[out++] = (uint8_t)(0xc0 | (c >> 6));
+            } else {
+                dst[out++] = (uint8_t)(0xe0 | (c >> 12));
+                dst[out++] = (uint8_t)(0x80 | ((c >> 6) & 63));
+            }
+            dst[out++] = (uint8_t)(0x80 | (c & 63));
+        }
+    } else if (*enc == 2 || *enc == 3) {
+        while (i < n && out < cap) {
+            uint16_t c = src[i], code = c;
+            if (c >= 128) {
+                /* The loader relocates these page pointers to guest addresses. */
+                if (!g_engine_image_base) break;
+                const uint8_t *pages = (const uint8_t *)(g_engine_image_base + 0x535ca00);
+                const uint8_t *page = (const uint8_t *)engine_load_u64(pages + 8 * (c >> 8));
+                /* All 98 relocated pages are consecutive 512-byte arrays. */
+                uintptr_t offset = (uintptr_t)page - (g_engine_image_base + 0x512e880);
+                if (offset >= 98u * 512u || (offset & 511u)) break;
+                code = engine_load_u16(page + 2 * (c & 255));
+                if (!code) break;
+            }
+            ++i; /* A double-byte code with one free byte is still consumed. */
+            if (code >= 256) {
+                if (cap - out < 2) break;
+                dst[out++] = (uint8_t)(code >> 8);
+            }
+            dst[out++] = (uint8_t)code;
+            if (!c) break;
+        }
+    } else {
+        return 0;
+    }
+    *len = i;
+    return (uint64_t)(int64_t)(int32_t)out;
+}
+
+static uint64_t utf16_core(uint16_t *dst, uint64_t cap, const uint8_t *src, uint64_t *len) {
+    uint64_t n = *len, i = 0, out = 0;
+    while (i < n && out < cap) {
+#if defined(__ARM_NEON)
+        if (n - i >= 16 && cap - out >= 16 &&
+            (uintptr_t)(dst + out) - (uintptr_t)(src + i) >= 16 &&
+            (uintptr_t)(src + i) - (uintptr_t)(dst + out) >= 32) {
+            uint8x16_t v = vld1q_u8(src + i);
+            if (vmaxvq_u8(v) < 128) {
+                vst1q_u16(dst + out, vmovl_u8(vget_low_u8(v)));
+                vst1q_u16(dst + out + 8, vmovl_high_u8(v));
+                i += 16;
+                out += 16;
+                continue;
+            }
+        }
+#endif
+        unsigned c = src[i];
+        if (c < 128) {
+            ++i;
+        } else if ((c & 0xe0) == 0xc0 && n - i >= 2) {
+            c = ((c & 31) << 6) | (src[i + 1] & 63);
+            i += 2;
+        } else if ((c & 0xf0) == 0xe0 && n - i >= 3) {
+            c = ((c & 15) << 12) | ((src[i + 1] & 63) << 6) | (src[i + 2] & 63);
+            i += 3;
+        } else break;
+        dst[out++] = (uint16_t)c;
+    }
+    *len = i;
+    return out;
+}
+
+static uint64_t format_int_core(uint16_t *dst, uint64_t value, uint32_t radix, uint32_t flags) {
+    if (radix < 2 || radix > 36) return 0;
+    uint32_t out = 0;
+    if (flags & 2) {
+        if (value >> 63) {
+            dst[out++] = '-';
+            value = 0u - value;
+        } else if (flags & 4) dst[out++] = '+';
+    }
+    const unsigned alpha = flags & 64 ? 'A' : 'a';
+    if ((flags & 32) && (radix == 8 || radix == 16)) {
+        dst[out++] = '0';
+        if (radix == 16) dst[out++] = (uint16_t)(alpha + 23);
+    }
+    uint16_t digits[64];
+    unsigned i = 64;
+    do {
+        unsigned d = (unsigned)(value % radix);
+        digits[--i] = (uint16_t)(d < 10 ? '0' + d : alpha + d - 10);
+        value /= radix;
+    } while (value);
+    memcpy(dst + out, digits + i, (64 - i) * sizeof(*dst));
+    return out + 64 - i;
+}
+
+static uint64_t set_vectors_core(const uint8_t *cb, uint32_t slot, uint32_t count,
+                                 const void *src) {
+    uint64_t data = engine_load_u64(cb + 8);
+    if (!data) return 0;
+    uint64_t dst = data + 4ull * (slot << 2);
+    runtime_guest_memcpy((void *)dst, src, (uint64_t)count << 4);
+    return dst;
+}
+
+static inline uint8_t *engine_link(const uint8_t *p, size_t offset) {
+    return (uint8_t *)(uintptr_t)engine_load_u64(p + offset);
+}
+
+extern BbCpu *bbcpu_current_cpu_if_any(void);
+
+static uint64_t biheap_assert(BbCpu *cpu, unsigned line, unsigned message) {
+    uint64_t base = g_engine_image_base;
+    if (!cpu) cpu = bbcpu_current_cpu_if_any();
+    if (cpu) bbcpu_rc_regs(cpu)->r[0] = 0; /* SysV variadic AL: no vector arguments. */
+    return eng_call_abi3(cpu, base + 0x20b55b0, base + 0x493c8e8, line, base + message);
+}
+
+/* Both allocation lists share the same address-ordered ring. A non-null
+ * free predecessor (+0x18) marks a free block, including the sentinel. */
+static uint64_t biheap_free_core(BbCpu *cpu, uint8_t *heap, uint64_t ptr) {
+    if (!ptr) return 0;
+    if (ptr < engine_load_u64(heap + 0xa0) || ptr >= engine_load_u64(heap + 0xa8))
+        biheap_assert(cpu, 0x3e6, 0x493c951);
+    uint8_t *node = NULL, *prev = NULL;
+    for (unsigned head = 0x90; head <= 0x98; head += 8) {
+        prev = NULL;
+        node = engine_link(heap, head);
+        while (node && engine_load_u64(node) != ptr) {
+            prev = node;
+            node = engine_link(node, 0x20);
+        }
+        if (node) {
+            if (!prev) engine_store_u64(heap + head, engine_load_u64(node + 0x20));
+            break;
+        }
+    }
+    if (!node) {
+        if (!(uint8_t)eng_call_abi1(cpu, g_engine_image_base + 0x2088cf0, (uintptr_t)heap))
+            biheap_assert(cpu, 0x41d, 0x493c985);
+        return biheap_assert(cpu, 0x426, 0x493ca17);
+    }
+    engine_store_u64(heap + 0xb0, engine_load_u64(heap + 0xb0) - 1);
+    uint8_t *sentinel = heap + 0x68;
+    if (node == sentinel) biheap_assert(cpu, 0x30c, 0x493cae4);
+    uint8_t *next = engine_link(node, 0x10);
+    if (!next) {
+        biheap_assert(cpu, 0x310, 0x493cb05);
+        return 0;
+    }
+    engine_store_u64(heap + 0xb8, engine_load_u64(heap + 0xb8) +
+                     engine_load_u64(next) - engine_load_u64(node));
+    if (prev) engine_store_u64(prev + 0x20, engine_load_u64(node + 0x20));
+
+    uintptr_t allocator = ((uintptr_t)heap + 7) & ~(uintptr_t)7;
+    uintptr_t release = g_engine_image_base + 0x2084de0;
+    while (next != sentinel && engine_link(next, 0x18)) {
+        uint8_t *dead = next;
+        next = engine_link(next, 0x10);
+        eng_call_abi2(cpu, release, allocator, (uintptr_t)dead);
+    }
+    while ((prev = engine_link(node, 8)) != sentinel && engine_link(prev, 0x18)) {
+        memset(node, 0, 0x28);
+        eng_call_abi2(cpu, release, allocator, (uintptr_t)node);
+        node = prev;
+    }
+    if (engine_link(node, 0x10) != next) {
+        engine_store_u64(node + 0x10, (uintptr_t)next);
+        engine_store_u64(next + 8, (uintptr_t)node);
+    }
+    while (!engine_link(next, 0x18)) next = engine_link(next, 0x10);
+    while (!engine_link(prev, 0x18)) prev = engine_link(prev, 8);
+    engine_store_u64(prev + 0x20, (uintptr_t)node);
+    engine_store_u64(node + 0x20, (uintptr_t)next);
+    engine_store_u64(node + 0x18, (uintptr_t)prev);
+    engine_store_u64(next + 0x18, (uintptr_t)node);
+    return (uintptr_t)next;
+}
+
+static const uint8_t *id_table(const uint8_t *slot) {
+    const uint8_t *data = engine_link(slot, 8);
+    return data && engine_load_u32(data + 0x18) ? engine_link(data, 0x20) : NULL;
+}
+
+static int contains_id(const uint8_t *vec, uint32_t id) {
+    uintptr_t p = engine_load_u64(vec + 8), end = engine_load_u64(vec + 16);
+#if defined(__ARM_NEON)
+    uint32x4_t key = vdupq_n_u32(id);
+    for (; end - p >= 16; p += 16)
+        if (vmaxvq_u32(vceqq_u32(engine_load_u32x4((const uint8_t *)p), key))) return 1;
+#endif
+    for (; p != end; p += 4)
+        if (engine_load_u32((const uint8_t *)p) == id) return 1;
+    return 0;
+}
+
+static void collect_ids_core(BbCpu *cpu, const uint8_t *self, uint8_t *vec) {
+    for (unsigned i = 0; i < 300; ++i) {
+        const uint8_t *slot = engine_link(self, 0x968 + 8 * i);
+        if (!slot) continue;
+        const uint8_t *table = id_table(slot);
+        int32_t count = table ? engine_load_i32(table + 4) : 0;
+        for (int32_t j = 0; j < count; ++j) {
+            table = id_table(slot);
+            if (!table || (uint32_t)j >= engine_load_u32(table + 4)) continue;
+            uint64_t base = engine_load_u64(table + 8);
+            if (!base) continue;
+            uintptr_t record = base + 16ull * j;
+            uint32_t id = engine_load_u32((const uint8_t *)record);
+            if (id != UINT32_MAX) id += 1000000u * i;
+            if (!contains_id(vec, id))
+                eng_call_abi2(cpu, g_engine_image_base + 0x12e85a0, (uintptr_t)vec, (uintptr_t)&id);
+        }
+    }
+}
+
+static void eval_events_core(BbCpu *cpu, uint8_t *self, uint64_t arg, uint8_t *ctx) {
+    for (uint8_t *p = engine_link(self, 8); p; p = engine_link(p, 0x20))
+        eng_call_abi3(cpu, engine_load_u64(engine_link(p, 0)), (uintptr_t)p, arg, (uintptr_t)ctx);
+
+    for (uint8_t *p = engine_link(self, 8); p; p = engine_link(p, 0x20)) {
+        if (engine_load_i32(self + 0x18) <= engine_load_i32(self + 0x1c)) continue;
+        int group = (int8_t)p[8];
+        if (!group) continue;
+        uint32_t mask = 1u << ((group > 0 ? group - 1 : 15 - group) & 31);
+        uint8_t *bits = engine_link(ctx, 0x20);
+        uint32_t flags = engine_load_u32(bits);
+        if (flags & mask) continue;
+        /* Empty groups pass. Positive groups require all, negative any. */
+        uint8_t *cond = engine_link(p, 0x10);
+        int pass = 1;
+        for (; cond; cond = engine_link(cond, 8)) {
+            pass = cond[0x18] & 1 ? (cond[0x18] & 2) != 0 : cond[0x10] & 1;
+            if (pass == (group < 0)) break;
+        }
+        if (pass) engine_store_u32(bits, flags | mask);
+    }
+}
+
+static uint64_t find_chr_core(BbCpu *cpu, const uint8_t *self, int32_t id) {
+    if (id < 0) return UINT32_MAX;
+    uint32_t result = UINT32_MAX;
+    int32_t groups = engine_load_i32(self + 0x90);
+    for (int32_t i = 0; i < groups; ++i) {
+        const uint8_t *obj = engine_link(self, 0x98 + 8ull * i);
+        int32_t lo = 0, hi = (int32_t)(engine_load_u32(obj + 0xe0) - 1);
+        result = UINT32_MAX;
+        while (lo <= hi) {
+            int32_t mid = (int32_t)((uint32_t)lo + (uint32_t)hi) >> 1;
+            const uint8_t *entry = engine_link(obj, 0xe8) + 8ll * mid;
+            int32_t key = engine_load_i32(entry);
+            if (key < id) lo = mid + 1;
+            else if (key > id) hi = mid - 1;
+            else {
+                result = engine_load_u32(entry + 4);
+                if ((int32_t)result >= 0) return result;
+                break;
+            }
+        }
+    }
+    /* The virtual lookup stops on a match but never assigns EBX. */
+    int32_t count = engine_load_i32(self + 0x30);
+    for (int32_t i = 0; i < count; ++i) {
+        if (i >= engine_load_i32(self + 0x30)) continue;
+        const uint8_t *chr = engine_link(engine_link(self, 0x38), 0x38ull * i);
+        if (chr && (int32_t)eng_call_abi1(cpu, engine_load_u64(engine_link(chr, 0) + 0x470),
+                                          (uintptr_t)chr) == id) break;
+    }
+    return result;
+}
+
+static ABI uint64_t native_pack_fx(uint8_t *state, const uint8_t *src, const uint8_t *table, const uint8_t *direction) {
+    return pack_fx_core(state, src, table, direction);
+}
+
+static void native_pack_fx_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = pack_fx_core((uint8_t *)r->r[7], (const uint8_t *)r->r[6],
+                           (const uint8_t *)r->r[2], (const uint8_t *)r->r[1]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_wide_len(const uint16_t *src, uint64_t n, const uint8_t *enc) {
+    return wide_len_core(src, n, enc);
+}
+
+static void native_wide_len_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = wide_len_core((const uint16_t *)r->r[7], (uint64_t)r->r[6], (const uint8_t *)r->r[2]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_wide_mb(const uint8_t *enc, uint8_t *dst, uint64_t cap, const uint16_t *src, uint64_t *len) {
+    return wide_mb_core(enc, dst, cap, src, len);
+}
+
+static void native_wide_mb_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = wide_mb_core((const uint8_t *)r->r[7], (uint8_t *)r->r[6], r->r[2],
+                           (const uint16_t *)r->r[1], (uint64_t *)r->r[8]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_utf16(uint16_t *dst, uint64_t cap, const uint8_t *src, uint64_t *len) {
+    return utf16_core(dst, cap, src, len);
+}
+
+static void native_utf16_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = utf16_core((uint16_t *)r->r[7], (uint64_t)r->r[6], (const uint8_t *)r->r[2], (uint64_t *)r->r[1]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_set_vectors(const uint8_t *cb, uint32_t slot, uint32_t count, const void *src) {
+    return set_vectors_core(cb, slot, count, src);
+}
+
+static void native_set_vectors_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = set_vectors_core((const uint8_t *)r->r[7], (uint32_t)r->r[6], (uint32_t)r->r[2], (const void *)r->r[1]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_format_int(uint16_t *dst, uint64_t value, uint32_t radix, uint32_t flags) {
+    return format_int_core(dst, value, radix, flags);
+}
+
+static void native_format_int_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = format_int_core((uint16_t *)r->r[7], (uint64_t)r->r[6], (uint32_t)r->r[2], (uint32_t)r->r[1]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_biheap_free(uint8_t *heap, uint64_t ptr) {
+    return biheap_free_core(NULL, heap, ptr);
+}
+
+static void native_biheap_free_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    if (r->r[6]) r->r[0] = biheap_free_core(cpu, (uint8_t *)r->r[7], r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI void native_collect_ids(const uint8_t *self, uint8_t *vec) {
+    collect_ids_core(NULL, self, vec);
+}
+
+static void native_collect_ids_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    collect_ids_core(cpu, (const uint8_t *)r->r[7], (uint8_t *)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI void native_eval_events(uint8_t *self, uint64_t arg, uint8_t *ctx) {
+    eval_events_core(NULL, self, arg, ctx);
+}
+
+static void native_eval_events_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    uint8_t *self = (uint8_t *)r->r[7];
+    if (engine_link(self, 8)) {
+        eval_events_core(cpu, self, r->r[6], (uint8_t *)r->r[2]);
+        r->r[0] = 0;
+    }
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_find_chr(const uint8_t *self, int32_t id) {
+    return find_chr_core(NULL, self, id);
+}
+
+static void native_find_chr_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = find_chr_core(cpu, (const uint8_t *)r->r[7], (int32_t)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* The wide length fingerprint includes its five relative jump targets. */
+static const struct {
+    uint32_t offset, size;
+    uint64_t hash;
+    const void *native_fn;
+    BbNativeRc rc_fn;
+} engine_extra[] = {
+    {0xb75740, 1283, 0x501093c7662a8a71ull, (const void *)native_pack_fx, native_pack_fx_rc},
+    {0x287cb70, 275, 0xf56d640666a6ac3ull, (const void *)native_eval_lut, native_eval_lut_rc},
+    {0x20e2dc0, 552, 0x61b5e597ed5abee5ull, (const void *)native_wide_len, native_wide_len_rc},
+    {0x20e2b90, 557, 0xc04de950ad6c6774ull, (const void *)native_wide_mb, native_wide_mb_rc},
+    {0x20e88c0, 246, 0xd374046052c2b83dull, (const void *)native_utf16, native_utf16_rc},
+    {0xe4b060, 31, 0x27fdcdd3c09c4dccull, (const void *)native_set_vectors, native_set_vectors_rc},
+    {0x20e6c70, 641, 0x41eca443afce593eull, (const void *)native_format_int, native_format_int_rc},
+    {0x2088900, 1000, 0x78985f4a76648f58ull, (const void *)native_biheap_free, native_biheap_free_rc},
+    {0x12e82f0, 233, 0x3ea864f3ca13facbull, (const void *)native_collect_ids, native_collect_ids_rc},
+    {0x12ec380, 280, 0xddf5f83bf8a81bcull, (const void *)native_eval_events, native_eval_events_rc},
+    {0x191a440, 244, 0x81a45743104f8dcdull, (const void *)native_find_chr, native_find_chr_rc},
+};
+enum { ENG_EXTRA_COUNT = sizeof(engine_extra) / sizeof(engine_extra[0]) };
+
 static int engine_install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                               uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     if (!engine_verify_hash(image_base, offset, size, expected_hash)) return 0;
@@ -4938,6 +5543,21 @@ void runtime_engine_native_load(uint64_t image_base) {
                                        (const void *)native_mb_to_wide_len,
                                        native_mb_to_wide_len_rc);
 
+    int extra = 0;
+    for (int i = 0; i < ENG_EXTRA_COUNT; ++i) {
+        if (engine_extra[i].offset == 0x12e82f0 &&
+            (!engine_verify_hash(image_base, 0xf5b900, 25, 0xe041dec39d06708cull) ||
+             !engine_verify_hash(image_base, 0xf5b920, 41, 0x74d10cb7c169aa41ull))) {
+            printf("Engine native: unexpected ID getter, left collector to the game\n");
+            continue;
+        }
+        if (engine_install_one(image_base, engine_extra[i].offset, engine_extra[i].size,
+                               engine_extra[i].hash, engine_extra[i].native_fn, engine_extra[i].rc_fn))
+            ++extra;
+        else
+            printf("Engine native: unexpected code at 0x%x, left to the game\n", engine_extra[i].offset);
+    }
+
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
     if (!yw) printf("Engine native: unexpected yebisWrap (0xbb2dc0), left to the game\n");
     if (!yf) printf("Engine native: unexpected yebisFactor (0xbdbe90), left to the game\n");
@@ -5012,10 +5632,10 @@ void runtime_engine_native_load(uint64_t image_base) {
     const int total = uc + yw + yf + ft + mt + cb + omi + oup + gbw + ab + fa + gl + cs +
                       cbv + plu + plp + rne + rrf + efg + hs13 + spt + spc + sdc + svc + ao +
                       dha + dhf + dhaa + s16 + mi + r0 + np + cvb + lml + lmu + mhx + men +
-                      hop + rmf + bgs + zcl + acc + lfq + v88 + vsw + mwl;
+                      hop + rmf + bgs + zcl + acc + lfq + v88 + vsw + mwl + extra;
     if (total > 0) {
         g_engine_enabled = 1;
-        printf("Engine native: %d of 46 kernels enabled "
+        printf("Engine native: %d of %d kernels enabled "
                "(uploadConstants=%d, yebisWrap=%d, yebisFactor=%d, frustumTestPlane=%d, "
                "matApplyTextures=%d, updateConstBuf=%d, occMarkChildrenInvis=%d, "
                "occUpdateQueryState=%d, gparamBlendWorker=%d[lerp=0x%02x], allocBucket=%d, "
@@ -5028,7 +5648,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                "resMapFind=%d, bindStage=%d, zeroClear=%d, applyClear=%d[fmt=%d], "
                "listFlag=%d, vec88Find=%d, vsnprintfW=%d, mbWideLen=%d; "
                "0x1d6f9d0/0x21c8c50 left to recomp)\n",
-               total, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs,
+               total, 46 + ENG_EXTRA_COUNT, uc, yw, yf, ft, mt, cb, omi, oup, gbw, lerp_mask, ab, fa, gl, cs,
                cbv, plu, plp, rne, rrf, efg, hs13, spt, spc, sdc, svc, ao,
                dha, dhf, dhaa, s16, mi, r0, np, cvb, lml, lmu, mhx, men,
                hop, g_has_heap_mgr_fast, rmf, bgs, zcl, acc, g_has_fmt_bytes,
@@ -5150,7 +5770,7 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[46] = {
+    struct Entry entries[46 + ENG_EXTRA_COUNT] = {
         {ENG_UPLOAD_CONST_OFFSET, ENG_UPLOAD_CONST_SIZE,
          (const void *)native_upload_constants, native_upload_constants_rc},
         {ENG_YEBIS_WRAP_OFFSET, ENG_YEBIS_WRAP_SIZE,
@@ -5244,7 +5864,11 @@ void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *o
         {ENG_MB_TO_WIDE_LEN_OFFSET, ENG_MB_TO_WIDE_LEN_SIZE,
          (const void *)native_mb_to_wide_len, native_mb_to_wide_len_rc},
     };
-    const int n = max_count < 46 ? max_count : 46;
+    for (int i = 0; i < ENG_EXTRA_COUNT; ++i)
+        entries[46 + i] = (struct Entry){engine_extra[i].offset, engine_extra[i].size,
+                                        engine_extra[i].native_fn, engine_extra[i].rc_fn};
+    const int count = 46 + ENG_EXTRA_COUNT;
+    const int n = max_count < count ? max_count : count;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

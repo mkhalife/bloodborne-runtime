@@ -650,16 +650,24 @@ static int host_fd_written(int fd) {
     f->dirty=1;
     return f->host;
 }
+static pthread_once_t touch_once=PTHREAD_ONCE_INIT;
+static size_t touch_stride;
+static void init_touch_stride(void) {
+    long page=sysconf(_SC_PAGESIZE);
+    touch_stride=page>0 ? (size_t)page : 4096u;
+}
 /* The GPU side is told of the write first (runtime_memory_note_write: its tracking unprotects the
  * range). Pages protected again meanwhile would make the kernel's copy fail with EFAULT instead
  * of faulting to our handler: a user-mode write to each page first goes through the handler. */
 static void touch_for_write(void *buffer,uint64_t size) {
-    if (!size) return;
-    uintptr_t p=(uintptr_t)buffer & ~(uintptr_t)4095, end=(uintptr_t)buffer+size;
-    for (; p<end; p+=4096) {
-        volatile unsigned char *b=(volatile unsigned char *)(p<(uintptr_t)buffer ? (uintptr_t)buffer : p);
-        *b=*b;
-    }
+    if (!size || size>UINTPTR_MAX-(uintptr_t)buffer) return;
+    pthread_once(&touch_once,init_touch_stride);
+    volatile unsigned char *bytes=buffer;
+    const uint64_t last=size-1;
+    bytes[0]=bytes[0];
+    for (uint64_t i=touch_stride; i<last; i+=touch_stride)
+        bytes[i]=bytes[i];
+    if (last) bytes[last]=bytes[last];
 }
 /* A page protected again between the touch and the kernel's copy (the GPU side re-arms its write
  * traps): EFAULT. Touched again, the read is tried again a few times. macOS can report EFAULT after

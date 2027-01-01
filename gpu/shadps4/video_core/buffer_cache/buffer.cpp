@@ -11,6 +11,11 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/buffer_cache.h"
+#if BB_METAL_BACKEND
+#include "video_core/renderer_metal/mtl_resources.h"
+#include "video_core/renderer_metal/mtl_vk_layer.h"
+#endif
 
 namespace VideoCore {
 
@@ -49,10 +54,23 @@ Buffer::Buffer(Backend::Device& device_, VAddr cpu_addr_, u64 size_bytes_, Memor
     using Backend::BufferUse;
     constexpr auto uses = BufferUse::TransferSource | BufferUse::TransferDestination |
                           BufferUse::Uniform | BufferUse::Storage | BufferUse::Vertex |
-                          BufferUse::Index | BufferUse::Indirect | BufferUse::DeviceAddress;
+                          BufferUse::Index | BufferUse::Indirect;
+    // Query writes require GuestInPlace and target sparse arenas, imported chunks or
+    // layer mirrors. Layer trash also carries a shader address. Capture can be armed
+    // long after the stream, shadow and unified fallback buffers have been allocated.
+    static const bool capture_enabled = std::getenv("BB_CAPTURE_TRIGGER") != nullptr;
+    bool needs_address = mem_type == MemoryType::Sparse ||
+                         (mem_type == MemoryType::DeviceLocal && BufferCache::LayerActive()) ||
+                         (capture_enabled && (mem_type == MemoryType::Stream ||
+                                              mem_type == MemoryType::DeviceLocal ||
+                                              mem_type == MemoryType::HostUncached));
+#if BB_METAL_BACKEND
+    // ResolveFromDriver needs the address to recover MoltenVK suballocation offsets.
+    needs_address |= MetalLayer::FrameEnabled() && !MetalResources::Enabled();
+#endif
     // bbport: arenas are also read by the readback queue (BufferCache::DownloadMemory).
     const Backend::BufferDesc desc{.size_bytes = size_bytes,
-                                   .uses = uses,
+                                   .uses = needs_address ? uses | BufferUse::DeviceAddress : uses,
                                    .memory = mem_type,
                                    .concurrent_readback = mem_type == MemoryType::Sparse};
     const std::string name = debug_name.empty()

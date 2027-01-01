@@ -519,6 +519,8 @@ void Runtime::UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<c
     if (data.empty()) {
         return;
     }
+    // Keep updates in order. The tracker can be cleared mid-pass, misses global reads,
+    // and keys overlapping guest pool windows by distinct buffer pointers.
     scheduler.EndRendering();
     if (IsBufferAccessed(dst, offset, data.size(), true)) {
         FlushBarriers();

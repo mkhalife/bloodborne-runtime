@@ -84,7 +84,29 @@ static std::unordered_map<uint64_t, RegisteredHook> g_hooks;
 static uint64_t g_mock_tsc = 0x100;
 static int g_mock_native_calls = 0;
 
+static uintptr_t test_base;
+static uint64_t grown_slots[8];
+static uint8_t allocated_entry[64];
+static int growth_calls, allocation_calls;
+static BbCpu *bridge_cpu;
+
 extern "C" {
+uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
+    assert(cpu == bridge_cpu);
+    if (fn == test_base + 0xa437b0) {
+        assert(count == 2);
+        ++growth_calls;
+        auto *table = (uint8_t *)args[0];
+        uintptr_t ptr = (uintptr_t)grown_slots;
+        uint32_t mask = 7;
+        std::memcpy(table, &ptr, 8);
+        std::memcpy(table + 12, &mask, 4);
+        return 0;
+    }
+    assert(fn == test_base + 0x25cca00 && count == 3 && args[1] == 30 && args[2] == 28);
+    ++allocation_calls;
+    return (uintptr_t)allocated_entry;
+}
 void runtime_havok_native_load(uint64_t image_base);
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
 void runtime_havok_native_set_test_solver_max_dist(const float *ptr);
@@ -681,7 +703,7 @@ void test_eboot_hashes(const char *path) {
         OFF_SOLVE_STRETCH_LINKS, OFF_MEM_CLEAR16, OFF_STRING_MAP_GET,
         OFF_AABB_U16_MID, OFF_AABB_S16_MINMAX, OFF_AXIS_SWEEP_SELF,
         OFF_AXIS_SWEEP_TWO, OFF_POINTER_MAP_FIND, OFF_QUAT_SET_AXIS_ANGLE,
-        OFF_POSE_RESET_TO_POSE,
+        OFF_POSE_RESET_TO_POSE, 0x746d20, 0x95d800, 0xa433a0,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -713,6 +735,15 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_QUAT_SET_AXIS_ANGLE].excl_size == SIZE_QUAT_SET_AXIS_ANGLE);
     assert(g_hooks[base + OFF_POSE_RESET_TO_POSE].excl_size == SIZE_POSE_RESET_TO_POSE);
 
+    assert(g_hooks.at(base + 0x746d20).excl_size == 0x67b);
+    assert(g_hooks.at(base + 0x95d800).excl_size == 0x56f);
+    assert(g_hooks.at(base + 0xa433a0).excl_size == 0x193);
+    img[0x969d80] ^= 1;
+    g_hooks.clear();
+    runtime_havok_native_load(base);
+    assert(!g_hooks.count(base + 0x95d800) && g_hooks.count(base + 0x746d20));
+    img[0x969d80] ^= 1;
+
     // 2) Simulate patch_fs_loads (0x64 -> 0x65) on the image and re-verify.
     static const uint8_t FS_PAT[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
     int fs_patches = 0;
@@ -740,7 +771,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (25/25 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (28/28 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -1955,6 +1986,144 @@ void test_monitor_stream() {
 
 } // namespace
 
+static void check_guest(BbCpu &cpu, uint64_t *stack, uint64_t off) {
+    cpu.regs.r[4] = (uintptr_t)stack;
+    for (int i : {3,5,12,13,14,15}) cpu.regs.r[i] = 0x100u + i;
+    g_hooks.at(off).rc_fn(&cpu);
+    assert(cpu.regs.rip == stack[0] && cpu.regs.r[4] == (uintptr_t)(stack+1));
+    for (int i : {3,5,12,13,14,15}) assert(cpu.regs.r[i] == 0x100u + i);
+}
+
+static void test_capsule() {
+    using Vec = float __attribute__((vector_size(16)));
+    using Fn = float *(*)(const uint8_t *, const Vec *, uint64_t, uint64_t, Vec *, Vec *, float *);
+    auto fn = reinterpret_cast<Fn>(const_cast<void *>(g_hooks.at(0x746d20).native_fn));
+    alignas(16) float shape[40]{}, distance[4];
+    shape[8] = 4;
+    shape[16] = 1;
+    std::fill_n(shape+20, 4, 4.f);
+    shape[32] = 1;
+    shape[33] = 2;
+    shape[36] = 1;
+    Vec vertices[] = {{-2,0,0,4}, {7,0,0,3}, {2,2,0,5}, {4,0,-2,6}};
+    Vec points[4], normals[4];
+    auto run = [&] {
+        assert(fn((uint8_t *)shape, vertices, 0, 0, points, normals, distance) == distance);
+    };
+    run();
+    assert(points[0][0] == -1 && normals[0][0] == -1 && distance[0] == 1);
+    const float estimate = 1.f / 3.f;
+    const float refined = (.5f * estimate) * (3.f - 9.f * (estimate * estimate));
+    assert(points[1][0] == 4 + 2*(3*refined) && normals[1][0] == 3*refined);
+    assert(distance[1] == 9*refined - 2);
+    assert(normals[2][1] == 1 && points[2][1] == 0 && distance[2] == 2);
+    assert(normals[3][2] == -1 && points[3][2] == 0 && distance[3] == 2);
+    assert(points[0][3] == 2 && points[2][3] == 5);
+    shape[24] = 1;
+    vertices[0] = Vec{-0.f,0,0,0};
+    vertices[1] = Vec{0,0,0,0};
+    vertices[2] = Vec{NAN,0,0,0};
+    vertices[3] = Vec{INFINITY,0,0,0};
+    run();
+    assert(std::signbit(normals[0][0]) && distance[0] == -1);
+    assert(normals[1][0] == 0 && distance[1] > 0 && distance[1] < .001f);
+    assert(std::isnan(distance[2]) && std::isnan(distance[3]));
+    shape[16] = shape[24] = 0;
+    vertices[0] = Vec{3,2,1,0};
+    uint64_t stack[] = {0x777, (uintptr_t)distance};
+    BbCpu cpu{};
+    cpu.regs.r[7] = (uintptr_t)shape;
+    cpu.regs.r[6] = (uintptr_t)vertices;
+    cpu.regs.r[8] = (uintptr_t)points;
+    cpu.regs.r[9] = (uintptr_t)normals;
+    check_guest(cpu, stack, 0x746d20);
+    assert(cpu.regs.r[0] == (uintptr_t)distance);
+    assert(!std::memcmp(points, vertices, 16) && normals[0][1] == 0 && distance[0] > 0);
+}
+
+static void test_partition() {
+    using Fn = void (*)(const uint8_t *, int, const float *, const uint8_t *, const uint8_t *,
+                        uint8_t *, int, float *, uint8_t);
+    auto fn = reinterpret_cast<Fn>(const_cast<void *>(g_hooks.at(0x95d800).native_fn));
+    uint8_t skel[128]{}, mask[40]{}, src[48*4], dst[48*32], ref[48*32];
+    int16_t parts[4][8]{};
+    uintptr_t ptr = (uintptr_t)parts;
+    std::memcpy(skel+120, &ptr, 8);
+    ptr = (uintptr_t)ref;
+    std::memcpy(skel+56, &ptr, 8);
+    for (int i = 0; i < 32; ++i) std::memset(ref + 48*i, 100+i, 48);
+    for (int i = 0; i < 4; ++i) std::memset(src + 48*i, i+1, 48);
+    float weights[] = {-0.f, NAN, INFINITY, .5f, 0}, out[34];
+    mask[38] = 4;
+    mask[32] = 13;
+    parts[0][4] = 31; parts[0][5] = 2;
+    parts[2][4] = 2; parts[2][5] = 2;
+    parts[3][4] = 0; parts[3][5] = 4;
+    out[7] = 33;
+    std::memset(dst, 77, sizeof(dst));
+    fn(src, 4, weights, skel, mask, dst, 6, out, 0);
+    assert(dst[0] == 3 && dst[48] == 4 && dst[96] == 1 && dst[144] == 2 && dst[192] == 77);
+    assert(out[0] == INFINITY && out[1] == .5f && std::signbit(out[2]) && std::isnan(out[3]));
+    assert(out[4] == 0 && out[6] == 0 && out[7] == 33);
+    uint64_t stack[] = {0x778,6,(uintptr_t)out,1};
+    BbCpu cpu{};
+    auto &a = cpu.regs.r;
+    a[7] = (uintptr_t)src; a[6] = 4; a[2] = (uintptr_t)weights;
+    a[1] = (uintptr_t)skel; a[8] = (uintptr_t)mask; a[9] = (uintptr_t)dst;
+    check_guest(cpu, stack, 0x95d800);
+    assert(dst[0] == 3 && dst[48] == 4 && !std::memcmp(dst+96, ref+96, 4*48));
+    mask[38] = 0;
+    weights[4] = 1;
+    fn(src, 4, weights, skel, mask, dst, 32, out, 1);
+    assert(!std::memcmp(dst, src, sizeof(src)) && !std::memcmp(dst+192, ref+192, 28*48));
+    for (int i = 4; i < 32; ++i) assert(out[i] == 1);
+    assert(out[32] == 0);
+    weights[4] = NAN;
+    std::memset(skel+56, 0, 8);
+    fn(src, 4, weights, skel, mask, dst, 4, out, 1);
+    const float identity[] = {0,0,0,0, 0,0,0,1, 1,1,1,1};
+    assert(!std::memcmp(dst, identity, 48) && !std::memcmp(dst+48, identity, 48));
+    assert(dst[96] == 3 && dst[144] == 4 && !growth_calls && !allocation_calls);
+}
+
+static void test_intern() {
+    using Fn = uint8_t *(*)(uint8_t *, const uint8_t *, uint8_t *, const void *, uint64_t, uint32_t);
+    auto fn = reinterpret_cast<Fn>(const_cast<void *>(g_hooks.at(0xa433a0).native_fn));
+    uint8_t table[16]{}, ctx[24]{}, state[192]{}, first[32]{}, second[32]{};
+    uint64_t slots[4]{};
+    auto put = [](uint8_t *dst, uint64_t v) { std::memcpy(dst, &v, 8); };
+    put(table, (uintptr_t)slots);
+    table[12] = 3;
+    put(ctx+16, (uintptr_t)state);
+    state[184] = 2;
+    first[16] = second[16] = 3;
+    put(first+8, 3);
+    put(second+8, (1ull<<62) | 3);
+    std::memcpy(first+20, "a\0b", 3);
+    const char key[] = "a\0c";
+    std::memcpy(second+20, key, 3);
+    assert(fn(table, ctx, first, first+20, 3, 3) == first);
+    assert(fn(table, ctx, second, key, 3, 3) == second);
+    assert(slots[3] == (uintptr_t)first && slots[0] == (uintptr_t)second && table[8] == 2);
+    assert(fn(table, ctx, nullptr, key, 3, 3) == second && second[0] == 1);
+    second[0] = 0;
+    put(second+8, 1ull<<63);
+    assert(fn(table, ctx, nullptr, nullptr, 0, 3) == second && second[0] == 0);
+    assert(!growth_calls && !allocation_calls);
+    BbCpu cpu{};
+    bridge_cpu = &cpu;
+    auto &a = cpu.regs.r;
+    a[7] = (uintptr_t)table; a[6] = (uintptr_t)ctx;
+    a[1] = (uintptr_t)key; a[8] = 3; a[9] = 6;
+    uint64_t stack[] = {0x779,0};
+    check_guest(cpu, stack, 0xa433a0);
+    assert(a[0] == (uintptr_t)allocated_entry && grown_slots[6] == a[0] && table[8] == 3);
+    assert(allocated_entry[8] == 3 && allocated_entry[16] == 6);
+    assert(!std::memcmp(allocated_entry+20, key, 4));
+    assert(growth_calls == 1 && allocation_calls == 1);
+    bridge_cpu = nullptr;
+}
+
 int main() {
     std::printf("Running Havok native kernel unit tests...\n");
     const char *eboot_path = find_eboot_elf();
@@ -1970,7 +2139,7 @@ int main() {
         std::memcpy(&e_phoff, elf.data() + 32, 8);
         std::memcpy(&e_phentsize, elf.data() + 54, 2);
         std::memcpy(&e_phnum, elf.data() + 56, 2);
-        const size_t img_size = 0x2b85000u;
+        const size_t img_size = 0x51195a0u;
         img.assign(img_size, 0);
         for (uint16_t i = 0; i < e_phnum; ++i) {
             const uint8_t *p = elf.data() + e_phoff + static_cast<size_t>(i) * e_phentsize;
@@ -1989,19 +2158,20 @@ int main() {
         setenv("BB_NATIVE_HAVOK", "1", 1);
         g_hooks.clear();
         uint64_t base = reinterpret_cast<uint64_t>(img.data());
+        test_base = base;
         runtime_havok_native_load(base);
         std::unordered_map<uint64_t, RegisteredHook> by_off;
         for (const auto &kv : g_hooks) by_off[kv.first - base] = kv.second;
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[25] = {};
-        BbNativeRc rc_fns[25] = {};
-        uint64_t offsets[25] = {};
-        size_t sizes[25] = {};
+        const void *native_fns[28] = {};
+        BbNativeRc rc_fns[28] = {};
+        uint64_t offsets[28] = {};
+        size_t sizes[28] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 25, &count);
-        assert(count == 25);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 28, &count);
+        assert(count == 28);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -2012,6 +2182,9 @@ int main() {
 #endif
     }
 
+    test_capsule();
+    test_partition();
+    test_intern();
     test_quat_unpack40();
     test_build_tri_xform();
     test_mesh_deform();

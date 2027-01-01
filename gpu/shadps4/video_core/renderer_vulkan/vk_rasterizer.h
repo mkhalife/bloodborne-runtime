@@ -426,7 +426,14 @@ private:
         std::array<u64, MaxImages> hashes{};
         std::array<VideoCore::Backend::ImageBinding, MaxImages> fast_bindings{};
     };
-    static constexpr size_t TextureSetSlots = 8192;
+    static constexpr size_t kTextureSetSets = 1024;
+    static constexpr size_t kTextureSetWays = 4;
+    static constexpr size_t TextureSetSlots = kTextureSetSets * kTextureSetWays;
+    static_assert((kTextureSetSets & (kTextureSetSets - 1)) == 0);
+    alignas(64) std::array<std::array<u64, kTextureSetWays>, kTextureSetSets> texture_set_tags{};
+    static_assert(sizeof(texture_set_tags) == 32 * 1024);
+    std::array<u8, kTextureSetSets> texture_set_rr{};
+    void InvalidateTextureSet(TextureSet& slot);
     /// Split hot probe/fast-binding table from cold TextureSetEntry array.
     std::array<TextureSet, TextureSetSlots> texture_sets{};
     std::array<std::array<TextureSetEntry, TextureSet::MaxImages>, TextureSetSlots>

@@ -66,7 +66,12 @@ typedef struct {
     SidebandGapless gapless_init, gapless;
     uint64_t total_samples;
 } Instance;
-typedef struct { int used, registered[24]; Instance instances[MAX_INSTANCES+1]; } Context;
+typedef struct {
+    int used, registered[24];
+    Instance instances[MAX_INSTANCES+1];
+    /* Synchronous jobs run under the batch lock. Released with the context. */
+    unsigned char scratch[64*1024];
+} Context;
 typedef struct { int used, context, canceled; } Batch;
 
 static pthread_mutex_t lock=PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -328,11 +333,19 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (control && CONTROL_INITIALIZE(f) && control+8<=control_end) { memcpy(in->config,control,4); at9_reset(in); }
     uint64_t in_size=0;
     for (int i=0;i<job->input_count;++i) in_size+=job->inputs[i].size;
-    unsigned char *joined=NULL;
+    unsigned char *oversize=NULL;
     const unsigned char *input=NULL;
     if (job->input_count==1) input=job->inputs[0].address;
     else if (job->input_count>1) {
-        joined=malloc(in_size ? in_size : 1);
+        unsigned char *joined=ctx->scratch;
+        if (in_size>sizeof(ctx->scratch)) {
+            oversize=malloc(in_size);
+            if (!oversize) {
+                if (result) result->result=(int32_t)RESULT_FATAL;
+                return;
+            }
+            joined=oversize;
+        }
         uint64_t at=0;
         for (int i=0;i<job->input_count;++i) { memcpy(joined+at,job->inputs[i].address,job->inputs[i].size); at+=job->inputs[i].size; }
         input=joined;
@@ -354,7 +367,7 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
         if (r) { flags_result|=r; break; }
         if (!RUN_MULTIPLE_FRAMES(f)) break;
     }
-    free(joined);
+    if (oversize) free(oversize);
     if (flags_result && ajm_trace())
         printf("Audio trace: Ajm job instance %u flags %#llx -> result %#x internal %d; input %llu/%llu used, output %llu/%llu written, frames %u\n",
                id,(unsigned long long)f,flags_result,internal,(unsigned long long)(in_start-in_size),(unsigned long long)in_start,

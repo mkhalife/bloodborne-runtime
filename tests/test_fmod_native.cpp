@@ -78,6 +78,7 @@ void runtime_fmod_native_load(uint64_t image_base);
 void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                         uint64_t *out_offsets, size_t *out_sizes,
                                         int max_count, int *out_count);
+void runtime_fmod_native_set_floor_gain(const float *ptr);
 void runtime_fmod_native_set_denorm_ptr(uint32_t *ptr);
 #endif
 
@@ -238,7 +239,7 @@ HookTable load_test_hooks() {
     size_t szs[20] = {};
     int count = 0;
     runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 20, &count);
-    assert(count == 17);
+    assert(count == 19);
     for (int i = 0; i < count; ++i) {
         t.native[offs[i]] = nfn[i];
         t.rc[offs[i]] = rfn[i];
@@ -1176,7 +1177,7 @@ void test_eboot_hashes() {
     runtime_fmod_native_load(base);
     assert(g_hooks.empty());
 
-    // Verify BB_NATIVE_FMOD=1 installs all 14 verified hooks.
+    // Verify BB_NATIVE_FMOD=1 installs all verified hooks.
     setenv("BB_NATIVE_FMOD", "1", 1);
     g_hooks.clear();
     runtime_fmod_native_load(base);
@@ -1193,6 +1194,7 @@ void test_eboot_hashes() {
         {OFF_LIMITER, SIZE_LIMITER},
         {OFF_RESAMPLE_LINEAR, SIZE_RESAMPLE_LINEAR},
         {OFF_FREESLOT, SIZE_FREESLOT},
+        {0xe11940, 0x319}, {0xe2b5c0, 0x2e4},
     };
     for (const auto &p : with_rc) {
         const auto it = g_hooks.find(base + p.first);
@@ -1209,16 +1211,19 @@ void test_eboot_hashes() {
         assert(it->second.excl_size == SIZE_SFX_REVERB);
     }
     // Verify mutated code byte rejects installation.
+    image[0xe11c58] ^= 1;
+    image[0xe2b8a3] ^= 1;
     image[OFF_DC5AF0] ^= 0xffu;
     g_hooks.clear();
     runtime_fmod_native_load(base);
+    assert(!g_hooks.count(base + 0xe11940) && !g_hooks.count(base + 0xe2b5c0));
     assert(g_hooks.find(base + OFF_DC5AF0) == g_hooks.end());
     assert(g_hooks.find(base + OFF_MIX_MATRIX) != g_hooks.end());
 
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
     runtime_fmod_native_set_denorm_ptr(nullptr);
 #endif
-    std::printf("PASS: eboot.elf FNV-1a verification (18/18 installed, mismatch rejected)\n");
+    std::printf("PASS: eboot.elf FNV-1a verification (20/20 installed, mismatch rejected)\n");
 }
 
 void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
@@ -1330,6 +1335,101 @@ void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
     }
     std::printf("PASS: Resampler_Linear_Int16_Mono/Stereo (0xdc7480 / 0xdc7720, 0-ULP exact)\n");
 }
+
+void test_overlap_pcm(const HookTable &hooks) {
+    using Fn = uint32_t (*)(int16_t *, const float *, const float *, const float *,
+                            const float *, int32_t, int32_t, int32_t, uint64_t, uint64_t);
+    auto pcm = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(0xe11940)));
+    const float x[] = {NAN, -INFINITY, INFINITY, -1, 1, -0.f, 0, .5f, -.5f,
+                       std::nextafter(1.f, 0.f), std::nextafter(-1.f, 0.f)};
+    constexpr int n = sizeof(x)/sizeof(*x);
+    const int16_t expected[n] = {32767,-32767,32767,-32767,32767,0,0,16383,-16383,32766,-32766};
+    int16_t out[2*n];
+    std::fill_n(out, 2*n, 73);
+    assert(pcm(out + 2*n-2, nullptr, nullptr, x+n, nullptr, -2, n, 0, 0, 0) == 0);
+    for (int i = 0; i < n; ++i) assert(out[2*i] == expected[i] && out[2*i+1] == 73);
+    pcm(out, nullptr, nullptr, nullptr, x+n, 1, -1, 0, 0, n);
+    for (int i = 0; i < n; ++i) assert(out[n-i-1] == -expected[i]);
+    assert(pcm(nullptr, nullptr, nullptr, nullptr, nullptr, 1, -1, -2, -3, -4) == 0xfffffffcu);
+
+    // Compare packed and interleaved output for every vector remainder.
+    float p[64], q[64], l[64], r[64];
+    for (int i = 0; i < 64; ++i) {
+        p[i] = x[i%n];
+        q[i] = x[(i+4)%n];
+        l[i] = float(i-32)/31;
+        r[i] = float(i-8)/37;
+    }
+    p[31] = std::numeric_limits<float>::signaling_NaN();
+    for (int k = 1; k <= 16; ++k) {
+        int16_t packed[64], interleaved[128];
+        pcm(packed, l+32, r, p+32, q+32, 1, k,k,k,k);
+        pcm(interleaved, l+32, r, p+32, q+32, 2, k,k,k,k);
+        assert(packed[0] == 32767);
+        for (int i = 0; i < 4*k; ++i) assert(packed[i] == interleaved[2*i]);
+    }
+
+    const float prev[] = {.25f,.5f,.75f}, next[] = {-.5f,.25f,.5f};
+    const float left[] = {NAN,1,1,1}, right[] = {1,NAN,1,1};
+    uint64_t stack[] = {0x123456, 1, 2, 0x123400000002ull, 1};
+    BbCpu cpu{};
+    auto &a = cpu.regs.r;
+    a[4] = (uintptr_t)stack;
+    a[7] = (uintptr_t)out;
+    a[6] = (uintptr_t)(left + 4);
+    a[2] = (uintptr_t)right;
+    a[1] = (uintptr_t)(prev + 3);
+    a[8] = (uintptr_t)(next + 1);
+    a[9] = 1;
+    a[3] = 77;
+    a[12] = 88;
+    hooks.rc.at(0xe11940)(&cpu);
+    const int16_t mixed[] = {24575,24575,-32767,-8191,-32767,16383};
+    assert(!std::memcmp(out, mixed, sizeof(mixed)));
+    assert(cpu.regs.rip == stack[0] && a[4] == (uintptr_t)(stack+1) && !a[0]);
+    assert(a[3] == 77 && a[12] == 88);
+}
+
+#ifdef BB_FMOD_NATIVE_TEST_EXPORTS
+void test_floor_curve(const HookTable &hooks) {
+    using Fn = uint32_t (*)(const uint8_t *, const uint8_t *, const int32_t *, float *);
+    auto curve = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(0xe2b5c0)));
+    float gain[256], samples[26];
+    for (int i = 0; i < 256; ++i) gain[i] = float(i);
+    runtime_fmod_native_set_floor_gain(gain);
+    uint8_t state[64]{}, config[64]{}, floor_data[64]{};
+    uint64_t sizes[] = {9,51};
+    uint16_t pos[] = {0,7,3,5};
+    int8_t order[] = {0,2,3,1};
+    int32_t values[] = {2,1,7,0x8002};
+    write_u64(state, (uintptr_t)config);
+    write_u64(config + 48, (uintptr_t)sizes);
+    write_u64(state + 48, 1);
+    write_u64(floor_data + 16, (uintptr_t)pos);
+    write_u64(floor_data + 24, (uintptr_t)order);
+    write_u32(floor_data + 52, 4);
+    write_u32(floor_data + 56, 1);
+    std::fill_n(samples, 26, 2.f);
+    assert(curve(state, floor_data, values, samples) == 1);
+    const float head[] = {4,6,10,14,12,8,6};
+    assert(!std::memcmp(samples, head, sizeof(head)));
+    for (int i = 7; i < 25; ++i) assert(samples[i] == 2);
+    write_u64(state + 48, 0);
+    values[1] = 11;
+    assert(curve(state, floor_data, values, samples) == 1);
+    assert(samples[3] == 98 && samples[4] == 12);
+    uint64_t stack[] = {0x9876,0};
+    BbCpu cpu{};
+    cpu.regs.r[4] = (uintptr_t)stack;
+    cpu.regs.r[7] = (uintptr_t)state;
+    cpu.regs.r[1] = (uintptr_t)samples;
+    hooks.rc.at(0xe2b5c0)(&cpu);
+    assert(!cpu.regs.r[0] && cpu.regs.rip == stack[0] && cpu.regs.r[4] == (uintptr_t)(stack+1));
+    for (int i = 0; i < 4; ++i) assert(samples[i] == 0 && !std::signbit(samples[i]));
+    assert(samples[4] == 12);
+    runtime_fmod_native_set_floor_gain(nullptr);
+}
+#endif
 
 void test_freeslot(const HookTable &hooks) {
     using Fn = uint32_t (*)(void *, uint32_t *);
@@ -1639,6 +1739,10 @@ int main() {
     test_lowpass(hooks, rng);
     test_echo(hooks, rng);
     test_resamplers_s16(hooks, rng);
+    test_overlap_pcm(hooks);
+#ifdef BB_FMOD_NATIVE_TEST_EXPORTS
+    test_floor_curve(hooks);
+#endif
     test_freeslot(hooks);
     test_resamplers_full(hooks, rng);
     test_limiter(hooks, rng);

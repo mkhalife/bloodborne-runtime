@@ -1656,7 +1656,7 @@ u64 BufferCache::ClampRangeSize(VAddr device_addr, u64 size, bool& out_verified)
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        [[maybe_unused]] bool range_verified) {
+                                                        bool range_verified) {
     BB_SECTION(ObtainBuffer);
     const bool stats = BufferStatsEnabled();
     if (stats) {
@@ -1701,8 +1701,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         // Per-tick deduped renaming for dynamic read-only buffers up to unified_stream_max (default
         // 64 KiB) under UnifiedGuestMemory: prevents mid-flight CPU overwrites while copying each
         // shared buffer at most once per submission tick. Small <= 16 KiB buffers enter this memo
-        // only when allow_unified_memo is enabled (ResolveVertexBuffers & ResolveIndexBuffer; never
-        // BindBuffers, to prevent transient-CB aliasing).
+        // only for vertex/index reads or explicitly opted-in read-only shader bindings.
         const bool small_memo_ok = g_allow_unified_stream_memo && size > 0 && size <= STREAM_THRESHOLD;
         const bool large_memo_ok = size > STREAM_THRESHOLD && size <= unified_stream_max;
         if (!is_written && !is_texel_buffer && (small_memo_ok || large_memo_ok) &&
@@ -1937,8 +1936,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             const u64 gen = __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE);
             if (__builtin_expect(!(gen & 1), 1)) {
                 auto& rc = stream_region_cache;
-                if (__builtin_expect(rc.generation == gen && device_addr >= rc.start &&
-                                         device_addr < rc.end && size <= rc.end - device_addr,
+                // ClampRangeSize verified the mapping, not its lifetime. Always recheck gen.
+                if (__builtin_expect(rc.generation == gen &&
+                                         (range_verified || (device_addr >= rc.start &&
+                                                             device_addr < rc.end &&
+                                                             size <= rc.end - device_addr)),
                                      1)) {
                     std::memcpy(data, reinterpret_cast<const void*>(device_addr), size);
                     copied = true;
@@ -4794,7 +4796,12 @@ namespace VideoCore {
 void BufferCache::NoteWriteTick(VAddr address, u64 size) {
     WriteTicks().Note(address, size, device.CurrentTick());
     if (UnifiedGuestMemory() && size) {
-        BumpUnifiedStreamEpoch();
+        // Current-tick overlaps bypass the memo via IsRegionGpuModified. Only writes
+        // outside the tick tables need to invalidate unrelated entries as well.
+        constexpr u64 limit = 1ull << GpuWriteTicks::AddressBits;
+        if (address >= limit || size > limit - address) {
+            BumpUnifiedStreamEpoch();
+        }
         if (UnifiedCpuSyncEnabled()) {
             // The GPU already writes the imported pool. Reuse page-state transitions without
             // uploading CPU bytes: protect reads/writes until the binding's work completes.

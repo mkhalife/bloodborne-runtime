@@ -3181,6 +3181,161 @@ static void native_fmod_limiter_rc(BbCpu *cpu) {
     regs->rip = fmod_pop_ret_rc(regs);
 }
 
+/* VUCOMISS uses opposite operand orders across the overlap windows.
+ * Unordered selects the positive endpoint only in the leading window. */
+static inline int16_t pcm_sample(float x, int leading) {
+    if (x < -1.0f) return -32767;
+    if (!(x < 1.0f)) return leading || x >= 1.0f ? 32767 : -32767;
+    return (int16_t)(x * 32767.0f);
+}
+
+#if BB_FMOD_NEON
+static inline float32x4_t pcm_reverse(const float *end) {
+    float32x4_t pairs = vrev64q_f32(vld1q_f32(end - 4));
+    return vextq_f32(pairs, pairs, 2);
+}
+
+static inline void pcm_store4(int16_t *dst, float32x4_t x, int leading) {
+    /* Clang can fold floating-point select into FMINNM, which quiets
+     * signaling NaNs instead of selecting the numeric operand. */
+    const float32x4_t lo = vdupq_n_f32(-1), hi = vdupq_n_f32(1);
+    const uint32x4_t mag = vreinterpretq_u32_f32(vabsq_f32(x));
+    x = vbslq_f32(vcgtq_u32(mag, vdupq_n_u32(0x7f800000u)), leading ? hi : lo, x);
+    x = vmaxq_f32(lo, vminq_f32(hi, x));
+    vst1_s16(dst, vmovn_s32(vcvtq_s32_f32(vmulq_n_f32(x, 32767.f))));
+}
+
+static inline int pcm_separate(const int16_t *dst, const float *src, int32_t n) {
+    return (uintptr_t)dst + 2ull*n <= (uintptr_t)src ||
+           (uintptr_t)src + 4ull*n <= (uintptr_t)dst;
+}
+#endif
+
+/* Arguments nine and ten occupy separate eight-byte guest stack slots. */
+static ABI uint32_t native_overlap_pcm(int16_t *dst, const float *left, const float *right,
+                                       const float *prev, const float *next, int32_t stride,
+                                       int32_t lead, int32_t add, uint64_t sub, uint64_t tail) {
+    int32_t subtract = (int32_t)sub, last = (int32_t)tail;
+#if BB_FMOD_NEON
+    if (stride == 1 && lead >= 4 && pcm_separate(dst, prev - lead, lead)) {
+        for (; lead >= 4; lead -= 4, dst += 4, prev -= 4)
+            pcm_store4(dst, pcm_reverse(prev), 1);
+    }
+#endif
+    for (int i = 0; i < lead; ++i, dst += stride)
+        *dst = pcm_sample(*--prev, 1);
+#if BB_FMOD_NEON
+    if (stride == 1 && add >= 4 && pcm_separate(dst, left - add, add) &&
+        pcm_separate(dst, prev - add, add) && pcm_separate(dst, next, add) &&
+        pcm_separate(dst, right, add)) {
+        for (; add >= 4; add -= 4, dst += 4, left -= 4, prev -= 4, next += 4, right += 4) {
+            float32x4_t a = vmulq_f32(pcm_reverse(left), pcm_reverse(prev));
+            float32x4_t b = vmulq_f32(vld1q_f32(next), vld1q_f32(right));
+            pcm_store4(dst, vaddq_f32(a, b), 0);
+        }
+    }
+#endif
+    for (int i = 0; i < add; ++i, dst += stride) {
+        float x = *--left * *--prev + *next++ * *right++;
+        *dst = pcm_sample(x, 0);
+    }
+#if BB_FMOD_NEON
+    if (stride == 1 && subtract >= 4 && pcm_separate(dst, left - subtract, subtract) &&
+        pcm_separate(dst, prev, subtract) && pcm_separate(dst, next - subtract, subtract) &&
+        pcm_separate(dst, right, subtract)) {
+        for (; subtract >= 4; subtract -= 4, dst += 4, left -= 4, prev += 4, next -= 4, right += 4) {
+            float32x4_t a = vmulq_f32(pcm_reverse(left), vld1q_f32(prev));
+            float32x4_t b = vmulq_f32(pcm_reverse(next), vld1q_f32(right));
+            pcm_store4(dst, vsubq_f32(a, b), 0);
+        }
+    }
+#endif
+    for (int i = 0; i < subtract; ++i, dst += stride) {
+        float x = *--left * *prev++ - *--next * *right++;
+        *dst = pcm_sample(x, 0);
+    }
+#if BB_FMOD_NEON
+    if (stride == 1 && last >= 4 && pcm_separate(dst, next - last, last)) {
+        for (; last >= 4; last -= 4, dst += 4, next -= 4)
+            pcm_store4(dst, vnegq_f32(pcm_reverse(next)), 0);
+    }
+#endif
+    for (int i = 0; i < last; ++i, dst += stride)
+        *dst = pcm_sample(-*--next, 0);
+    return (int32_t)tail > 0 ? 0 : (uint32_t)tail;
+}
+
+static void native_overlap_pcm_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint8_t *sp = (const uint8_t *)regs->r[4];
+    regs->r[0] = native_overlap_pcm((int16_t *)regs->r[7], (const float *)regs->r[6],
+        (const float *)regs->r[2], (const float *)regs->r[1], (const float *)regs->r[8],
+        (int32_t)regs->r[9], fmod_load_i32(sp + 8), fmod_load_i32(sp + 16),
+        fmod_load_u64(sp + 24), fmod_load_u64(sp + 32));
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
+static const float *floor_gain;
+
+/* Vorbis floor curve. Flagged points are skipped. Integer division truncates
+ * toward zero and the remainder accumulates over the full, unclipped span. */
+static ABI uint32_t native_floor_curve(const uint8_t *state, const uint8_t *floor_data,
+                                       const int32_t *values, float *samples) {
+    const uint8_t *config = (const uint8_t *)fmod_load_u64(state);
+    const uint8_t *sizes = (const uint8_t *)fmod_load_u64(config + 0x30);
+    const int32_t n = (int32_t)((int64_t)fmod_load_u64(sizes + 8*fmod_load_u64(state + 0x30)) / 2);
+    if (!values) {
+        memset(samples, 0, (size_t)n * sizeof(float));
+        return 0;
+    }
+    const int count = fmod_load_i32(floor_data + 0x34);
+    const int mult = fmod_load_i32(floor_data + 0x38);
+    int x = 0, y = values[0] * mult;
+    if (count >= 2) {
+        const int8_t *order = (const int8_t *)fmod_load_u64(floor_data + 0x18);
+        const uint16_t *pos = (const uint16_t *)fmod_load_u64(floor_data + 0x10);
+        for (int i = 1; i < count; ++i) {
+            const int k = order[i];
+            if ((uint32_t)values[k] > 0x7fff) continue;
+            const int end = pos[k], target = values[k] * mult;
+            const int span = end - x, delta = target - y;
+            if (span > 0 && x < n) {
+                const int step = delta / span, rem = abs(delta % span);
+                int err = 0;
+                for (; x < end && x < n; ++x) {
+                    samples[x] = floor_gain[y] * samples[x];
+                    y += step;
+                    err += rem;
+                    if (err >= span) {
+                        err -= span;
+                        y += delta < 0 ? -1 : 1;
+                    }
+                }
+            }
+            x = end;
+            y = target;
+        }
+    }
+    if (x < n) {
+        const float gain = floor_gain[y];
+#if BB_FMOD_NEON
+        for (; n - x >= 4; x += 4)
+            vst1q_f32(samples + x, vmulq_n_f32(vld1q_f32(samples + x), gain));
+#endif
+        for (; x < n; ++x) samples[x] = gain * samples[x];
+    }
+    return 1;
+}
+
+static void native_floor_curve_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = native_floor_curve((const uint8_t *)regs->r[7], (const uint8_t *)regs->r[6],
+                                    (const int32_t *)regs->r[2], (float *)regs->r[1]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -3196,6 +3351,13 @@ void runtime_fmod_native_load(uint64_t image_base) {
     if (!(env && *env == '1')) return;
     if (!bbcpu_enabled()) return;
 
+    const int pcm = install_one(image_base, 0xe11940, 0x319, 0xb6dcf491fc9d00b8ull,
+                                (const void *)native_overlap_pcm, native_overlap_pcm_rc);
+    const int curve = install_one(image_base, 0xe2b5c0, 0x2e4, 0x4559f20fa24dda61ull,
+                                  (const void *)native_floor_curve, native_floor_curve_rc);
+    if (curve) floor_gain = (const float *)(image_base + 0x472a400);
+    if (!pcm) printf("FMOD: unexpected overlap PCM code, left to the game\n");
+    if (!curve) printf("FMOD: unexpected floor curve code, left to the game\n");
     const int g0 = install_one(image_base, FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, FMOD_DC54A0_FNV1A,
                                (const void *)native_fmod_dc54a0, native_fmod_dc54a0_rc);
     const int g1 = install_one(image_base, FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, FMOD_DC5560_FNV1A,
@@ -3276,16 +3438,18 @@ void runtime_fmod_native_load(uint64_t image_base) {
     if (!rev) printf("FMOD: unexpected SFXReverb (0xe106d0) code, left to the game\n");
 
     const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev + rm + rs +
-                      ni + lm + rl + fs;
+                      ni + lm + rl + fs + pcm + curve;
     if (total > 0) {
-        printf("FMOD: %d of 18 native kernels enabled "
+        printf("FMOD: %d of 20 native kernels enabled "
                "(dc5=%d/%d/%d/%d/%d/%d/%d, mixRamp=%d, mixMatrix=%d, lowpass=%d, echo=%d, "
-               "reverb=%d, resampM=%d, resampS=%d, noInterp=%d, limiter=%d, linear=%d, freeSlot=%d)\n",
-               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs, ni, lm, rl, fs);
+               "reverb=%d, resampM=%d, resampS=%d, noInterp=%d, limiter=%d, linear=%d, freeSlot=%d, pcm=%d, floor=%d)\n",
+               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs, ni, lm, rl, fs, pcm, curve);
     }
 }
 
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
+void runtime_fmod_native_set_floor_gain(const float *ptr) { floor_gain = ptr; }
+
 void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                         uint64_t *out_offsets, size_t *out_sizes,
                                         int max_count, int *out_count) {
@@ -3295,7 +3459,7 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[17] = {
+    const struct Entry entries[] = {
         {FMOD_DC54A0_OFFSET, FMOD_DC54A0_SIZE, (const void *)native_fmod_dc54a0,
          native_fmod_dc54a0_rc},
         {FMOD_DC5560_OFFSET, FMOD_DC5560_SIZE, (const void *)native_fmod_dc5560,
@@ -3329,8 +3493,11 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
          (const void *)native_fmod_resample_linear, native_fmod_resample_linear_rc},
         {FMOD_FREESLOT_OFFSET, FMOD_FREESLOT_SIZE,
          (const void *)native_fmod_freeslot, native_fmod_freeslot_rc},
+        {0xe11940, 0x319, (const void *)native_overlap_pcm, native_overlap_pcm_rc},
+        {0xe2b5c0, 0x2e4, (const void *)native_floor_curve, native_floor_curve_rc},
     };
-    const int n = max_count < 17 ? max_count : 17;
+    const int count = (int)(sizeof(entries) / sizeof(entries[0]));
+    const int n = max_count < count ? max_count : count;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

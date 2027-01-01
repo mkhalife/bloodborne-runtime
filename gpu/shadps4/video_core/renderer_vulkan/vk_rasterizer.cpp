@@ -3937,6 +3937,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
     BB_SECTION(BindBuffers);
+    static const bool g_unified_cb_memo = [] {
+        const char* env = std::getenv("BB_UNIFIED_CB_MEMO");
+        return env && env[0] == '1';
+    }();
     const u64 alignment = device.GetCapabilities().storage_min_alignment;
     const Shader::StageSharpCache* sharp_cache =
         !prepared && !DrawPipe::OnStageB() ? pipeline_cache.FindStageSharpCache(stage) : nullptr;
@@ -4084,8 +4088,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
-                const auto [buffer, offset] = buffer_cache.ObtainBuffer(
-                    vsharp.base_address, size, desc.is_written, desc.is_formatted, range_verified);
+                const auto [buffer, offset] = [&] {
+                    ScopedAllowUnifiedMemo allow_memo{
+                        g_unified_cb_memo && !desc.is_written && !desc.is_formatted};
+                    return buffer_cache.ObtainBuffer(vsharp.base_address, size, desc.is_written,
+                                                     desc.is_formatted, range_verified);
+                }();
                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
                 if (FrameCapture::Active() && FrameCapture::Detailed()) {
                     FrameCapture::Binding("shader", stage.pgm_hash, binding.buffer,
@@ -4797,13 +4805,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->has_null_entries = false;
         set_slot->count = static_cast<u32>(stage.images.size());
         std::copy_n(resolved.begin(), set_slot->count, texture_set_entries[set_idx].begin());
+        texture_set_tags[set_idx / kTextureSetWays][set_idx % kTextureSetWays] = set_slot->key;
     } else if (set_slot) {
+        InvalidateTextureSet(*set_slot);
         set_slot->key = 0;
-        set_slot->validated_epoch = 0;
-        set_slot->id_bloom = 0;
-        set_slot->last_marked_tick = 0;
-        set_slot->all_sampled_ready = false;
-        set_slot->has_null_entries = false;
     }
 
     u32 image_info_idx = first_image_idx;
@@ -4944,6 +4949,18 @@ inline u64 HashTextureSetKey(const u64* hashes, u32 count, const Shader::Info* s
 }
 } // namespace
 
+void Rasterizer::InvalidateTextureSet(TextureSet& slot) {
+    const size_t idx = static_cast<size_t>(&slot - texture_sets.data());
+    texture_set_tags[idx / kTextureSetWays][idx % kTextureSetWays] = 0;
+    for (auto& recent : last_texture_sets) {
+        if (recent == &slot) recent = nullptr;
+    }
+    // Keep the key and hashes for the slow path to republish after resolution.
+    slot.count = 0;
+    slot.generation = ~0ull;
+    slot.all_sampled_ready = false;
+}
+
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Image* sharps,
                                      const u64* hashes, u32 first_image_idx, bool& barrier,
                                      TextureSet*& slot, u64 generation, u64 scene_generation,
@@ -4955,40 +4972,40 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
     ASSERT(sharps && hashes && count > 0 && count <= TextureSet::MaxImages);
     const size_t hash_bytes = count * sizeof(u64);
     TextureSet* set_ptr = nullptr;
-    bool match = false;
-    for (int w = 0; w < 2; ++w) {
-        TextureSet* cand = last_texture_sets[w];
-        if (cand && cand->key != 0 && cand->stage == &stage && cand->count == count &&
-            cand->generation == generation && cand->scene_generation == scene_generation &&
-            std::memcmp(cand->hashes.data(), hashes, hash_bytes) == 0) {
-            set_ptr = cand;
-            match = true;
+    const auto matches = [&](const TextureSet& candidate) {
+        return candidate.stage == &stage && candidate.count == count &&
+               candidate.generation == generation && candidate.scene_generation == scene_generation &&
+               std::memcmp(candidate.hashes.data(), hashes, hash_bytes) == 0;
+    };
+    for (auto* recent : last_texture_sets) {
+        if (recent && matches(*recent)) {
+            set_ptr = recent;
             break;
         }
     }
-    if (!match) {
+    if (!set_ptr) {
         const u64 key = HashTextureSetKey(hashes, count, &stage);
-        constexpr std::size_t kTextureSetSlots = std::tuple_size_v<decltype(texture_sets)>;
-        static_assert((kTextureSetSlots & (kTextureSetSlots - 1)) == 0,
-                      "texture_sets size must be a power of two");
-        set_ptr = &texture_sets[key & (kTextureSetSlots - 1)];
-        match = set_ptr->key == key && set_ptr->stage == &stage && set_ptr->count == count &&
-                set_ptr->generation == generation &&
-                set_ptr->scene_generation == scene_generation &&
-                std::memcmp(set_ptr->hashes.data(), hashes, hash_bytes) == 0;
-        if (!match) {
-            ++texture_set_why[set_ptr->key != key ? 0 : set_ptr->generation != generation ? 1 : 3];
+        // Bit zero is reserved for the nonzero tag sentinel.
+        const size_t index = (key >> 1) & (kTextureSetSets - 1);
+        const auto& tags = texture_set_tags[index];
+        auto* ways = texture_sets.data() + index * kTextureSetWays;
+        for (size_t way = 0; way < kTextureSetWays; ++way) {
+            if (tags[way] == key) {
+                set_ptr = &ways[way];
+                break;
+            }
+        }
+        if (!set_ptr || !matches(*set_ptr)) {
+            ++texture_set_why[!set_ptr ? 0 : set_ptr->generation != generation ? 1 : 3];
             ++texture_set_misses;
+            if (!set_ptr) {
+                auto& victim = texture_set_rr[index];
+                set_ptr = &ways[victim];
+                victim = (victim + 1) % kTextureSetWays;
+            }
+            InvalidateTextureSet(*set_ptr);
             set_ptr->key = key;
             set_ptr->stage = &stage;
-            set_ptr->count = 0;
-            set_ptr->generation = ~0ull;
-            set_ptr->validated_epoch = 0;
-            set_ptr->validated_upscaler_state = 0;
-            set_ptr->id_bloom = 0;
-            set_ptr->last_marked_tick = 0;
-            set_ptr->all_sampled_ready = false;
-            set_ptr->has_null_entries = false;
             std::memcpy(set_ptr->hashes.data(), hashes, hash_bytes);
             slot = set_ptr;
             return false;
@@ -5050,7 +5067,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             continue;
         }
         auto& image = texture_cache.GetImage(entry.id);
-        if (prompts_active && (image.prompt_icon || image.prompt_atlas)) return false;
+        if (prompts_active && (image.prompt_icon || image.prompt_atlas)) {
+            InvalidateTextureSet(set);
+            return false;
+        }
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
         if (image.backing != entry.backing || image.binding.needs_rebind ||
@@ -5062,12 +5082,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const AmdGpu::Im
             (upscaler_on && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
-            set.generation = ~0ull;
-            set.validated_epoch = 0;
-            set.id_bloom = 0;
-            set.last_marked_tick = 0;
-            set.all_sampled_ready = false;
-            set.has_null_entries = false;
+            InvalidateTextureSet(set);
             return false;
         }
         if (entry.proxy || image.scene_proxy) {

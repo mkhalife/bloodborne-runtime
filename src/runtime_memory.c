@@ -911,6 +911,9 @@ static _Atomic(uint64_t) *gpu_write_watch;
 #define COARSE_CHUNKS ((COARSE_LIMIT - COARSE_BASE) >> COARSE_SHIFT)
 #define COARSE_WORDS ((COARSE_CHUNKS + 63u) >> 6)
 static _Atomic(uint64_t) prepare_coarse[COARSE_WORDS];
+/* Independent post-write summary: nonempty bitmap words plus pending sets.
+ * Reserve before publishing bits so concurrent clears cannot hide a live word. */
+static _Atomic unsigned note_words[COARSE_CHUNKS];
 static uint8_t *trap_reasons; /* one byte per 4 KiB page below TRAP_LIMIT (reserved, not committed) */
 static pthread_mutex_t trap_mutex=PTHREAD_MUTEX_INITIALIZER;
 static size_t cached_hpage;
@@ -1035,18 +1038,28 @@ void runtime_memory_set_cpu_write_hook(GpuRange hook) {
 }
 void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch) {
     if (!write_watch || !size || address<WATCH_BASE || address>=WATCH_LIMIT) return;
+    if (size>WATCH_LIMIT-address) size=WATCH_LIMIT-address;
     uint64_t first=address>>12, last=(address+size-1)>>12;
-    if (last>=(WATCH_LIMIT>>12)) last=(WATCH_LIMIT>>12)-1;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
         const uint64_t mask=(hi==63 ? ~0ull : (2ull<<hi)-1) & ~((1ull<<lo)-1);
-        if (watch) atomic_fetch_or_explicit(&write_watch[word],mask,memory_order_release);
-        else atomic_fetch_and_explicit(&write_watch[word],~mask,memory_order_release);
+        _Atomic unsigned *count=&note_words[((word<<18)-COARSE_BASE)>>COARSE_SHIFT];
+        if (watch) {
+            atomic_fetch_add_explicit(count,1,memory_order_release);
+            if (atomic_fetch_or_explicit(&write_watch[word],mask,memory_order_release))
+                atomic_fetch_sub_explicit(count,1,memory_order_release);
+        } else {
+            uint64_t old=atomic_fetch_and_explicit(&write_watch[word],~mask,memory_order_acq_rel);
+            if (old && !(old & ~mask)) atomic_fetch_sub_explicit(count,1,memory_order_release);
+        }
     }
 }
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) {
     const GpuRange hook=__atomic_load_n(&hook_cpu_write,__ATOMIC_ACQUIRE);
-    if (!write_watch || !hook || !size || address<WATCH_BASE || address>=WATCH_LIMIT || address+size>WATCH_LIMIT) return;
+    if (!hook || !size || address<WATCH_BASE || address>=WATCH_LIMIT || size>WATCH_LIMIT-address) return;
+    const uint64_t chunk=(address-COARSE_BASE)>>COARSE_SHIFT;
+    if (chunk==((address+size-1-COARSE_BASE)>>COARSE_SHIFT) &&
+        !atomic_load_explicit(&note_words[chunk],memory_order_acquire)) return;
     const uint64_t first=address>>12, last=(address+size-1)>>12;
     for (uint64_t word=first>>6; word<=last>>6; ++word) {
         const uint64_t lo=word==first>>6 ? first&63 : 0, hi=word==last>>6 ? last&63 : 63;
@@ -1180,23 +1193,30 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) {
     const GpuRange hook=__atomic_load_n(&hook_cpu_write,__ATOMIC_ACQUIRE);
     if (!size || !hook || address<WATCH_BASE || address>=WATCH_LIMIT || size>WATCH_LIMIT-address) return;
+    /* Host pages divide aligned coarse chunks, so a single-chunk miss
+     * needs no host page size lookup or rounding. */
+    const uintptr_t raw_end=address+size;
+    const uint64_t c_first=(address-COARSE_BASE)>>COARSE_SHIFT;
+    const uint64_t c_last=(raw_end-1-COARSE_BASE)>>COARSE_SHIFT;
+    if (c_first==c_last) {
+        const uint64_t bits=atomic_load_explicit(&prepare_coarse[c_first>>6],memory_order_acquire);
+        if (!(bits & (UINT64_C(1)<<(c_first&63)))) return;
+    } else {
+        int any_coarse=0;
+        for (uint64_t cw=c_first>>6; cw<=c_last>>6; ++cw) {
+            const uint64_t lo=cw==(c_first>>6) ? (c_first&63u) : 0u;
+            const uint64_t hi=cw==(c_last>>6) ? (c_last&63u) : 63u;
+            const uint64_t mask=(hi==63u ? ~UINT64_C(0) : (UINT64_C(2)<<hi)-1u) & ~((UINT64_C(1)<<lo)-1u);
+            if (atomic_load_explicit(&prepare_coarse[cw],memory_order_acquire) & mask) {
+                any_coarse=1;
+                break;
+            }
+        }
+        if (!any_coarse) return;
+    }
     const uintptr_t hpage=host_page_size();
     const uintptr_t hp_start=address & ~(hpage-1);
-    const uintptr_t raw_end=address+size;
     const uintptr_t hp_end=raw_end>WATCH_LIMIT-(hpage-1) ? WATCH_LIMIT : ((raw_end+hpage-1) & ~(hpage-1));
-    const uint64_t c_first=(hp_start-COARSE_BASE)>>COARSE_SHIFT;
-    const uint64_t c_last=(hp_end-1-COARSE_BASE)>>COARSE_SHIFT;
-    int any_coarse=0;
-    for (uint64_t cw=c_first>>6; cw<=c_last>>6; ++cw) {
-        const uint64_t lo=cw==(c_first>>6) ? (c_first&63u) : 0u;
-        const uint64_t hi=cw==(c_last>>6) ? (c_last&63u) : 63u;
-        const uint64_t mask=(hi==63u ? ~UINT64_C(0) : (UINT64_C(2)<<hi)-1u) & ~((UINT64_C(1)<<lo)-1u);
-        if (atomic_load_explicit(&prepare_coarse[cw],memory_order_acquire) & mask) {
-            any_coarse=1;
-            break;
-        }
-    }
-    if (!any_coarse) return;
     const uint8_t *table=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
     if (table && hp_end>TRAP_BASE && hp_start<TRAP_LIMIT) {
         const uintptr_t lo=hp_start<TRAP_BASE ? TRAP_BASE : hp_start;

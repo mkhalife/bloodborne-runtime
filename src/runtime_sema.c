@@ -42,7 +42,8 @@ typedef struct Sema {
     int32_t count, initial;
     unsigned active;
     int deleted;
-    Waiter *first;
+    Waiter *waiters_head;
+    Waiter **waiters_tail; /* Under lock: last next slot, or &waiters_head when empty. */
 } Sema;
 static Sema slots[SEMA_SLOTS];
 static pthread_mutex_t reg_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -105,7 +106,7 @@ static void freeze_count_locked(Sema *s) {
 static void publish_count_locked(Sema *s) {
     if (s->deleted)
         atomic_store_explicit(&s->fast_state,0,memory_order_release);
-    else if (s->first)
+    else if (s->waiters_head)
         atomic_store_explicit(&s->fast_state,FAST_PACK(s->gen,1,s->count),memory_order_release);
     else
         atomic_store_explicit(&s->fast_state,FAST_PACK(s->gen,0,s->count),memory_order_release);
@@ -146,7 +147,8 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
             id=(gen<<SEMA_BITS)|idx;
             s->id=id; s->attr=attr; s->count=s->initial=initial;
             atomic_store_explicit(&s->maximum,maximum,memory_order_relaxed);
-            s->deleted=0; s->first=NULL;
+            s->deleted=0; s->waiters_head=NULL;
+            s->waiters_tail=&s->waiters_head;
             atomic_store_explicit(&s->fast_state,FAST_PACK(gen,0,initial),memory_order_release);
             pthread_mutex_unlock(&s->lock);
             next_hint=(idx+1)&SEMA_MASK;
@@ -169,6 +171,10 @@ static int trace_sema(void) {
         __atomic_store_n(&v, r, __ATOMIC_RELAXED);
     }
     return r;
+}
+static void unlink_waiter_locked(Sema *s,Waiter **slot) {
+    *slot=(*slot)->next;
+    if (!*slot) s->waiters_tail=slot;
 }
 static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) {
     ensure_sema_init();
@@ -215,9 +221,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         if (__builtin_expect(sema_stats_enabled,0))
             atomic_fetch_add_explicit(&contended,1,memory_order_relaxed);
         Waiter w={.need=need,.event=thread_cond()};
-        Waiter **tail=&s->first;
-        while (*tail) tail=&(*tail)->next;
-        *tail=&w; ++s->active;
+        *s->waiters_tail=&w;
+        s->waiters_tail=&w.next;
+        ++s->active;
         const int timing=runtime_wait_timing_enabled();
         const uint64_t wait_start=timing ? runtime_wait_clock() : 0;
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
@@ -225,10 +231,10 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         while (!w.done) {
             int e=timeout ? bb_cond_timedwait_monotonic(w.event,&s->lock,&end) : pthread_cond_wait(w.event,&s->lock);
             if (e==ETIMEDOUT && !w.done) {
-                Waiter **p=&s->first;
+                Waiter **p=&s->waiters_head;
                 while (*p!=&w) p=&(*p)->next;
-                *p=w.next; w.result=ERR(60); w.done=1;
-                if (!s->first && !s->deleted) publish_count_locked(s);
+                unlink_waiter_locked(s,p); w.result=ERR(60); w.done=1;
+                if (!s->waiters_head && !s->deleted) publish_count_locked(s);
                 if (__builtin_expect(sema_stats_enabled,0))
                     atomic_fetch_add_explicit(&timed_out,1,memory_order_relaxed);
             } else if (e!=ETIMEDOUT) host_check(e);
@@ -278,11 +284,11 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
         s->count+=count;
         if (__builtin_expect(sema_stats_enabled,0))
             atomic_fetch_add_explicit(&signaled,1,memory_order_relaxed);
-        Waiter **p=&s->first;
+        Waiter **p=&s->waiters_head;
         while (*p) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
-            s->count-=w->need; *p=w->next; w->done=1;
+            s->count-=w->need; unlink_waiter_locked(s,p); w->done=1;
             host_check(pthread_cond_signal(w->event));
         }
     }
@@ -292,8 +298,8 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
 }
 static int32_t wake_all(Sema *s,int32_t result) {
     int32_t count=0;
-    while (s->first) {
-        Waiter *w=s->first; s->first=w->next;
+    while (s->waiters_head) {
+        Waiter *w=s->waiters_head; unlink_waiter_locked(s,&s->waiters_head);
         w->result=result; w->done=1; ++count;
         host_check(pthread_cond_signal(w->event));
     }
@@ -336,7 +342,7 @@ unsigned runtime_sema_waiters(uint32_t id) {
     Sema *s=lookup_and_lock(id);
     if (!s) return 0;
     unsigned n=0;
-    for (Waiter *w=s->first;w;w=w->next) ++n;
+    for (Waiter *w=s->waiters_head;w;w=w->next) ++n;
     pthread_mutex_unlock(&s->lock);
     return n;
 }

@@ -41,6 +41,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_selftest.h"
 #include "cp_decoder.h"
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -925,6 +926,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                                BbFreeCheck::ConstRam);
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            // Invalidate streamed copies even when write tracking skips the notification below.
+            VideoCore::BufferCache::BumpUnifiedStreamEpoch();
             // bbport: no write tracking (BB_GUEST_IN_PLACE): the caches hear of it (in order, on the
             // recording thread).
             if (rasterizer && !VideoCore::WriteTracking()) {

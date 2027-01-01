@@ -459,6 +459,96 @@ static void native_get_world_bone_matrices_rc(BbCpu *cpu) {
     regs->rip = skel_pop_ret_rc(regs);
 }
 
+/* Columns of the adjugate. Keep the two alternating expansions separate:
+ * negating a completed minor changes both rounding and signed zeros. */
+typedef float SkelVec __attribute__((vector_size(16)));
+
+static void skel_cofactor_pair(SkelVec a, SkelVec b, SkelVec c, SkelVec d,
+                               SkelVec *even, SkelVec *odd) {
+    const SkelVec lo = __builtin_shufflevector(c, c, 0, 0, 1, 1);
+    const SkelVec hi = __builtin_shufflevector(d, d, 2, 3, 2, 3);
+    const SkelVec m = lo * hi - __builtin_shufflevector(c, c, 2, 3, 2, 3) *
+                                __builtin_shufflevector(d, d, 0, 0, 1, 1);
+    const float m01 = c[0]*d[1] - c[1]*d[0], m23 = c[2]*d[3] - c[3]*d[2];
+    const float m02 = m[0], m03 = m[1], m12 = m[2], m13 = m[3];
+    const SkelVec e = __builtin_shufflevector(b, b, 1, 2, 0, 1) *
+                      (SkelVec){m23, m03, m13, m02} -
+                      __builtin_shufflevector(b, b, 2, 3, 1, 2) *
+                      (SkelVec){m13, m02, m03, m01};
+    const SkelVec f = __builtin_shufflevector(b, b, 3, 0, 3, 0) *
+                      (SkelVec){m12, m23, m01, m12};
+    const SkelVec g = __builtin_shufflevector(a, a, 2, 0, 1, 0) *
+                      (SkelVec){m13, m23, m03, m12} -
+                      __builtin_shufflevector(a, a, 3, 2, 3, 1) *
+                      (SkelVec){m12, m03, m01, m02};
+    const SkelVec h = __builtin_shufflevector(a, a, 1, 3, 0, 2) *
+                      (SkelVec){m23, m02, m13, m01};
+    *even = __builtin_shufflevector(f + e, e - f, 0, 5, 2, 7);
+    *odd = __builtin_shufflevector(g - h, h + g, 0, 5, 2, 7);
+}
+
+static void skel_inverse_product(const float *world, void *out) {
+    SkelVec a, b, c, d, inv[4], bone[3];
+#if BB_SKEL_NEON
+    const float32x4x4_t cols = vld4q_f32(world);
+    a = cols.val[0]; b = cols.val[1]; c = cols.val[2]; d = cols.val[3];
+#else
+    for (int i = 0; i < 4; ++i) {
+        a[i] = world[4*i]; b[i] = world[4*i+1];
+        c[i] = world[4*i+2]; d[i] = world[4*i+3];
+    }
+#endif
+    skel_cofactor_pair(a, b, c, d, &inv[0], &inv[1]);
+    skel_cofactor_pair(c, d, a, b, &inv[2], &inv[3]);
+    const SkelVec p = a * inv[0];
+    /* 0x4912800 and 0x4912810. Singular matrices still execute DIVPS. */
+    const float scale = 1.0f / ((p[0] + p[1]) + (p[2] + p[3]));
+    const SkelVec last = {0, 0, 0, 1};
+    for (int i = 0; i < 4; ++i) inv[i] = scale * inv[i];
+    memcpy(bone, out, sizeof(bone));
+    for (int i = 0; i < 3; ++i) {
+        SkelVec row = inv[0][i] * bone[0] + inv[1][i] * bone[1];
+        row = inv[2][i] * bone[2] + row;
+        row = inv[3][i] * last + row;
+        memcpy((uint8_t *)out + 16*i, &row, 16);
+    }
+}
+
+static uint32_t inverse_bone_core(BbCpu *cpu, const uint8_t *skel, void *out, uint32_t index) {
+    _Alignas(16) float world[16], saved[16];
+    uint64_t holder = skel_load_u64(skel + 0x40);
+    if (!holder) return 0;
+    uint64_t obj = skel_load_u64((const uint8_t *)holder);
+    if (!obj) return 0;
+    uint64_t vt = skel_load_u64((const uint8_t *)obj);
+    const uint64_t args[] = {obj, (uintptr_t)world, 0};
+    if (!(uint32_t)bbcpu_call_abi_cpu(cpu, skel_load_u64((const uint8_t *)vt + 0x28), 3, args))
+        return 0;
+    holder = skel_load_u64(skel + 0x60);
+    if (!holder) return 0;
+    obj = skel_load_u64((const uint8_t *)holder);
+    if (!obj) return 0;
+    memcpy(saved, world, sizeof(saved));
+    vt = skel_load_u64((const uint8_t *)obj);
+    const uint64_t bone[] = {obj, (uintptr_t)out, index};
+    uint32_t result = (uint32_t)bbcpu_call_abi_cpu(cpu,
+        skel_load_u64((const uint8_t *)vt + 0x30), 3, bone);
+    if (result) skel_inverse_product(saved, out);
+    return result;
+}
+
+static ABI uint32_t native_inverse_bone(const void *skel, void *out, uint32_t index) {
+    return inverse_bone_core(NULL, skel, out, index);
+}
+
+static void native_inverse_bone_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = inverse_bone_core(cpu, (const uint8_t *)regs->r[7], (void *)regs->r[6],
+                                   (uint32_t)regs->r[2]);
+    regs->rip = skel_pop_ret_rc(regs);
+}
+
 static int skel_install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                             uint64_t expected_hash, const void *native_fn, BbNativeRc rc_fn) {
     const uint8_t *code = (const uint8_t *)(uintptr_t)(image_base + offset);
@@ -499,9 +589,12 @@ void runtime_skel_native_load(uint64_t image_base) {
                                     native_get_world_bone_matrices_rc);
     if (!gm) printf("Skeleton native: unexpected getBoneMatrices (0x1d34880), left to the game\n");
     if (!gw) printf("Skeleton native: unexpected getWorldBoneMatrices (0x1d3ae20), left to the game\n");
-    if (gm || gw) {
-        printf("Skeleton native: %d of 2 kernels enabled (getBoneMatrices=%d, getWorldBoneMatrices=%d)\n",
-               gm + gw, gm, gw);
+    const int ib = skel_install_one(image_base, 0x1d333b0, 0x3a5, 0x46bcd51b314d06e7ull,
+                                    (const void *)native_inverse_bone, native_inverse_bone_rc);
+    if (!ib) printf("Skeleton native: unexpected inverseBone (0x1d333b0), left to the game\n");
+    if (gm || gw || ib) {
+        printf("Skeleton native: %d of 3 kernels enabled (getBoneMatrices=%d, getWorldBoneMatrices=%d, inverseBone=%d)\n",
+               gm + gw + ib, gm, gw, ib);
     }
 }
 #else

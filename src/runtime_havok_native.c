@@ -3207,6 +3207,211 @@ static void native_pose_reset_to_pose_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+typedef float ClothVec __attribute__((vector_size(16)));
+
+static inline ClothVec cloth_cross(ClothVec a, ClothVec b) {
+    ClothVec c = a * __builtin_shufflevector(b, b, 1, 2, 0, 3) -
+                 __builtin_shufflevector(a, a, 1, 2, 0, 3) * b;
+    return __builtin_shufflevector(c, c, 1, 2, 0, 3);
+}
+
+static inline float cloth_dot(ClothVec a, ClothVec b) {
+    const ClothVec p = a * b;
+    return (p[0] + p[1]) + (p[2] + 0.0f);
+}
+
+/* Match bbcpu VRSQRTPS (division by sqrt) before the guest's explicit
+ * Newton step. The side normal uses the unrefined estimate. */
+static inline float cloth_inverse_length(float d) {
+    if (d <= 0.0f) return 0.0f;
+    const float r = 1.0f / sqrtf(d);
+    return (0.5f * r) * (3.0f - d * (r * r));
+}
+
+static ABI float *native_capsule(const uint8_t *shape, const ClothVec *vertices,
+                                 uint64_t unused2, uint64_t unused3, ClothVec *points,
+                                 ClothVec *normals, float *distances) {
+    (void)unused2;
+    (void)unused3;
+    ClothVec origin, axis, span, offset, slope, radial[4], along, squared, result;
+    memcpy(&origin, shape + 0x30, 16);
+    memcpy(&axis, shape + 0x40, 16);
+    memcpy(&span, shape + 0x50, 16);
+    memcpy(&offset, shape + 0x60, 16);
+    memcpy(&slope, shape + 0x70, 16);
+    for (int i = 0; i < 4; ++i) {
+        ClothVec delta = vertices[i] - origin;
+        along[i] = cloth_dot(delta, axis);
+        radial[i] = cloth_cross(axis, cloth_cross(delta, axis));
+        squared[i] = cloth_dot(radial[i], radial[i]);
+    }
+    /* The bias is in writable guest data. */
+    ClothVec bias = {0x1p-23f, 0x1p-23f, 0x1p-23f, 0x1p-23f};
+    if (g_image_base) memcpy(&bias, (const void *)(g_image_base + 0x5119590), 16);
+    squared += bias;
+#if BB_HAVOK_NEON
+    const ClothVec r = vdivq_f32(vdupq_n_f32(1), vsqrtq_f32(squared));
+    const ClothVec refined = (r * 0.5f) * (3.0f - (r * r) * squared);
+    ClothVec inv = vbslq_f32(vclezq_f32(squared), vdupq_n_f32(0), refined);
+#else
+    ClothVec inv;
+    for (int i = 0; i < 4; ++i) inv[i] = cloth_inverse_length(squared[i]);
+#endif
+    const ClothVec length = squared * inv;
+    const ClothVec low = length * slope + offset, high = low + span;
+    const float scale = load_f32(shape + 0x90);
+    const ClothVec side = scale * (length - along * load_f32(shape + 0x98));
+    for (int i = 0; i < 4; ++i) {
+        const int first = along[i] < low[i];
+        if (first || high[i] < along[i]) {
+            ClothVec center;
+            memcpy(&center, shape + (first ? 0x10 : 0x20), 16);
+            const float radius = load_f32(shape + (first ? 0x80 : 0x84));
+            ClothVec delta = vertices[i] - center;
+            float d = cloth_dot(delta, delta), norm = cloth_inverse_length(d);
+            ClothVec normal = delta * norm;
+            points[i] = center + radius * normal;
+            normals[i] = normal;
+            result[i] = d * norm - radius;
+        } else {
+            ClothVec normal = (radial[i] * inv[i]) * scale - axis * load_f32(shape + 0x94);
+            normal *= sse_safe_rsqrt(cloth_dot(normal, normal));
+            normals[i] = normal;
+            points[i] = vertices[i] - side[i] * normal;
+            result[i] = side[i];
+        }
+    }
+    memcpy(distances, &result, 16);
+    return distances;
+}
+
+static void native_capsule_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uintptr_t)native_capsule((const uint8_t *)regs->r[7],
+        (const ClothVec *)regs->r[6], regs->r[2], regs->r[1], (ClothVec *)regs->r[8],
+        (ClothVec *)regs->r[9], (float *)load_u64((const uint8_t *)regs->r[4] + 8));
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* Forward 16-byte copies preserve the leaf's behavior on overlapping ranges. */
+static void pose_copy(uint8_t *dst, const uint8_t *src, int count) {
+    for (int64_t i = 0; i < (int64_t)count * 48; i += 16) {
+        uint8_t tmp[16];
+        memcpy(tmp, src + i, 16);
+        memcpy(dst + i, tmp, 16);
+    }
+}
+
+static void weight_copy(float *dst, const float *src, int count) {
+    for (int i = 0; i < count; ++i) dst[i] = src[i];
+}
+
+/* 0x969cd0: VUCOMISS/JNE treats unordered like equal, including the
+ * extra weight at index count that suppresses the entire fill. */
+static void pose_fill(int count, uint8_t *dst, const float *weights, const uint8_t *ref) {
+    static const float identity[12] = {0,0,0,0, 0,0,0,1, 1,1,1,1};
+    if (islessgreater(weights[count], 0.0f)) return;
+    for (int i = 0; i < count; ++i) {
+        if (!islessgreater(weights[i], 0.0f))
+            pose_copy(dst + 48LL*i, ref ? ref + 48LL*i : (const uint8_t *)identity, 1);
+    }
+}
+
+static ABI void native_partition_pose(const uint8_t *src, int32_t count, const float *weights,
+                                      const uint8_t *skel, const uint8_t *mask, uint8_t *dst,
+                                      int32_t bones, float *out, uint8_t fill) {
+    if (bones >= 0) memset(out, 0, ((size_t)bones + 1) * sizeof(float));
+    const int partitions = load_i16(mask + 0x26);
+    if (partitions > 0) {
+        int used = 0;
+        for (int i = 0; i < partitions && used < count; ++i) {
+            if (!(load_u32(mask + 0x20 + 4*(i >> 5)) & (1u << (i & 31)))) continue;
+            const uint8_t *part = (const uint8_t *)load_u64(skel + 0x78) + 16*i;
+            const int start = load_i16(part + 8);
+            if (start >= bones) continue;
+            int n = load_i16(part + 10);
+            if (n > (int16_t)(count - used)) n = (int16_t)(count - used);
+            if (n <= 0) continue;
+            pose_copy(dst + 48LL*start, src + 48LL*used, n);
+            weight_copy(out + start, weights + used, n);
+            used += n;
+        }
+        if (fill) pose_fill(bones, dst, out, (const uint8_t *)load_u64(skel + 0x38));
+    } else {
+        pose_copy(dst, src, count);
+        weight_copy(out, weights, count);
+        /* Unpartitioned input tests the source sentinel, then appends
+         * reference transforms with unit weights regardless of fill. */
+        if (fill) pose_fill(count, dst, weights, (const uint8_t *)load_u64(skel + 0x38));
+        if (bones > count) {
+            const uint8_t *ref = (const uint8_t *)load_u64(skel + 0x38);
+            pose_copy(dst + 48LL*count, ref + 48LL*count, bones - count);
+            for (int i = count; i < bones; ++i) out[i] = 1.0f;
+        }
+    }
+}
+
+static void native_partition_pose_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const uint8_t *sp = (const uint8_t *)regs->r[4];
+    native_partition_pose((const uint8_t *)regs->r[7], (int32_t)regs->r[6],
+        (const float *)regs->r[2], (const uint8_t *)regs->r[1], (const uint8_t *)regs->r[8],
+        (uint8_t *)regs->r[9], load_i32(sp + 8), (float *)load_u64(sp + 16), sp[24]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+static uint8_t *intern_core(BbCpu *cpu, uint8_t *table, const uint8_t *ctx, uint8_t *entry,
+                            const void *key, uint64_t len, uint32_t hash) {
+    uint8_t *slots = (uint8_t *)load_u64(table);
+    uint32_t mask = load_u32(table + 12);
+    for (uint32_t i = hash;; ++i) {
+        uint8_t *hit = (uint8_t *)load_u64(slots + 8ull*(i & mask));
+        if (!hit) break;
+        if (load_u32(hit + 16) != hash) continue;
+        const uint64_t flags = load_u64(hit + 8);
+        if ((flags & 0x3fffffffffffffffull) != len || (len && memcmp(key, hit + 20, len)))
+            continue;
+        const uint8_t *state = (const uint8_t *)load_u64(ctx + 16);
+        if (load_u32(state + 0xb8) - 2u <= 2u && !(flags >> 63)) hit[0] |= 1;
+        return hit;
+    }
+    if (load_u32(table + 8) + 1u > ((mask + 1u) >> 1)) {
+        const uint64_t args[] = {(uintptr_t)table, (uintptr_t)ctx};
+        bbcpu_call_abi_cpu(cpu, g_image_base + 0xa437b0, 2, args);
+    }
+    if (!entry) {
+        const uint64_t args[] = {(uintptr_t)ctx, len + 0x1b, 0x1c};
+        entry = (uint8_t *)bbcpu_call_abi_cpu(cpu, g_image_base + 0x25cca00, 3, args);
+        store_u64(entry + 8, len);
+        store_u32(entry + 16, hash);
+        if (len) memcpy(entry + 20, key, len);
+        entry[20 + len] = 0;
+    }
+    /* Growth may replace the array. Supplied entries carry their own hash. */
+    store_u32(table + 8, load_u32(table + 8) + 1u);
+    slots = (uint8_t *)load_u64(table);
+    mask = load_u32(table + 12);
+    uint32_t i = load_u32(entry + 16);
+    while (load_u64(slots + 8ull*(i & mask))) ++i;
+    store_u64(slots + 8ull*(i & mask), (uintptr_t)entry);
+    return entry;
+}
+
+static ABI uint8_t *native_intern(uint8_t *table, const uint8_t *ctx, uint8_t *entry,
+                                  const void *key, uint64_t len, uint32_t hash) {
+    return intern_core(NULL, table, ctx, entry, key, len, hash);
+}
+
+static void native_intern_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uintptr_t)intern_core(cpu, (uint8_t *)regs->r[7], (const uint8_t *)regs->r[6],
+        (uint8_t *)regs->r[2], (const void *)regs->r[1], regs->r[8], (uint32_t)regs->r[9]);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -3229,6 +3434,20 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!havok_native_enabled()) return;
     g_image_base = image_base;
 
+    const uint64_t capsule_hash = 0x79a331a94437e04cull;
+    const uint64_t pose_hash = 0xb2e8921775f08f91ull;
+    const uint64_t intern_hash = 0x919b173268b0342dull;
+    const int cap = install_one(image_base, 0x746d20, 0x67b, capsule_hash, capsule_hash,
+                                 (const void *)native_capsule, native_capsule_rc);
+    const int pose = fnv1a_64((const uint8_t *)(image_base + 0x969cd0), 0xb1) ==
+                         0x03228eef1ec4d6fcull &&
+        install_one(image_base, 0x95d800, 0x56f, pose_hash, pose_hash,
+                    (const void *)native_partition_pose, native_partition_pose_rc);
+    const int intern = install_one(image_base, 0xa433a0, 0x193, intern_hash, intern_hash,
+                                    (const void *)native_intern, native_intern_rc);
+    if (!cap) printf("Havok native: unexpected capsule code, left to the game\n");
+    if (!pose) printf("Havok native: unexpected partition pose or fill code, left to the game\n");
+    if (!intern) printf("Havok native: unexpected intern code, left to the game\n");
     const int qs = install_one(image_base, QS_TRANSFORM_TO_MATRIX_OFFSET,
                                QS_TRANSFORM_TO_MATRIX_SIZE,
                                QS_TRANSFORM_TO_MATRIX_FNV1A, QS_TRANSFORM_TO_MATRIX_FNV1A,
@@ -3391,17 +3610,18 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!rtp) printf("Havok native: unexpected poseResetToPose (0x6c49b0), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
                       rq + m3 + m4 + oc + ic + ti + ssl + mc + sm +
-                      am + amm + ass + ast + pmf + qaa + rtp;
+                      am + amm + ass + ast + pmf + qaa + rtp + cap + pose + intern;
     if (total > 0) {
-        printf("Havok native: %d of 30 kernels enabled "
+        printf("Havok native: %d of 33 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
                "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d, "
                "stretchLinks=%d, memClear16=%d, strMapGet=%d, aabbMid=%d, aabbMinMax=%d, "
-               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d)\n",
+               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d, capsule=%d, partition=%d, intern=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
-               rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa, rtp);
+               rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa, rtp,
+               cap, pose, intern);
     }
 }
 
@@ -3410,7 +3630,7 @@ void runtime_havok_native_set_test_solver_max_dist(const float *ptr) {
     g_test_solver_max_dist_ptr = ptr;
 }
 
-/* Test-only accessors for the 25 kernel entrypoints exercised without eboot.elf. */
+/* Test-only accessors for the kernel entrypoints exercised without eboot.elf. */
 void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                          uint64_t *out_offsets, size_t *out_sizes,
                                          int max_count, int *out_count) {
@@ -3420,7 +3640,7 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         const void *native_fn;
         BbNativeRc rc_fn;
     };
-    const struct Entry entries[25] = {
+    const struct Entry entries[] = {
         {QUAT_UNPACK40_OFFSET, QUAT_UNPACK40_SIZE,
          (const void *)native_quat_unpack40, native_quat_unpack40_rc},
         {MESH_DEFORM_OFFSET, MESH_DEFORM_SIZE,
@@ -3471,8 +3691,12 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_quat_set_axis_angle, native_quat_set_axis_angle_rc},
         {POSE_RESET_TO_POSE_OFFSET, POSE_RESET_TO_POSE_SIZE,
          (const void *)native_pose_reset_to_pose, native_pose_reset_to_pose_rc},
+        {0x746d20, 0x67b, (const void *)native_capsule, native_capsule_rc},
+        {0x95d800, 0x56f, (const void *)native_partition_pose, native_partition_pose_rc},
+        {0xa433a0, 0x193, (const void *)native_intern, native_intern_rc},
     };
-    const int n = max_count < 25 ? max_count : 25;
+    const int count = (int)(sizeof(entries) / sizeof(entries[0]));
+    const int n = max_count < count ? max_count : count;
     for (int i = 0; i < n; ++i) {
         out_offsets[i] = entries[i].offset;
         out_sizes[i] = entries[i].size;

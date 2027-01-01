@@ -313,6 +313,12 @@ struct Owned {
     id<MTLBuffer> update_staging;
     u64 update_staging_used{};
     std::vector<id<MTLBuffer>> update_staging_used_buffers;
+    struct PendingUpdate {
+        id<MTLBuffer> staging;
+        id<MTLBuffer> dst;
+        u64 src_offset, dst_offset, size;
+    };
+    std::vector<PendingUpdate> pending_updates;
     u32 target_width{}, target_height{};
 
     // Bound state.

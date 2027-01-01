@@ -250,12 +250,16 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     GuestMutex *m = NULL;
     int32_t e = ensure_mutex(mutex, &m, __func__);
     if (e) return e;
-    int r = pthread_mutex_trylock(&m->native);
-    if (r == EBUSY) { /* contended: timed for the wait profile */
-        const int timing = runtime_wait_timing_enabled();
-        const uint64_t start = timing ? runtime_wait_clock() : 0;
+    int r;
+    if (!runtime_wait_timing_enabled()) {
         r = pthread_mutex_lock(&m->native);
-        if (timing) runtime_wait_note(1, runtime_wait_clock() - start);
+    } else {
+        r = pthread_mutex_trylock(&m->native);
+        if (r == EBUSY) {
+            const uint64_t start = runtime_wait_clock();
+            r = pthread_mutex_lock(&m->native);
+            runtime_wait_note(1, runtime_wait_clock() - start);
+        }
     }
     if (!r) {
         if (__builtin_expect(m->kind == MUTEX_KIND_RECURSIVE, 0)) {

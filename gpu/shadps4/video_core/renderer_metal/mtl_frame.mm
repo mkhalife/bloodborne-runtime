@@ -533,10 +533,23 @@ void FenceNonrenderEnd(Owned& o, Encoder encoder) {
     o.had_nonrender = true;
 }
 
+void EndBlit(Owned& o) {
+    if (o.blit) {
+        if (Fenced()) {
+            FenceNonrenderEnd(o, o.blit);
+        }
+        [o.blit endEncoding];
+        o.blit = nil;
+    }
+}
+
+void FlushPendingUpdates(Owned& o);
+
 /// The render encoder of the current pass, opened on first use: a pass without draws costs
 /// nothing unless it clears (EndRendering), and work before its first draw (tessellation
 /// kernels) goes before it instead of splitting it.
 id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
+    FlushPendingUpdates(o);
     if (o.render) {
         if (!Fenced()) {
             const u32 gen = address_generation.load(std::memory_order_acquire);
@@ -559,13 +572,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
         o.compute_cache = {};
         o.stage_bindings_dirty |= 0x4u;
     }
-    if (o.blit) {
-        if (Fenced()) {
-            FenceNonrenderEnd(o, o.blit);
-        }
-        [o.blit endEncoding];
-        o.blit = nil;
-    }
+    EndBlit(o);
     // Lazily build the reopen Load-action descriptor only when a pass is actually reopened
     // (o.pass == o.pass_first until then so PassShapeKey and !o.pass checks remain valid).
     MTLRenderPassDescriptor* desc = o.pass_first;
@@ -663,6 +670,7 @@ id<MTLRenderCommandEncoder> RenderEncoder(Owned& o) {
 }
 
 id<MTLComputeCommandEncoder> ComputeEncoder(Owned& o) {
+    FlushPendingUpdates(o);
     if (o.compute) {
         if (!Fenced()) {
             const u32 gen = address_generation.load(std::memory_order_acquire);
@@ -696,6 +704,27 @@ id<MTLBlitCommandEncoder> BlitEncoder(Owned& o) {
         FenceNonrenderStart(o, o.blit);
     }
     return o.blit;
+}
+
+void FlushPendingUpdates(Owned& o) {
+    if (o.pending_updates.empty()) {
+        return;
+    }
+    // BlitEncoder may call EndEncoders. Detach the batch first and reuse its storage.
+    std::vector<Owned::PendingUpdate> updates;
+    updates.swap(o.pending_updates);
+    id<MTLBlitCommandEncoder> blit = BlitEncoder(o);
+    for (const auto& update : updates) {
+        [blit copyFromBuffer:update.staging
+                sourceOffset:update.src_offset
+                    toBuffer:update.dst
+           destinationOffset:update.dst_offset
+                        size:update.size];
+    }
+    updates.clear();
+    updates.swap(o.pending_updates);
+    // Honor intervening barriers before consumers (including blit reads) and WAWs.
+    EndBlit(o);
 }
 
 // ---- Resource binding ----
@@ -1338,6 +1367,7 @@ void Init(VkDevice dev, id<MTLCommandQueue> q, PFN_vkExportMetalObjectsEXT expor
 }
 
 void EndEncoders(Owned& o) {
+    FlushPendingUpdates(o);
     FlushPending(o);
     if (o.render) {
         if (Fenced()) {
@@ -1355,13 +1385,7 @@ void EndEncoders(Owned& o) {
         o.compute_cache = {};
         o.stage_bindings_dirty |= 0x4u;
     }
-    if (o.blit) {
-        if (Fenced()) {
-            FenceNonrenderEnd(o, o.blit);
-        }
-        [o.blit endEncoding];
-        o.blit = nil;
-    }
+    EndBlit(o);
 }
 
 void RetainFencesUntilDone(Owned& o) {
@@ -1417,7 +1441,7 @@ void ReturnScratchWhenDone(Owned& o) {
 
 void CommitChunk(Owned& o) {
     assert(!o.defer_active);
-    EndEncoders(o);
+    EndEncoders(o); // drains pending updates before staging buffers are handed off
     RetainFencesUntilDone(o);
     ReturnScratchWhenDone(o);
     if (!o.keep.empty()) {
@@ -1907,14 +1931,9 @@ void Barrier(Owned& o) {
         o.war_pending = false;
     }
     // Tracked resources order the encoders; inside a compute encoder dispatches are serial.
-    // A blit encoder is ended so the next command sees its writes.
-    if (o.blit) {
-        if (Fenced()) {
-            FenceNonrenderEnd(o, o.blit);
-        }
-        [o.blit endEncoding];
-        o.blit = nil;
-    }
+    // Only close encoded work. Queued updates can share a later blit until a consumer
+    // or an overlapping write forces FlushPendingUpdates to encode and close it.
+    EndBlit(o);
 }
 
 namespace {
@@ -3171,7 +3190,7 @@ void DispatchIndirect(Owned& o, VkBuffer buffer, VkDeviceSize offset) {
     ++stats.dispatches;
 }
 
-// bbport BB_COPIES_AS_COMPUTE (default on, =0 to turn it off): a small buffer copy, fill or update
+// With BB_COPIES_AS_COMPUTE enabled, a small buffer copy, fill or label write
 // (all regions <= BB_COPY_COMPUTE_MAX bytes, default 64 KiB) recorded while a compute encoder is
 // open runs as one vectorised compute dispatch in it (serial, so ordered with the dispatches
 // around it) instead of ending it for a blit encoder: each compute -> blit -> compute switch
@@ -3301,6 +3320,7 @@ kernel void buffer_vectors(device const uchar* src [[buffer(0)]],
 }
 
 void CopyBuffer(Owned& o, VkBuffer src, VkBuffer dst, u32 count, const VkBufferCopy* regions) {
+    FlushPendingUpdates(o);
     const BufferRef s = ResolveBuffer(src), d = ResolveBuffer(dst);
     if (!s.buffer || !d.buffer) {
         return;
@@ -3400,6 +3420,7 @@ kernel void fill_u32(device uchar* dst [[buffer(0)]],
 }
 
 void FillBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, u32 data) {
+    FlushPendingUpdates(o);
     const BufferRef d = ResolveBuffer(dst);
     if (!d.buffer) {
         return;
@@ -3487,16 +3508,21 @@ void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size
     if (!staging) {
         return;
     }
-    const VkBufferCopy region{src_offset, 0, size};
-    if (BufferAsCompute(o, staging, 0, d.buffer, d.offset + offset, 1, &region, 0)) return;
-    [BlitEncoder(o) copyFromBuffer:staging
-                      sourceOffset:src_offset
-                          toBuffer:d.buffer
-                 destinationOffset:d.offset + offset
-                              size:size];
+    const u64 dst_offset = d.offset + offset;
+    for (const auto& pending : o.pending_updates) {
+        if (pending.dst != d.buffer) continue;
+        // Half-open ranges, using differences to avoid overflowing an exclusive end.
+        if (dst_offset < pending.dst_offset ? pending.dst_offset - dst_offset < size
+                                            : dst_offset - pending.dst_offset < pending.size) {
+            FlushPendingUpdates(o);
+            break;
+        }
+    }
+    o.pending_updates.push_back({staging, d.buffer, src_offset, dst_offset, size});
 }
 
 void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_bytes) {
+    FlushPendingUpdates(o);
     const BufferRef d = ResolveBuffer(dst);
     if (!d.buffer || (num_bytes != 4 && num_bytes != 8)) {
         return;
@@ -3552,6 +3578,7 @@ void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_
 }
 
 void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy* regions) {
+    FlushPendingUpdates(o);
     __unsafe_unretained id<MTLTexture> s = (__bridge id<MTLTexture>)TextureOfImage(src);
     __unsafe_unretained id<MTLTexture> d = (__bridge id<MTLTexture>)TextureOfImage(dst);
     if (!s || !d) {
@@ -3576,6 +3603,7 @@ void CopyImage(Owned& o, VkImage src, VkImage dst, u32 count, const VkImageCopy*
 
 void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
                        const VkBufferImageCopy* regions) {
+    FlushPendingUpdates(o);
     const BufferRef s = ResolveBuffer(src);
     __unsafe_unretained id<MTLTexture> d = (__bridge id<MTLTexture>)TextureOfImage(dst);
     if (!s.buffer || !d) {
@@ -3591,6 +3619,7 @@ void CopyBufferToImage(Owned& o, VkBuffer src, VkImage dst, u32 count,
 
 void CopyImageToBuffer(Owned& o, VkImage src, VkBuffer dst, u32 count,
                        const VkBufferImageCopy* regions) {
+    FlushPendingUpdates(o);
     __unsafe_unretained id<MTLTexture> s = (__bridge id<MTLTexture>)TextureOfImage(src);
     const BufferRef d = ResolveBuffer(dst);
     if (!s || !d.buffer) {
