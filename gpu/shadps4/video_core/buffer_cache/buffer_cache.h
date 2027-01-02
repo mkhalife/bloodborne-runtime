@@ -26,12 +26,10 @@ inline PieceAction EvaluatePieceAction(bool has_covering_region, uint64_t first_
     if (first_piece == last_piece) {
         return PieceAction::ImportSingle;
     }
-    if (!allow_merge) {
-        return PieceAction::FallbackStaging;
+    if (allow_merge || max_merge_bytes == 0 || merged_bytes <= max_merge_bytes) {
+        return PieceAction::Merge;
     }
-    (void)merged_bytes;
-    (void)max_merge_bytes;
-    return PieceAction::Merge;
+    return PieceAction::FallbackStaging;
 }
 
 struct RegionCandidate {

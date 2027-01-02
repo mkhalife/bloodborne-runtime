@@ -23,8 +23,16 @@ int main() {
     assert(EvaluatePieceAction(false, 5, 5, true, 64 * kMiB, 256 * kMiB) ==
            PieceAction::ImportSingle);
 
-    // 3. Cross-boundary straddler with allow_merge=false falls back to staging.
+    // 3. Cross-boundary straddler with allow_merge=false merges up to max_merge_bytes (or when
+    //    max_merge_bytes == 0) so static read-only buffers stay zero-copy, and falls back to
+    //    staging only when merged_bytes exceeds max_merge_bytes.
     assert(EvaluatePieceAction(false, 2, 3, false, 128 * kMiB, 256 * kMiB) ==
+           PieceAction::Merge);
+    assert(EvaluatePieceAction(false, 2, 5, false, 256 * kMiB, 256 * kMiB) ==
+           PieceAction::Merge);
+    assert(EvaluatePieceAction(false, 2, 6, false, 320 * kMiB, 0) ==
+           PieceAction::Merge);
+    assert(EvaluatePieceAction(false, 2, 6, false, 320 * kMiB, 256 * kMiB) ==
            PieceAction::FallbackStaging);
 
     // 4. Cross-boundary straddler with allow_merge=true always merges so coherent GPU writes
