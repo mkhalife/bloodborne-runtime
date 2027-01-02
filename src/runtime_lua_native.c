@@ -442,6 +442,44 @@ static inline HksObject hks_call_get_num_slow(BbCpu *cpu, uint32_t off,
     return o;
 }
 
+static inline void hks_call_set_num_slow(BbCpu *cpu, uint8_t *L, const HksObject *obj,
+                                         const HksObject *val, const uint32_t *pc_next, float key) {
+    (void)cpu;
+    uint64_t gpr[6] = {
+        (uint64_t)(uintptr_t)L,
+        (uint64_t)obj->t,
+        obj->v.ui64,
+        (uint64_t)(uintptr_t)val,
+        (uint64_t)(uintptr_t)pc_next,
+        (uint64_t)HKS_MAX_MM_DEPTH,
+    };
+    uint8_t xmm[8][16] = {{0}};
+    memcpy(xmm[0], &key, sizeof(key));
+    uint64_t out_gpr[2] = {0, 0};
+    uint8_t out_xmm[2][16] = {{0}};
+    bbcpu_call_full((uintptr_t)(g_lua_image_base + HKS_FN_SET_NUM_SLOW),
+                    gpr, xmm, out_gpr, out_xmm);
+}
+
+static inline void hks_call_no_backing_num_err(BbCpu *cpu, uint8_t *L,
+                                               const uint8_t *pname, float key) {
+    uint64_t gpr[6] = {
+        (uint64_t)(uintptr_t)L,
+        g_lua_image_base + HKS_STR_NO_BACKING_NUM,
+        (uint64_t)(uintptr_t)(pname + 0x14),
+        0, 0, 0,
+    };
+    double dkey = (double)key;
+    uint8_t xmm[8][16] = {{0}};
+    memcpy(xmm[0], &dkey, sizeof(dkey));
+    uint64_t out_gpr[2] = {0, 0};
+    uint8_t out_xmm[2][16] = {{0}};
+    /* SysV varargs: AL=1 indicates 1 vector register argument (xmm0 = double key). */
+    if (cpu) bbcpu_rc_regs(cpu)->r[0] = 1u;
+    bbcpu_call_full((uintptr_t)(g_lua_image_base + HKS_FN_LUA_ERROR),
+                    gpr, xmm, out_gpr, out_xmm);
+}
+
 static inline void hks_call_set_num_backing(BbCpu *cpu, uint8_t *tbl,
                                             uint8_t *L, const HksObject *val,
                                             float key) {
@@ -686,7 +724,7 @@ static int32_t hks_call_cclosure(BbCpu *cpu, uint8_t *L, uint8_t *dbg, int dbg_o
                                  uint8_t *ccl, const uint32_t *pc, int32_t nres) {
     if (dbg_on) {
         uint64_t da[4] = {(uint64_t)(uintptr_t)dbg, (uint64_t)(uintptr_t)L,
-                          (uint64_t)(uintptr_t)pc, (uint64_t)(uintptr_t)ccl};
+                          (uint64_t)(uintptr_t)(pc + 1), (uint64_t)(uintptr_t)ccl};
         hks_call_off(cpu, HKS_FN_DBG_CALL_HOOK, 4, da);
     }
     uint8_t *g = hks_rd_ptr(L + 0x10);
@@ -981,7 +1019,7 @@ op_setglobal: {
             (uint64_t)(uintptr_t)env,
             (uint64_t)(uintptr_t)key_ptr,
             (uint64_t)(uintptr_t)ra,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
         uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
         hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_SLOW_7, 6, sa, 1, stk, NULL);
@@ -1033,7 +1071,7 @@ op_getfield_r1: {
         uint32_t proto_id = hks_rd_u16(proto + 0x14);
         uint8_t slot = 0;
         if (hks_struct_find_slot(proto, key.v.ptr, &slot)) {
-            if (op == 0u) {
+            if (op == 0u || op == 73u) {
                 uint32_t b = hks_b8(insn);
                 uint32_t orig_w = hks_rewrite_insn(insn, op, 0xb0000000u, 0xb0000000u);
                 hks_wr_u32((uint32_t *)pc + 2, orig_w);
@@ -1049,10 +1087,10 @@ op_getfield_r1: {
                     (uint64_t)(uintptr_t)L,
                     (uint64_t)r1.t, r1.v.ui64,
                     (uint64_t)key.t, key.v.ui64,
-                    (uint64_t)(uintptr_t)pc,
+                    (uint64_t)(uintptr_t)(pc + 1),
                 };
                 uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-                res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
+                res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
                 base = (HksObject *)hks_rd_ptr(L + 0x50);
             }
             r1 = res;
@@ -1060,20 +1098,8 @@ op_getfield_r1: {
             pc += 3;
             DISPATCH();
         }
-        /* Struct slot miss -> specialize to GETFIELD_MM (88) */
+        /* Struct slot miss -> specialize to GETFIELD_MM (88) and re-dispatch to check backing table */
         hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0xb0000000u, 0xb0000000u));
-        uint64_t ga[6] = {
-            (uint64_t)(uintptr_t)L,
-            (uint64_t)r1.t, r1.v.ui64,
-            (uint64_t)key.t, key.v.ui64,
-            (uint64_t)(uintptr_t)pc,
-        };
-        uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-        HksObject res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
-        base = (HksObject *)hks_rd_ptr(L + 0x50);
-        r1 = res;
-        base[a] = res;
-        pc += 3;
         DISPATCH();
     }
     /* Generic fallback */
@@ -1114,10 +1140,10 @@ op_getfield_mm: {
                     (uint64_t)(uintptr_t)L,
                     (uint64_t)obj.t, obj.v.ui64,
                     (uint64_t)key.t, key.v.ui64,
-                    (uint64_t)(uintptr_t)pc,
+                    (uint64_t)(uintptr_t)(pc + 1),
                 };
                 uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-                res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
+                res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
                 base = (HksObject *)hks_rd_ptr(L + 0x50);
             }
             r1 = res;
@@ -1137,10 +1163,10 @@ op_getfield_mm: {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
                 (uint64_t)key.t, key.v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-            res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
+            res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
         r1 = res;
@@ -1232,8 +1258,8 @@ op_getslot_d: {
             uint64_t ga[6] = {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)base[b].t, (uint64_t)(uintptr_t)inst,
-                (uint64_t)(uintptr_t)pc,
                 (uint64_t)(uintptr_t)&key,
+                (uint64_t)(uintptr_t)(pc + 1),
                 (uint64_t)HKS_MAX_MM_DEPTH,
             };
             HksObject res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM, 6, ga, 0, NULL);
@@ -1281,10 +1307,10 @@ op_gettable_s: {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
                 (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-            res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
+            res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
     } else if (ot == HKS_TTABLE) {
@@ -1296,7 +1322,7 @@ op_gettable_s: {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
                 (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
             res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
@@ -1308,14 +1334,15 @@ op_gettable_s: {
             (uint64_t)(uintptr_t)L,
             (uint64_t)obj.t, obj.v.ui64,
             (uint64_t)key->t, key->v.ui64,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
         uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
         res = hks_call_obj(cpu, HKS_FN_GET_KEY_SLOW, 6, ga, 1, stk);
         base = (HksObject *)hks_rd_ptr(L + 0x50);
     }
     base[a] = res;
-    DO_NEXT();
+    pc += 3;
+    DISPATCH();
 }
 
 /* 11: GETTABLE_N */
@@ -1337,7 +1364,7 @@ op_gettable_n: {
         }
         if ((res.t & 0xfu) == HKS_TNIL) {
             hks_flush_pc(L, pc);
-            res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_ST_SLOW, L, &obj, pc, num);
+            res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_ST_SLOW, L, &obj, pc + 1, num);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
     } else if (ot == HKS_TTABLE) {
@@ -1345,16 +1372,17 @@ op_gettable_n: {
         if (v) res = *v;
         if ((res.t & 0xfu) == HKS_TNIL) {
             hks_flush_pc(L, pc);
-            res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_TBL_SLOW, L, &obj, pc, num);
+            res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_TBL_SLOW, L, &obj, pc + 1, num);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
     } else {
         hks_flush_pc(L, pc);
-        res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_GEN_SLOW, L, &obj, pc, num);
+        res = hks_call_get_num_slow(cpu, HKS_FN_GET_NUM_GEN_SLOW, L, &obj, pc + 1, num);
         base = (HksObject *)hks_rd_ptr(L + 0x50);
     }
     base[a] = res;
-    DO_NEXT();
+    pc += 3;
+    DISPATCH();
 }
 
 /* 12: GETTABLE */
@@ -1383,11 +1411,11 @@ op_gettable: {
             uint64_t ga[6] = {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
-                (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)key,
+                (uint64_t)(uintptr_t)(pc + 1),
+                (uint64_t)HKS_MAX_MM_DEPTH,
             };
-            uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-            res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
+            res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM, 6, ga, 0, NULL);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
     } else if (ot == HKS_TTABLE) {
@@ -1398,8 +1426,9 @@ op_gettable: {
             uint64_t ga[6] = {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
-                (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)key,
+                (uint64_t)(uintptr_t)(pc + 1),
+                (uint64_t)HKS_MAX_MM_DEPTH,
             };
             res = hks_call_obj(cpu, HKS_FN_GET_TABLE_SLOW, 6, ga, 0, NULL);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
@@ -1409,14 +1438,16 @@ op_gettable: {
         uint64_t ga[6] = {
             (uint64_t)(uintptr_t)L,
             (uint64_t)obj.t, obj.v.ui64,
-            (uint64_t)key->t, key->v.ui64,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)key,
+            (uint64_t)(uintptr_t)(pc + 1),
+            (uint64_t)HKS_MAX_MM_DEPTH,
         };
         res = hks_call_obj(cpu, HKS_FN_GET_GEN_SLOW, 6, ga, 0, NULL);
         base = (HksObject *)hks_rd_ptr(L + 0x50);
     }
     base[a] = res;
-    DO_NEXT();
+    pc += 3;
+    DISPATCH();
 }
 
 /* 15: SETFIELD */
@@ -1426,7 +1457,7 @@ op_setfield:
 
 /* 74: SETFIELD_R1 */
 op_setfield_r1: {
-    HksObject *key = hks_rk_b(base, k, insn);
+    HksObject *key = &k[hks_b8(insn)];
     HksObject *val = hks_rk_c(base, k, insn);
     uint32_t ot = r1.t & 0xfu;
     hks_flush_pc(L, pc);
@@ -1437,30 +1468,30 @@ op_setfield_r1: {
                 (uint64_t)(uintptr_t)inst, (uint64_t)(uintptr_t)L,
                 (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
             };
-            hks_call_off(cpu, HKS_FN_STRUCT_SET_ERR, 4, sa);
+            hks_call_off(cpu, HKS_FN_STRUCT_GET_ERR, 4, sa);
         } else {
             uint64_t sa[6] = {
                 (uint64_t)(uintptr_t)L, (uint64_t)r1.t, r1.v.ui64,
                 (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-            hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_GEN_SLOW, 6, sa, 1, stk, NULL);
+            hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_SLOW_7, 6, sa, 1, stk, NULL);
         }
     } else if (ot == HKS_TTABLE && hks_rd_u64((uint8_t *)r1.v.ptr + 0x10) == 0) {
         uint64_t sa[4] = {
             (uint64_t)(uintptr_t)r1.v.ptr, (uint64_t)(uintptr_t)L,
             (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
         };
-        hks_call_off(cpu, HKS_FN_TABLE_SET_RAW, 4, sa);
+        hks_call_off(cpu, HKS_FN_SET_TABLE_RAW, 4, sa);
     } else {
         uint64_t sa[6] = {
             (uint64_t)(uintptr_t)L, (uint64_t)r1.t, r1.v.ui64,
             (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
         uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-        hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_GEN_SLOW, 6, sa, 1, stk, NULL);
+        hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_SLOW_7, 6, sa, 1, stk, NULL);
     }
     base = (HksObject *)hks_rd_ptr(L + 0x50);
     DO_NEXT();
@@ -1483,12 +1514,12 @@ op_settable_s: {
                 (uint64_t)(uintptr_t)inst, (uint64_t)(uintptr_t)L,
                 (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
             };
-            hks_call_off(cpu, HKS_FN_STRUCT_SET_ERR, 4, sa);
+            hks_call_off(cpu, HKS_FN_STRUCT_GET_ERR, 4, sa);
         } else {
             uint64_t sa[6] = {
                 (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
                 (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
             hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_SLOW_7, 6, sa, 1, stk, NULL);
@@ -1503,7 +1534,7 @@ op_settable_s: {
         uint64_t sa[6] = {
             (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
             (uint64_t)(uintptr_t)key->v.ptr, (uint64_t)(uintptr_t)val,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
         uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
         hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_SLOW_7, 6, sa, 1, stk, NULL);
@@ -1530,43 +1561,28 @@ op_settable_n: {
                 uint8_t *proto = hks_rd_ptr(inst + 0x18);
                 if (hks_rd_i32(proto + 0x0c) == 0) {
                     uint8_t *pname = hks_rd_ptr(proto + 0x18);
-                    uint64_t ea[3] = {
-                        (uint64_t)(uintptr_t)L,
-                        g_lua_image_base + HKS_STR_NO_BACKING_NUM,
-                        (uint64_t)(uintptr_t)(pname + 0x14),
-                    };
-                    hks_call_off(cpu, HKS_FN_LUA_ERROR, 3, ea);
+                    hks_call_no_backing_num_err(cpu, L, pname, key->v.number);
                 }
                 hks_struct_backing_alloc(cpu, L, inst);
                 bt = hks_rd_ptr(inst + 0x28);
             }
             hks_call_set_num_backing(cpu, bt, L, val, key->v.number);
         } else {
-            uint64_t sa[6] = {
-                (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
-                (uint64_t)(uintptr_t)key, (uint64_t)(uintptr_t)val,
-                (uint64_t)HKS_MAX_MM_DEPTH,
-            };
-            hks_call_off(cpu, HKS_FN_SET_NUM_SLOW, 6, sa);
+            hks_call_set_num_slow(cpu, L, ra, val, pc + 1, key->v.number);
         }
     } else if (ot == HKS_TTABLE && hks_rd_u64((uint8_t *)ra->v.ptr + 0x10) == 0) {
         uint8_t *tbl = (uint8_t *)ra->v.ptr;
         float num = key->v.number;
         int32_t iv = (int32_t)num;
         uint8_t *arr = hks_rd_ptr(tbl + 0x28);
-        if (arr && (float)iv == num && (uint32_t)(iv - 1) < hks_rd_u32(tbl + 0x30)) {
-            ((HksObject *)arr)[(uint32_t)(iv - 1)] = *val;
+        if (arr && (float)iv == num && ((uint32_t)iv - 1u) < hks_rd_u32(tbl + 0x30)) {
+            ((HksObject *)arr)[(uint32_t)iv - 1u] = *val;
             hks_gc_barrier(cpu, L, (uint64_t *)tbl, val);
         } else {
             hks_call_set_num_backing(cpu, tbl, L, val, num);
         }
     } else {
-        uint64_t sa[6] = {
-            (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
-            (uint64_t)(uintptr_t)key, (uint64_t)(uintptr_t)val,
-            (uint64_t)HKS_MAX_MM_DEPTH,
-        };
-        hks_call_off(cpu, HKS_FN_SET_NUM_SLOW, 6, sa);
+        hks_call_set_num_slow(cpu, L, ra, val, pc + 1, key->v.number);
     }
     base = (HksObject *)hks_rd_ptr(L + 0x50);
     DO_NEXT();
@@ -1590,9 +1606,10 @@ op_settable: {
             uint64_t sa[6] = {
                 (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
                 (uint64_t)(uintptr_t)key, (uint64_t)(uintptr_t)val,
-                (uint64_t)HKS_MAX_MM_DEPTH,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
-            hks_call_off(cpu, HKS_FN_SET_GEN_SLOW, 6, sa);
+            uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
+            hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_GEN_SLOW, 6, sa, 1, stk, NULL);
         }
     } else if (ot == HKS_TTABLE && hks_rd_u64((uint8_t *)ra->v.ptr + 0x10) == 0) {
         uint64_t sa[4] = {
@@ -1604,9 +1621,10 @@ op_settable: {
         uint64_t sa[6] = {
             (uint64_t)(uintptr_t)L, (uint64_t)ra->t, ra->v.ui64,
             (uint64_t)(uintptr_t)key, (uint64_t)(uintptr_t)val,
-            (uint64_t)HKS_MAX_MM_DEPTH,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
-        hks_call_off(cpu, HKS_FN_SET_GEN_SLOW, 6, sa);
+        uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
+        hks_call_ext(cpu, g_lua_image_base + HKS_FN_SET_GEN_SLOW, 6, sa, 1, stk, NULL);
     }
     base = (HksObject *)hks_rd_ptr(L + 0x50);
     DO_NEXT();
@@ -1639,7 +1657,7 @@ op_self: {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
                 (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
             res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
@@ -1654,10 +1672,10 @@ op_self: {
                 (uint64_t)(uintptr_t)L,
                 (uint64_t)obj.t, obj.v.ui64,
                 (uint64_t)key->t, key->v.ui64,
-                (uint64_t)(uintptr_t)pc,
+                (uint64_t)(uintptr_t)(pc + 1),
             };
             uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
-            res = hks_call_obj(cpu, HKS_FN_GET_INDEX_MM_7, 6, ga, 1, stk);
+            res = hks_call_obj(cpu, HKS_FN_GET_FIELD_MM, 6, ga, 1, stk);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
         }
     } else {
@@ -1666,7 +1684,7 @@ op_self: {
             (uint64_t)(uintptr_t)L,
             (uint64_t)obj.t, obj.v.ui64,
             (uint64_t)key->t, key->v.ui64,
-            (uint64_t)(uintptr_t)pc,
+            (uint64_t)(uintptr_t)(pc + 1),
         };
         uint64_t stk[1] = {(uint64_t)HKS_MAX_MM_DEPTH};
         res = hks_call_obj(cpu, HKS_FN_GET_KEY_SLOW, 6, ga, 1, stk);
@@ -1684,7 +1702,7 @@ op_newtable: {
     uint32_t narray = (b & 0xf8u) ? ((b & 7u) | 8u) << ((b >> 3) - 1u) : b;
     uint32_t nhash  = (c & 0xf8u) ? ((c & 7u) | 8u) << ((c >> 3) - 1u) : c;
     hks_flush_pc(L, pc);
-    uint64_t na[3] = {(uint64_t)(uintptr_t)L, (uint64_t)nhash, (uint64_t)narray};
+    uint64_t na[3] = {(uint64_t)(uintptr_t)L, (uint64_t)narray, (uint64_t)nhash};
     uint8_t *tbl = (uint8_t *)(uintptr_t)hks_call_off(cpu, HKS_FN_TABLE_NEW, 3, na);
     r1.t = HKS_TTABLE;
     r1.v.ptr = tbl;
@@ -1973,12 +1991,14 @@ op_le: {
         if (top + 3 > (HksObject *)hks_rd_ptr(L + 0x58)) {
             hks_grow_stack(cpu, L, 3);
             base = (HksObject *)hks_rd_ptr(L + 0x50);
+            rb = invert ? hks_rk_c(base, k, insn) : hks_rk_b(base, k, insn);
+            rc = invert ? hks_rk_b(base, k, insn) : hks_rk_c(base, k, insn);
             top = (HksObject *)hks_rd_ptr(L + 0x48);
         }
         top[0] = tm; top[1] = *rb; top[2] = *rc;
         hks_wr_ptr(L + 0x48, top + 3);
         hks_flush_pc(L, pc);
-        uint64_t va[4] = {(uint64_t)(uintptr_t)L, 2u, 1u, (uint64_t)(uintptr_t)pc};
+        uint64_t va[4] = {(uint64_t)(uintptr_t)L, 2u, 1u, (uint64_t)(uintptr_t)(pc + 1)};
         hks_call_off(cpu, HKS_FN_VM_CALL_INTERNAL, 4, va);
         base = (HksObject *)hks_rd_ptr(L + 0x50);
         top = (HksObject *)hks_rd_ptr(L + 0x48);
@@ -2191,12 +2211,13 @@ op_setlist: {
             uint8_t *proto = hks_rd_ptr(inst + 0x18);
             if (hks_rd_i32(proto + 0x0c) == 0) {
                 uint8_t *pname = hks_rd_ptr(proto + 0x18);
-                uint64_t ea[3] = {
+                uint64_t ea[4] = {
                     (uint64_t)(uintptr_t)L,
                     g_lua_image_base + HKS_STR_NO_BACKING_SET,
+                    0u,
                     (uint64_t)(uintptr_t)(pname + 0x14),
                 };
-                hks_call_off(cpu, HKS_FN_LUA_ERROR, 3, ea);
+                hks_call_off(cpu, HKS_FN_LUA_ERROR, 4, ea);
             }
             hks_struct_backing_alloc(cpu, L, inst);
             tbl = hks_rd_ptr(inst + 0x28);
@@ -2350,12 +2371,14 @@ op_setslot: {
         uint8_t *pname = hks_rd_ptr(proto + 0x18);
         hks_flush_pc(L, pc);
         uint64_t ea[6] = {
-            (uint64_t)(uintptr_t)L, (uint64_t)expected, 0u,
-            (uint64_t)(uintptr_t)val, g_lua_image_base + HKS_STR_STRUCT_SLOT_ERR,
+            (uint64_t)(uintptr_t)L,
+            (uint64_t)(uintptr_t)(proto + 0x20 + (uint64_t)idx * 0x18),
+            (uint64_t)(uintptr_t)val,
+            g_lua_image_base + HKS_STR_STRUCT_SLOT_ERR,
             (uint64_t)(uintptr_t)(sname + 0x14),
+            (uint64_t)(uintptr_t)(pname + 0x14),
         };
-        uint64_t stk[1] = {(uint64_t)(uintptr_t)(pname + 0x14)};
-        hks_call_ext(cpu, g_lua_image_base + HKS_FN_TYPE_ERROR, 6, ea, 1, stk, NULL);
+        hks_call_off(cpu, HKS_FN_STRUCT_NEW, 6, ea);
     }
     *hks_struct_tag_ptr(inst, slot) = (uint8_t)vt;
     hks_wr_u64(hks_struct_val_ptr(inst, slot), val->v.ui64);
@@ -2440,17 +2463,18 @@ op_setslotmt: {
     uint8_t *cur = inst;
     for (uint32_t i = 0; i < nhops; ++i) {
         if (cur_slot != 0 && (*hks_struct_tag_ptr(cur, cur_slot) & 0xfu) != 0) {
-            cur_slot = hks_a(hops[i + 1]);
             break;
         }
         uint8_t *nxt = (uint8_t *)((uint64_t)hks_rd_ptr(cur + 0x20) & ~1ull);
         if (!nxt) {
+            if (cur_slot != 0) break;
             hks_flush_pc(L, pc);
             uint64_t ea[2] = {(uint64_t)(uintptr_t)L, g_lua_image_base + HKS_STR_BAD_BACKING};
             hks_call_off(cpu, HKS_FN_LUA_ERROR, 2, ea);
         }
         uint32_t ps = hks_bx(hops[i]);
         if ((*hks_struct_tag_ptr(nxt, ps) & 0xfu) == 0) {
+            if (cur_slot != 0) break;
             hks_flush_pc(L, pc);
             uint64_t ea[2] = {(uint64_t)(uintptr_t)L, g_lua_image_base + HKS_STR_BAD_BACKING};
             hks_call_off(cpu, HKS_FN_LUA_ERROR, 2, ea);
@@ -2589,7 +2613,7 @@ op_call_i_r1:
 /* 3: CALL_C */
 op_call_c:
     if ((ra->t & 0xfu) != HKS_TCFUNCTION) {
-        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x3c000000u, 0x3c000000u));
+        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x38000000u, 0x3a000000u));
         DISPATCH();
     }
     mm_func = NULL;
@@ -2597,18 +2621,23 @@ op_call_c:
 
 /* 29: CALL_M */
 op_call_m: {
+    uint32_t ft = ra->t & 0xfu;
+    if (ft == HKS_TCFUNCTION || ft == HKS_TIFUNCTION) {
+        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x3c000000u, 0x3c000000u));
+        DISPATCH();
+    }
     uint32_t b = hks_b8(insn);
-    HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b);
+    HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b);
     hks_flush_pc(L, pc);
     uint64_t ca[3] = {(uint64_t)(uintptr_t)L, (uint64_t)(uintptr_t)ra, (uint64_t)(uintptr_t)args_end};
     mm_func = (uint8_t *)(uintptr_t)hks_call_off(cpu, HKS_FN_CALL_MM_RESOLVE, 3, ca);
     base = (HksObject *)hks_rd_ptr(L + 0x50);
     ra = &base[a];
-    uint32_t ft = ra->t & 0xfu;
+    ft = ra->t & 0xfu;
     if (ft == HKS_TCFUNCTION) goto do_call_cfunc;
     if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_call_ifunc; }
-    hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x38000000u, 0x3a000000u));
-    DISPATCH();
+    hks_err_attempt_type(cpu, L, ft);
+    DO_NEXT();
 }
 
 /* 30: CALL */
@@ -2617,8 +2646,19 @@ op_call: {
     mm_func = NULL;
     if (ft == HKS_TCFUNCTION) goto do_call_cfunc;
     if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_call_ifunc; }
-    hks_flush_pc(L, pc);
-    hks_err_attempt_type(cpu, L, ft);
+    {
+        uint32_t b = hks_b8(insn);
+        HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b);
+        hks_flush_pc(L, pc);
+        uint64_t ca[3] = {(uint64_t)(uintptr_t)L, (uint64_t)(uintptr_t)ra, (uint64_t)(uintptr_t)args_end};
+        mm_func = (uint8_t *)(uintptr_t)hks_call_off(cpu, HKS_FN_CALL_MM_RESOLVE, 3, ca);
+        base = (HksObject *)hks_rd_ptr(L + 0x50);
+        ra = &base[a];
+        ft = ra->t & 0xfu;
+        if (ft == HKS_TCFUNCTION) goto do_call_cfunc;
+        if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_call_ifunc; }
+        hks_err_attempt_type(cpu, L, ft);
+    }
     DO_NEXT();
 }
 
@@ -2639,7 +2679,7 @@ op_tailcall_i_r1:
 /* 23: TAILCALL_C */
 op_tailcall_c:
     if ((ra->t & 0xfu) != HKS_TCFUNCTION) {
-        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x48000000u, 0x4a000000u));
+        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x30000000u, 0x30000000u));
         DISPATCH();
     }
     mm_func = NULL;
@@ -2647,18 +2687,23 @@ op_tailcall_c:
 
 /* 24: TAILCALL_M */
 op_tailcall_m: {
+    uint32_t ft = ra->t & 0xfu;
+    if (ft == HKS_TCFUNCTION || ft == HKS_TIFUNCTION) {
+        hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x48000000u, 0x4a000000u));
+        DISPATCH();
+    }
     uint32_t b = hks_b8(insn);
-    HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b);
+    HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b);
     hks_flush_pc(L, pc);
     uint64_t ca[3] = {(uint64_t)(uintptr_t)L, (uint64_t)(uintptr_t)ra, (uint64_t)(uintptr_t)args_end};
     mm_func = (uint8_t *)(uintptr_t)hks_call_off(cpu, HKS_FN_CALL_MM_RESOLVE, 3, ca);
     base = (HksObject *)hks_rd_ptr(L + 0x50);
     ra = &base[a];
-    uint32_t ft = ra->t & 0xfu;
+    ft = ra->t & 0xfu;
     if (ft == HKS_TCFUNCTION) goto do_tailcall_cfunc;
     if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_tailcall_ifunc; }
-    hks_wr_u32((uint32_t *)pc, hks_rewrite_insn(insn, op, 0x30000000u, 0x30000000u));
-    DISPATCH();
+    hks_err_attempt_type(cpu, L, ft);
+    DO_NEXT();
 }
 
 /* 37: TAILCALL */
@@ -2667,8 +2712,19 @@ op_tailcall: {
     mm_func = NULL;
     if (ft == HKS_TCFUNCTION) goto do_tailcall_cfunc;
     if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_tailcall_ifunc; }
-    hks_flush_pc(L, pc);
-    hks_err_attempt_type(cpu, L, ft);
+    {
+        uint32_t b = hks_b8(insn);
+        HksObject *args_end = (b == 0) ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b);
+        hks_flush_pc(L, pc);
+        uint64_t ca[3] = {(uint64_t)(uintptr_t)L, (uint64_t)(uintptr_t)ra, (uint64_t)(uintptr_t)args_end};
+        mm_func = (uint8_t *)(uintptr_t)hks_call_off(cpu, HKS_FN_CALL_MM_RESOLVE, 3, ca);
+        base = (HksObject *)hks_rd_ptr(L + 0x50);
+        ra = &base[a];
+        ft = ra->t & 0xfu;
+        if (ft == HKS_TCFUNCTION) goto do_tailcall_cfunc;
+        if (ft == HKS_TIFUNCTION) { r1 = *ra; goto do_tailcall_ifunc; }
+        hks_err_attempt_type(cpu, L, ft);
+    }
     DO_NEXT();
 }
 
@@ -2676,7 +2732,7 @@ op_tailcall: {
 do_call_ifunc: {
     uint32_t b = hks_b8(insn);
     int32_t nres = (int32_t)hks_c8(insn) - 1;
-    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b));
+    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b));
     uint8_t *ncl = (uint8_t *)r1.v.ptr;
     *ra = r1;
     uint8_t *ci = hks_rd_ptr(L + 0x28);
@@ -2751,7 +2807,7 @@ do_call_ifunc: {
 /* Shared TAILCALL_I frame reuse */
 do_tailcall_ifunc: {
     uint32_t b = hks_b8(insn);
-    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b));
+    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b));
     uint8_t *old_cl = cl;
     if (old_cl[0x20] != 0) hks_close_upvals(cpu, L, base);
     uint8_t *ncl = (uint8_t *)r1.v.ptr;
@@ -2772,7 +2828,7 @@ do_tailcall_ifunc: {
     ptrdiff_t top_off = (uint8_t *)top - stack;
     uint16_t nregs = hks_rd_u16(ncl + 0x31);
     uint8_t nparams = ncl[0x34];
-    HksObject *need_end = ra + 1 + nregs;
+    HksObject *need_end = top + 1 + nregs;
     if (need_end > (HksObject *)hks_rd_ptr(L + 0x58)) {
         int32_t delta = (int32_t)(need_end - (HksObject *)hks_rd_ptr(L + 0x48));
         hks_grow_stack(cpu, L, delta);
@@ -2822,7 +2878,7 @@ do_tailcall_ifunc: {
 do_call_cfunc: {
     uint32_t b = hks_b8(insn);
     int32_t nres = (int32_t)hks_c8(insn) - 1;
-    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b));
+    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b));
     uint8_t *ccl = (uint8_t *)ra->v.ptr;
     uint8_t *ci = hks_rd_ptr(L + 0x28);
     ci += 0x18;
@@ -2843,7 +2899,10 @@ do_call_cfunc: {
     }
     hks_flush_pc(L, pc);
     int32_t nret = hks_call_cclosure(cpu, L, dbg, dbg_on, ccl, pc, nres);
-    if (nret < 0) return nret;
+    if (nret < 0) {
+        if (dbg_on) hks_dbg_call_leave(cpu, L, dbg);
+        return nret;
+    }
     ci = hks_rd_ptr(L + 0x28);
     int32_t wanted = hks_rd_i32(ci + 0x14);
     HksObject *cbase = (HksObject *)hks_rd_ptr(L + 0x50);
@@ -2866,57 +2925,48 @@ do_call_cfunc: {
     DO_NEXT();
 }
 
-/* Shared TAILCALL_C */
+/* Shared TAILCALL_C (matches image.elf 2badedb..2bae370: push C CallInfo with wanted=-1,
+ * run cclosure in place without closing upvalues or moving dst, pop C CallInfo, and advance
+ * to pc+1 so the compiler-emitted trailing RETURN handles close/return/yield/nexeccalls). */
 do_tailcall_cfunc: {
     uint32_t b = hks_b8(insn);
-    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + 1 + b));
+    HksObject *top = mm_func ? (HksObject *)mm_func : (b == 0 ? (HksObject *)hks_rd_ptr(L + 0x48) : (ra + b));
     uint8_t *ccl = (uint8_t *)ra->v.ptr;
     uint8_t *ci = hks_rd_ptr(L + 0x28);
-    if (cl[0x20] != 0) hks_close_upvals(cpu, L, base);
-    int32_t old_nvar = hks_rd_i16(ci + 0x12);
-    HksObject *dst = base - old_nvar - 1;
-    int32_t total = (int32_t)(top - ra);
-    for (int32_t i = 0; i < total; ++i) dst[i] = ra[i];
-    hks_wr_ptr(L + 0x50, dst + 1);
-    hks_wr_ptr(L + 0x48, dst + total);
-    if ((HksObject *)hks_rd_ptr(L + 0x58) < dst + total + 20) {
+    ci += 0x18;
+    if (ci == hks_rd_ptr(L + 0x20)) {
+        hks_grow_callstack(cpu, L);
+        ci = hks_rd_ptr(L + 0x28) + 0x18;
+    }
+    hks_wr_ptr(L + 0x28, ci);
+    hks_wr_ptr(ci + 0x00, base);
+    hks_wr_ptr(ci + 0x08, pc + 1);
+    hks_wr_i16(ci + 0x10, 0);
+    hks_wr_i16(ci + 0x12, 0);
+    hks_wr_i32(ci + 0x14, HKS_MULTRET);
+    hks_wr_ptr(L + 0x50, ra + 1);
+    hks_wr_ptr(L + 0x48, top);
+    if ((HksObject *)hks_rd_ptr(L + 0x58) < top + 20) {
         hks_grow_stack(cpu, L, 20);
     }
     hks_flush_pc(L, pc);
-    int32_t nret = hks_call_cclosure(cpu, L, dbg, dbg_on, ccl, pc, hks_rd_i32(ci + 0x14));
-    if (nret < 0) return nret;
+    int32_t nret = hks_call_cclosure(cpu, L, dbg, dbg_on, ccl, pc, HKS_MULTRET);
+    if (nret < 0) {
+        if (dbg_on) hks_dbg_call_leave(cpu, L, dbg);
+        return nret;
+    }
     ci = hks_rd_ptr(L + 0x28);
-    int32_t wanted = hks_rd_i32(ci + 0x14);
     HksObject *cbase = (HksObject *)hks_rd_ptr(L + 0x50);
     HksObject *ctop = (HksObject *)hks_rd_ptr(L + 0x48);
     HksObject *res_dst = cbase - 1;
-    int32_t ncopy = (wanted == HKS_MULTRET || nret < wanted) ? nret : wanted;
     HksObject *src = ctop - nret;
-    for (int32_t i = 0; i < ncopy; ++i) res_dst[i] = src[i];
-    if (nexeccalls <= 0) {
-        if (wanted == HKS_MULTRET) {
-            return (int32_t)((res_dst + ncopy) - res_dst);
-        }
-        hks_wr_ptr(L + 0x48, res_dst + ncopy);
-        return wanted;
-    }
+    for (int32_t i = 0; i < nret; ++i) res_dst[i] = src[i];
     HksObject *caller_base = (HksObject *)hks_rd_ptr(ci + 0x00);
-    const uint32_t *ret_pc = (const uint32_t *)hks_rd_ptr(ci + 0x08);
-    if (wanted == HKS_MULTRET) {
-        hks_wr_ptr(L + 0x48, res_dst + ncopy);
-    } else {
-        HksObject *end = caller_base + hks_rd_u16(hks_rd_ptr((uint8_t *)caller_base - 8) + 0x31);
-        for (HksObject *p = res_dst + ncopy; p < end; ++p) p->t = HKS_TNIL;
-        hks_wr_ptr(L + 0x48, end);
-    }
+    hks_wr_ptr(L + 0x48, res_dst + nret);
     hks_wr_ptr(L + 0x50, caller_base);
     hks_wr_ptr(L + 0x28, ci - 0x18);
     base = caller_base;
-    cl = hks_rd_ptr((uint8_t *)base - 8);
-    k = (HksObject *)hks_rd_ptr(cl + 0x21);
-    pc = ret_pc;
-    nexeccalls--;
-    DISPATCH();
+    DO_NEXT();
 }
 
 /* 9: RETURN */

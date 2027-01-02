@@ -572,7 +572,7 @@ void Rasterizer::SubmitForSignalsNow() {
     static const auto interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_FLUSH_US");
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-        constexpr long long kDefaultFlushUs = 4000ll;
+        constexpr long long kDefaultFlushUs = 2000ll;
 #else
         constexpr long long kDefaultFlushUs = 2000ll;
 #endif

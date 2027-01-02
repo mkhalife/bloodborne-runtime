@@ -879,8 +879,8 @@ static void sub_integrate_last_core(BbCpu *cpu, uint8_t *motion_vels, uint8_t *m
                         const HkVec4 max_ang_d = load_v4(max_ang_buf);
                         const HkVec4 max_lin_d = load_v4(max_lin_buf);
                         const HkVec4 lo_d = v4_min(v4_min(c_zero, max_ang_d), max_lin_d) -
-                                            aabb_dmax;
-                        const HkVec4 hi_d = aabb_dmax +
+                                            aabb_dmin;
+                        const HkVec4 hi_d = aabb_dmin +
                                             v4_max(v4_max(c_zero, max_ang_d), max_lin_d);
                         new_min = lo_d + old_min;
                         new_max = hi_d + old_max;
@@ -897,7 +897,7 @@ static void sub_integrate_last_core(BbCpu *cpu, uint8_t *motion_vels, uint8_t *m
                     pack_aabb16_u16(qmn_f, qmx_f, q);
 
                     const int degenerate =
-                        (q[4] < q[0]) || (q[5] < q[1]) || (q[6] < q[2]);
+                        (q[4] <= q[0]) || (q[5] <= q[1]) || (q[6] <= q[2]);
                     if (thread_ctx && degenerate) {
                         _Alignas(16) uint8_t ev[0x10];
                         memset(ev, 0, sizeof(ev));
@@ -1169,7 +1169,7 @@ static void capsule_collide_particles_core(BbCpu *cpu, const uint8_t *collidable
                 uint32_t mask = 0u;
                 for (int l = 0; l < 4; ++l) {
                     const float signed_d = ((d2_v[l] * id_v[l]) - cap.radius) - p_rad_blk[g][l];
-                    if ((f32_to_bits(signed_d) & 0x80000000u) != 0u) {
+                    if (signed_d < 0.0f) {
                         mask |= (1u << l);
                     }
                 }
@@ -1234,7 +1234,7 @@ static void capsule_collide_particles_core(BbCpu *cpu, const uint8_t *collidable
             const HkVec4 p = load_v4(pos_base + p_off);
 
             float t = v4_dot3_s(p - cap_start, cap_axis) * inv_len_sq;
-            t = f32_max_sse(t, 0.0f);
+            t = f32_max_sse(0.0f, t);
             t = f32_min_sse(t, 1.0f);
             const HkVec4 closest = cap_start + (cap_axis * v4_bcast(t));
             const HkVec4 diff = p - closest;

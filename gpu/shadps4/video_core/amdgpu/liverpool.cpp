@@ -172,7 +172,7 @@ void Liverpool::Process(std::stop_token stoken) {
                     return us > 0 ? us : 0ll;
                 }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-                return 800ll;
+                return 200ll;
 #else
                 return 200ll;
 #endif

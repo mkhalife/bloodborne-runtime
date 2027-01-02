@@ -134,6 +134,15 @@ static uint64_t g_expected_rsp_during_call = 0;
 static bool g_check_rsp_on_guard = false;
 static int32_t g_mock_cfunc_ret = 0;
 static int32_t g_mock_cfunc_status = 0;
+static int g_last_table_new_narray = -1;
+static int g_last_table_new_nhash = -1;
+static int g_last_table_set_raw_calls = 0;
+static int g_last_call_mm_calls = 0;
+static int g_last_cfunc_nargs = -1;
+static uintptr_t g_last_call_c_ci = 0;
+static uint32_t g_last_get_index_mm7_calls = 0;
+static uint32_t g_last_get_field_mm_calls = 0;
+static uint8_t *g_mock_mm_ccl = nullptr;
 static uint8_t *g_mock_alloc_pool = nullptr;
 static size_t g_mock_alloc_off = 0;
 static BbCpu *g_cur_cpu = nullptr;
@@ -246,11 +255,34 @@ uint64_t bbcpu_call_abi_ext(BbCpu *cpu, uintptr_t fn,
     } else if (off == 0x25cce10u) { /* allocGC */
         ret = reinterpret_cast<uintptr_t>(mock_alloc(static_cast<size_t>(gpr[1])));
     } else if (off == 0x0a08130u) { /* table_new */
+        g_last_table_new_narray = static_cast<int>(gpr[1]);
+        g_last_table_new_nhash = static_cast<int>(gpr[2]);
         uint8_t *t = mock_alloc(0x48);
         wr_u32(t + 0x1c, 0xffffffffu);
         ret = reinterpret_cast<uintptr_t>(t);
+    } else if (off == 0x0a3b580u) { /* set_table_raw (HksString* key) */
+        ++g_last_table_set_raw_calls;
+    } else if (off == 0x0a39840u) { /* get_index_mm_7 (struct) */
+        ++g_last_get_index_mm7_calls;
+    } else if (off == 0x0a396d0u) { /* get_field_mm (table) */
+        ++g_last_get_field_mm_calls;
+    } else if (off == 0x0a06ae0u) { /* call_mm_resolve */
+        ++g_last_call_mm_calls;
+        HksObj *ra = reinterpret_cast<HksObj *>(gpr[1]);
+        if (g_mock_mm_ccl) {
+            ra[0] = HksObj::ptr(T_CFUNC, g_mock_mm_ccl);
+            ret = gpr[2]; /* preserve args_end */
+        } else {
+            ret = gpr[2];
+        }
     } else if (fn == 0xdeadbeefull) { /* mock C closure */
         uint8_t *L = reinterpret_cast<uint8_t *>(gpr[0]);
+        uint64_t top = 0, base = 0, ci = 0;
+        std::memcpy(&top, L + 0x48, 8);
+        std::memcpy(&base, L + 0x50, 8);
+        std::memcpy(&ci, L + 0x28, 8);
+        g_last_cfunc_nargs = static_cast<int>((top - base) / sizeof(HksObj));
+        g_last_call_c_ci = static_cast<uintptr_t>(ci);
         wr_i32(L + 0xc4, g_mock_cfunc_status);
         ret = static_cast<uint64_t>(static_cast<int64_t>(g_mock_cfunc_ret));
     }
@@ -665,11 +697,90 @@ static void test_nested_calls_vararg_closure_yield_and_longjmp() {
         vm.code[0] = enc_abx(OP_CLOSURE, 0, 0);
         vm.code[1] = enc_abx(OP_LOADK, 1, 0);
         vm.code[2] = enc_abx(OP_LOADK, 2, 1);
-        vm.code[3] = enc_abc(OP_CALL_I, 0, 2, 2); /* R0 = child(13, 29) = 42 */
+        vm.code[3] = enc_abc(OP_CALL_I, 0, 3, 2); /* B=nargs+1=3 -> R0 = child(13, 29) = 42 */
         vm.code[4] = enc_abc(OP_RETURN, 0, 2, 0);
         int32_t nret = vm.run();
         assert(nret == 1);
         assert(vm.stack[1 + 0].as_f32() == 42.0f);
+    }
+    /* 1b) CALL_C with B=1 (0 args) passes exactly 0 args (not 1 garbage arg) */
+    {
+        VmFixture vm;
+        uint8_t *ccl = mock_alloc(0x30);
+        wr_u64(ccl + 0x10, 0xdeadbeefull);
+        vm.stack[1 + 0] = HksObj::ptr(T_CFUNC, ccl);
+        g_last_cfunc_nargs = -1;
+        g_mock_cfunc_ret = 0;
+        vm.code[0] = enc_abc(OP_CALL_C, 0, 1, 1); /* B=1 => 0 args */
+        vm.code[1] = enc_abc(OP_RETURN, 0, 1, 0);
+        assert(vm.run() == 0);
+        assert(g_last_cfunc_nargs == 0);
+    }
+    /* 1c) TAILCALL_C pushes C CallInfo (wanted=-1) and runs trailing RETURN cleanly */
+    {
+        VmFixture vm;
+        uint8_t *ccl = mock_alloc(0x30);
+        wr_u64(ccl + 0x10, 0xdeadbeefull);
+        vm.stack[1 + 0] = HksObj::ptr(T_CFUNC, ccl);
+        g_last_cfunc_nargs = -1;
+        g_last_call_c_ci = 0;
+        g_mock_cfunc_ret = -1;
+        g_mock_cfunc_status = -500;
+        vm.code[0] = enc_abc(OP_TAILCALL_C, 0, 1, 0);
+        vm.code[1] = enc_abc(OP_RETURN, 0, 0, 0);
+        assert(vm.run() == -1);
+        assert(g_last_cfunc_nargs == 0);
+        assert(g_last_call_c_ci == reinterpret_cast<uintptr_t>(vm.ci_buf + 0x18));
+        int32_t ci_wanted = 0;
+        std::memcpy(&ci_wanted, vm.ci_buf + 0x18 + 0x14, 4);
+        assert(ci_wanted == -1);
+    }
+    /* 1d) 3-word GETTABLE_S skips 2 cache words, SETFIELD_R1 uses k[b8], NEWTABLE arg order */
+    {
+        VmFixture vm;
+        uint8_t *tbl = mock_alloc(0x48);
+        wr_u32(tbl + 0x1c, 0xffffffffu);
+        uint8_t *key = make_string("fld");
+        vm.k[0] = HksObj::ptr(T_STR, key);
+        vm.k[1] = HksObj::num(123.0f);
+        vm.stack[1 + 0] = HksObj::ptr(T_TABLE, tbl);
+        g_last_table_new_narray = -1;
+        g_last_table_new_nhash = -1;
+        g_last_table_set_raw_calls = 0;
+        g_last_get_field_mm_calls = 0;
+        g_last_get_index_mm7_calls = 0;
+        vm.code[0] = enc_abc(OP_GETTABLE_S, 2, 0, 0x100);
+        vm.code[1] = enc_abc(OP_LOADBOOL, 5, 1, 0); /* cache word: must be skipped! */
+        vm.code[2] = enc_abc(OP_LOADBOOL, 6, 1, 0); /* cache word: must be skipped! */
+        vm.code[3] = enc_abc(OP_MOVE, 0, 0, 0);     /* r1 = tbl */
+        vm.code[4] = enc_abc(OP_SETFIELD_R1, 0, 0, 0x101); /* k[0] = key, k[1] = 123 */
+        vm.code[5] = enc_abc(OP_NEWTABLE, 7, 5, 2); /* narray=5, nhash=2 */
+        vm.code[6] = enc_abc(OP_RETURN, 0, 1, 0);
+        vm.run();
+        assert(vm.stack[1 + 5].t == T_NIL);
+        assert(vm.stack[1 + 6].t == T_NIL);
+        assert(g_last_get_field_mm_calls == 1);
+        assert(g_last_get_index_mm7_calls == 0);
+        assert(g_last_table_set_raw_calls == 1);
+        assert(g_last_table_new_narray == 5);
+        assert(g_last_table_new_nhash == 2);
+    }
+    /* 1e) OP_CALL resolves __call metamethod on non-function table */
+    {
+        VmFixture vm;
+        uint8_t *tbl = mock_alloc(0x48);
+        uint8_t *ccl = mock_alloc(0x30);
+        wr_u64(ccl + 0x10, 0xdeadbeefull);
+        g_mock_mm_ccl = ccl;
+        g_last_call_mm_calls = 0;
+        g_mock_cfunc_ret = 0;
+        g_mock_cfunc_status = 0;
+        vm.stack[1 + 0] = HksObj::ptr(T_TABLE, tbl);
+        vm.code[0] = enc_abc(OP_CALL, 0, 1, 1);
+        vm.code[1] = enc_abc(OP_RETURN, 0, 1, 0);
+        vm.run();
+        g_mock_mm_ccl = nullptr;
+        assert(g_last_call_mm_calls == 1);
     }
     /* 2) Coroutine yield (-500 / negative C-call return) */
     {
