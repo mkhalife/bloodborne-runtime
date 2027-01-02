@@ -428,6 +428,7 @@ if (BUILD_TESTING)
             $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
             ${BB_WARNINGS})
         target_include_directories(zlib-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(zlib-native-test PRIVATE z)
         list(APPEND BB_TESTS zlib-native-test)
 
         add_executable(engine-native-test EXCLUDE_FROM_ALL

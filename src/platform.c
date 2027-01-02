@@ -97,6 +97,7 @@ void bb_guest_thread_qos_self(const char *name) { (void)name; }
 int bb_rt_register_current(const char *name) { (void)name; return -1; }
 void bb_rt_unregister(int slot) { (void)slot; }
 void bb_rt_frame_tick(int slot, uint64_t period_ns) { (void)slot; (void)period_ns; }
+void bb_rt_heartbeat_current(void) {}
 void bb_app_set_backgrounded(int bg) { (void)bg; }
 int bb_app_is_backgrounded(void) { return 0; }
 void bb_app_wait_foreground(void) {}
@@ -635,6 +636,7 @@ typedef struct RtSlot {
     char name[32];
 } RtSlot;
 static RtSlot rt_slots[BB_RT_MAX_THREADS];
+static _Thread_local int rt_tls_slot=-1;
 static pthread_mutex_t rt_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t rt_wd_once=PTHREAD_ONCE_INIT;
 static mach_timebase_info_data_t rt_tb;
@@ -750,13 +752,24 @@ int bb_rt_register_current(const char *name) {
     }
     pthread_mutex_unlock(&rt_lock);
     if (chosen>=0) {
+        rt_tls_slot=chosen;
         printf("RT policy: registered '%s' (slot %d)\n",rt_slots[chosen].name,chosen);
     }
     return chosen;
 }
 
+void bb_rt_heartbeat_current(void) {
+    const int slot=rt_tls_slot;
+    if (__builtin_expect(slot<0 || slot>=BB_RT_MAX_THREADS,1)) return;
+    RtSlot *s=&rt_slots[slot];
+    if (!atomic_load_explicit(&s->active,memory_order_acquire)) return;
+    atomic_store_explicit(&s->last_seen_ns,clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                          memory_order_relaxed);
+}
+
 void bb_rt_unregister(int slot) {
     if (slot<0 || slot>=BB_RT_MAX_THREADS) return;
+    if (rt_tls_slot==slot) rt_tls_slot=-1;
     pthread_mutex_lock(&rt_lock);
     RtSlot *s=&rt_slots[slot];
     if (atomic_load_explicit(&s->active,memory_order_relaxed)) {

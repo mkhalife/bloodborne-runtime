@@ -571,12 +571,7 @@ void Rasterizer::SubmitForSignalsNow() {
     PublishSignals(); // the end of a guest submission
     static const auto interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_FLUSH_US");
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-        constexpr long long kDefaultFlushUs = 2000ll;
-#else
-        constexpr long long kDefaultFlushUs = 2000ll;
-#endif
-        const long long us = env ? std::strtoll(env, nullptr, 10) : kDefaultFlushUs;
+        const long long us = env ? std::strtoll(env, nullptr, 10) : 2000ll;
         return us > 0 ? us : 0ll;
     }());
     if (!HasUnsubmittedSignals()) {

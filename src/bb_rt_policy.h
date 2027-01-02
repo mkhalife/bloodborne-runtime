@@ -8,7 +8,7 @@
 #define BB_RT_WIN 32u
 #define BB_RT_MIN_SAMPLES 8u
 #define BB_RT_MIN_COMP_NS UINT64_C(1000000)  /* 1 ms floor */
-#define BB_RT_STALL_NS UINT64_C(250000000)   /* 250 ms stall floor */
+#define BB_RT_STALL_NS UINT64_C(500000000)   /* 500 ms stall floor */
 
 typedef struct BbRtWindow {
     uint64_t samples[BB_RT_WIN];
@@ -19,8 +19,8 @@ typedef struct BbRtWindow {
 } BbRtWindow;
 
 static inline uint64_t bb_rt_stall_threshold_ns(uint64_t period_ns) {
-    const uint64_t eight = period_ns > (UINT64_MAX / 8u) ? UINT64_MAX : period_ns * 8u;
-    return eight > BB_RT_STALL_NS ? eight : BB_RT_STALL_NS;
+    const uint64_t twelve = period_ns > (UINT64_MAX / 12u) ? UINT64_MAX : period_ns * 12u;
+    return twelve > BB_RT_STALL_NS ? twelve : BB_RT_STALL_NS;
 }
 
 static inline int bb_rt_is_stalled(uint64_t last_seen_ns, uint64_t now_ns, uint64_t period_ns) {

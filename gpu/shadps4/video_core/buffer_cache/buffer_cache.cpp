@@ -47,6 +47,10 @@
 
 #include <mutex>
 #include <pthread.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+extern "C" void bb_rt_heartbeat_current(void);
 #if defined(__x86_64__)
 #include <x86intrin.h> // arm64: bbport_arm64_compat.h
 #endif
@@ -986,7 +990,7 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
         // BB_POOL_SPLIT=0/1 forces one import or the windows.
         const char* split_env = std::getenv("BB_POOL_SPLIT");
         const bool split = !(split_env && split_env[0] == '0');
-        // Metal, BB_POOL_PIECE_MB=N (run.sh's low-memory mode gives 16; off by default): in
+        // Metal, BB_POOL_PIECE_MB=N (off by default on macOS; 64 MiB on iOS via app_main.c): in
         // pieces on first use, merged into regions (PoolPieces). Measured on the M3 Pro, Iosefka's Clinic,
         // 1080p, walking on a quiet Mac: the whole import pinned 8416 MiB with 8358 MiB counted
         // by Metal; 16 MiB regions pin 3561-4284 MiB and Metal counts 3586-3712, at the same
@@ -1030,7 +1034,7 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
             pool_pieces.max_merge_bytes =
                 (max_merge_env && max_merge_env[0]
                      ? std::strtoull(max_merge_env, nullptr, 10)
-                     : 256)
+                     : 512)
                 << 20;
             BbStats::pool_imported_bytes.store(0, std::memory_order_relaxed);
             BbStats::pool_pieces_active.store(true, std::memory_order_relaxed);
@@ -4572,10 +4576,16 @@ std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last, bool a
     }
     start = merge_start;
     end = merge_end;
+#if defined(MADV_WILLNEED)
+    // Start async page-in before Metal pins/touches the newly covered range.
+    (void)madvise(p.base + start, static_cast<size_t>(end - start), MADV_WILLNEED);
+#endif
+    bb_rt_heartbeat_current();
     const u64 reg_first = start / p.piece;
     const u64 reg_last = end > start ? (end - 1) / p.piece : reg_first;
     auto buffer = std::make_unique<Buffer>(device, p.base + start, end - start,
                                            "Guest memory region");
+    bb_rt_heartbeat_current();
     const u64 address = buffer->BufferDeviceAddress();
     u64 replaced_bytes = 0;
     for (const auto& old : replaced) {

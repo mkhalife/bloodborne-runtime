@@ -219,6 +219,7 @@ void bb_guest_thread_qos_self(const char *name);
 int bb_rt_register_current(const char *name);
 void bb_rt_unregister(int slot);
 void bb_rt_frame_tick(int slot, uint64_t period_ns);
+void bb_rt_heartbeat_current(void);
 /* Tracks whether the iOS app scene is in the background (0 = foreground/default or non-Apple). */
 void bb_app_set_backgrounded(int bg);
 int bb_app_is_backgrounded(void);

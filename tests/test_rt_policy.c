@@ -56,15 +56,15 @@ int main(void) {
     /* 7. Zero period returns 0 safely. */
     assert(bb_rt_window_update(&lo, 5u * ms, 0) == 0);
 
-    /* 8. Stall threshold is max(8 * period, 250 ms) with overflow guard. */
+    /* 8. Stall threshold is max(12 * period, 500 ms) with overflow guard. */
     assert(bb_rt_stall_threshold_ns(16666667u) == BB_RT_STALL_NS);
     assert(bb_rt_stall_threshold_ns(25u * ms) == BB_RT_STALL_NS);
-    assert(bb_rt_stall_threshold_ns(40u * ms) == 320u * ms);
+    assert(bb_rt_stall_threshold_ns(50u * ms) == 600u * ms);
     assert(bb_rt_stall_threshold_ns(UINT64_MAX) == UINT64_MAX);
 
     assert(bb_rt_is_stalled(0, 1000u * ms, period_40) == 0);
-    assert(bb_rt_is_stalled(100u * ms, 349u * ms, period_40) == 0);
-    assert(bb_rt_is_stalled(100u * ms, 350u * ms, period_40) == 1);
+    assert(bb_rt_is_stalled(100u * ms, 599u * ms, period_40) == 0);
+    assert(bb_rt_is_stalled(100u * ms, 600u * ms, period_40) == 1);
     assert(bb_rt_is_stalled(500u * ms, 400u * ms, period_40) == 0); /* clock backwards guard */
 
     /* 9. Failed re-declaration preserves declared=1 so the watchdog/teardown still restore

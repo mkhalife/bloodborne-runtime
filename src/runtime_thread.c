@@ -250,6 +250,14 @@ static void *host_start(void *p) {
         t->result=t->entry(t->argument);
     }
     runtime_thread_keys_cleanup();
+#ifdef BB_HAVE_BBCPU
+    bbcpu_thread_exit();
+    if (bbcpu_enabled() && t->guest_stack) {
+        bb_unmap_guest((uintptr_t)t->guest_stack, t->guest_stack_size);
+        t->guest_stack = NULL;
+        t->guest_stack_size = 0;
+    }
+#endif
     probe_lifecycle(t, "exit");
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;

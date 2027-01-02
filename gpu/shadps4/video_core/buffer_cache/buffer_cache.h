@@ -613,9 +613,9 @@ private:
         /// done with them (BB_POOL_BUDGET_MB, 2048 by default; 0: none).
         u64 budget = 0, evicted = 0, evictions = 0, evict_reported = 0, evict_checked = 0;
         /// Soft idle eviction (BB_POOL_IDLE_SECONDS, BB_POOL_IDLE_FLOOR_MB) and merge cap
-        /// (BB_POOL_MAX_MERGE_MB, default 256 MiB).
+        /// (BB_POOL_MAX_MERGE_MB, default 512 MiB).
         u64 idle_floor = 0;
-        u64 max_merge_bytes = 256ull << 20;
+        u64 max_merge_bytes = 512ull << 20;
         u32 idle_seconds = 0;
         u32 idle_scan_sec = 0;
         PoolPolicy::BackoffState backoff{};

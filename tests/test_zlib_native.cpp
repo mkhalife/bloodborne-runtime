@@ -17,6 +17,7 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#include <zlib.h>
 
 struct BbGuestRegs {
     uint64_t r[16];
@@ -41,6 +42,11 @@ struct RegisteredHook {
 
 static std::unordered_map<uint64_t, RegisteredHook> g_hooks;
 static int g_mock_native_calls = 0;
+static bool g_mock_zalloc_fail = false;
+static int g_mock_zalloc_calls = 0;
+static std::vector<void *> g_mock_allocs;
+
+static constexpr uint64_t MOCK_ZALLOC_ADDR = 0xfeedface00001234ull;
 
 extern "C" {
 void runtime_zlib_native_load(uint64_t image_base);
@@ -57,6 +63,18 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) { g_hooks[address].excl
 void bbcpu_note_native_call(void) { ++g_mock_native_calls; }
 void bbcpu_note_native_call_cpu(BbCpu *cpu) { (void)cpu; ++g_mock_native_calls; }
 BbGuestRegs *bbcpu_rc_regs(BbCpu *cpu) { return &cpu->regs; }
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    assert(fn == MOCK_ZALLOC_ADDR && count == 3);
+    ++g_mock_zalloc_calls;
+    if (g_mock_zalloc_fail) return 0;
+    void *p = std::calloc(static_cast<size_t>(args[1]), static_cast<size_t>(args[2]));
+    if (p) g_mock_allocs.push_back(p);
+    return reinterpret_cast<uint64_t>(p);
+}
+uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
+    (void)cpu;
+    return bbcpu_call_abi(fn, count, args);
+}
 }
 
 namespace {
@@ -69,6 +87,9 @@ constexpr uint64_t OFF_INFLATE_TABLE = 0x2069820u;
 constexpr size_t SZ_INFLATE_TABLE = 1454u;
 constexpr uint64_t OFF_CRC32 = 0x261e670u;
 constexpr size_t SZ_CRC32 = 736u;
+constexpr uint64_t OFF_INFLATE = 0x2067ac0u;
+constexpr size_t SZ_INFLATE = 7282u;
+constexpr uint64_t OFF_LENFIX = 0x47373f0u;
 constexpr uint64_t OFF_LBASE = 0x4737a6eu;
 constexpr uint64_t OFF_LEXT = 0x4737aaeu;
 constexpr uint64_t OFF_DBASE = 0x4737cf0u;
@@ -79,6 +100,7 @@ using AdlerFn = uint64_t (*)(uint64_t, const uint8_t *, uint32_t);
 using InflateFastFn = void (*)(void *, uint32_t);
 using InflateTableFn = int32_t (*)(int32_t, const uint16_t *, uint32_t, uint8_t **, uint32_t *, uint16_t *);
 using Crc32Fn = uint32_t (*)(uint32_t, const uint8_t *, uint32_t);
+using InflateFn = int32_t (*)(void *, int32_t);
 
 uint64_t ref_adler32(uint64_t adler, const uint8_t *buf, uint32_t len) {
     uint64_t s1 = adler & 0xffffu;
@@ -538,6 +560,8 @@ void test_live_eboot_hashes() {
     f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE_TABLE), SZ_INFLATE_TABLE);
     f.seekg(static_cast<std::streamoff>(seg_off + (OFF_CRC32 - seg_vaddr)));
     f.read(reinterpret_cast<char *>(image.data() + OFF_CRC32), SZ_CRC32);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_INFLATE - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(image.data() + OFF_INFLATE), SZ_INFLATE);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -547,10 +571,10 @@ void test_live_eboot_hashes() {
     runtime_zlib_native_load(base);
     assert(g_hooks.empty());
 
-    // Default enabled check: unsetenv installs all four.
+    // Default enabled check: unsetenv installs all five.
     unsetenv("BB_NATIVE_ZLIB");
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 4);
+    assert(g_hooks.size() == 5);
     assert(g_hooks[base + OFF_ADLER32].native_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].rc_fn != nullptr);
     assert(g_hooks[base + OFF_ADLER32].excl_size == SZ_ADLER32);
@@ -563,34 +587,45 @@ void test_live_eboot_hashes() {
     assert(g_hooks[base + OFF_CRC32].native_fn != nullptr);
     assert(g_hooks[base + OFF_CRC32].rc_fn != nullptr);
     assert(g_hooks[base + OFF_CRC32].excl_size == SZ_CRC32);
+    assert(g_hooks[base + OFF_INFLATE].native_fn != nullptr);
+    assert(g_hooks[base + OFF_INFLATE].rc_fn != nullptr);
+    assert(g_hooks[base + OFF_INFLATE].excl_size == SZ_INFLATE);
 
     // Hash mismatch check: flipping 1 byte skips that function only.
     g_hooks.clear();
     image[OFF_ADLER32 + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 3);
+    assert(g_hooks.size() == 4);
     assert(g_hooks.count(base + OFF_ADLER32) == 0);
     assert(g_hooks.count(base + OFF_INFLATE_FAST) == 1);
     assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 1);
     assert(g_hooks.count(base + OFF_CRC32) == 1);
+    assert(g_hooks.count(base + OFF_INFLATE) == 1);
     image[OFF_ADLER32 + 5] ^= 0xffu;
 
     g_hooks.clear();
     image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 3);
+    assert(g_hooks.size() == 4);
     assert(g_hooks.count(base + OFF_INFLATE_TABLE) == 0);
     image[OFF_INFLATE_TABLE + 5] ^= 0xffu;
 
     g_hooks.clear();
     image[OFF_CRC32 + 5] ^= 0xffu;
     runtime_zlib_native_load(base);
-    assert(g_hooks.size() == 3);
+    assert(g_hooks.size() == 4);
     assert(g_hooks.count(base + OFF_CRC32) == 0);
     image[OFF_CRC32 + 5] ^= 0xffu;
 
+    g_hooks.clear();
+    image[OFF_INFLATE + 5] ^= 0xffu;
+    runtime_zlib_native_load(base);
+    assert(g_hooks.size() == 4);
+    assert(g_hooks.count(base + OFF_INFLATE) == 0);
+    image[OFF_INFLATE + 5] ^= 0xffu;
+
     runtime_zlib_native_set_test_base(0);
-    std::printf("PASS live eboot.elf FNV-1a check (%s, 4/4 kernels)\n", found);
+    std::printf("PASS live eboot.elf FNV-1a check (%s, 5/5 kernels)\n", found);
 }
 
 void test_adler32(AdlerFn abi_fn, BbNativeRc rc_fn) {
@@ -1027,27 +1062,382 @@ void test_crc32(Crc32Fn abi_fn, BbNativeRc rc_fn) {
     std::puts("PASS crc32 (0x261e670: IEEE 0xedb88320, NULL->0, unaligned 0..15 x 0..130, chained)");
 }
 
+// Guest zlib 1.2.3 structs matching 0x2067ac0 offsets.
+struct GuestZStream {
+    uint8_t *next_in;   // 0x00
+    uint32_t avail_in;  // 0x08
+    uint32_t pad0c;
+    uint64_t total_in;  // 0x10
+    uint8_t *next_out;  // 0x18
+    uint32_t avail_out; // 0x20
+    uint32_t pad24;
+    uint64_t total_out; // 0x28
+    const char *msg;    // 0x30
+    uint8_t *state;     // 0x38
+    uint64_t zalloc;    // 0x40
+    uint64_t zfree;     // 0x48
+    uint64_t opaque;    // 0x50
+    int32_t data_type;  // 0x58
+    int32_t pad5c;
+    uint64_t adler;     // 0x60
+};
+static_assert(offsetof(GuestZStream, zalloc) == 0x40);
+static_assert(offsetof(GuestZStream, opaque) == 0x50);
+static_assert(offsetof(GuestZStream, data_type) == 0x58);
+static_assert(offsetof(GuestZStream, adler) == 0x60);
+
+struct GuestGzHeader {
+    int32_t text;        // 0x00
+    int32_t pad04;
+    uint64_t time;       // 0x08
+    int32_t xflags;      // 0x10
+    int32_t os;          // 0x14
+    uint8_t *extra;      // 0x18
+    uint32_t extra_len;  // 0x20
+    uint32_t extra_max;  // 0x24
+    uint8_t *name;       // 0x28
+    uint32_t name_max;   // 0x30
+    uint32_t pad34;
+    uint8_t *comment;    // 0x38
+    uint32_t comm_max;   // 0x40
+    int32_t hcrc;        // 0x44
+    int32_t done;        // 0x48
+};
+static_assert(offsetof(GuestGzHeader, extra) == 0x18);
+static_assert(offsetof(GuestGzHeader, name) == 0x28);
+static_assert(offsetof(GuestGzHeader, comment) == 0x38);
+static_assert(offsetof(GuestGzHeader, done) == 0x48);
+
+struct GuestInflateState {
+    int32_t mode;          // 0x00
+    int32_t last;          // 0x04
+    int32_t wrap;          // 0x08
+    int32_t havedict;      // 0x0c
+    int32_t flags;         // 0x10
+    uint32_t dmax;         // 0x14
+    uint64_t check;        // 0x18
+    uint64_t total;        // 0x20
+    GuestGzHeader *head;   // 0x28
+    uint32_t wbits;        // 0x30
+    uint32_t wsize;        // 0x34
+    uint32_t whave;        // 0x38
+    uint32_t wnext;        // 0x3c
+    uint8_t *window;       // 0x40
+    uint64_t hold;         // 0x48
+    uint32_t bits;         // 0x50
+    uint32_t length;       // 0x54
+    uint32_t offset;       // 0x58
+    uint32_t extra;        // 0x5c
+    uint8_t *lencode;      // 0x60
+    uint8_t *distcode;     // 0x68
+    uint32_t lenbits;      // 0x70
+    uint32_t distbits;     // 0x74
+    uint32_t ncode;        // 0x78
+    uint32_t nlen;         // 0x7c
+    uint32_t ndist;        // 0x80
+    uint32_t have;         // 0x84
+    uint8_t *next;         // 0x88
+    uint16_t lens[320];    // 0x90
+    uint16_t work[288];    // 0x310
+    uint8_t codes[1444 * 4]; // 0x550
+};
+static_assert(offsetof(GuestInflateState, head) == 0x28);
+static_assert(offsetof(GuestInflateState, wbits) == 0x30);
+static_assert(offsetof(GuestInflateState, lencode) == 0x60);
+static_assert(offsetof(GuestInflateState, lens) == 0x90);
+static_assert(offsetof(GuestInflateState, work) == 0x310);
+static_assert(offsetof(GuestInflateState, codes) == 0x550);
+
+static std::vector<uint8_t> zlib_deflate_bytes(const std::vector<uint8_t> &plain, int level,
+                                               int windowBits, int strategy,
+                                               gz_header *gz = nullptr,
+                                               const std::vector<uint8_t> *dict = nullptr) {
+    z_stream zs{};
+    int rc = deflateInit2(&zs, level, Z_DEFLATED, windowBits, 8, strategy);
+    assert(rc == Z_OK);
+    if (gz) assert(deflateSetHeader(&zs, gz) == Z_OK);
+    if (dict) assert(deflateSetDictionary(&zs, dict->data(), static_cast<uInt>(dict->size())) == Z_OK);
+    std::vector<uint8_t> out(plain.size() * 2 + 256);
+    zs.next_in = const_cast<Bytef *>(plain.data());
+    zs.avail_in = static_cast<uInt>(plain.size());
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    rc = deflate(&zs, Z_FINISH);
+    assert(rc == Z_STREAM_END);
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+static void clear_mock_allocs() {
+    for (void *p : g_mock_allocs) std::free(p);
+    g_mock_allocs.clear();
+}
+
+void test_inflate(InflateFn abi_fn, BbNativeRc rc_fn) {
+    // Load real lenfix/distfix/lbase/lext/dbase/dext tables from eboot.elf.
+    std::vector<const char *> paths;
+    if (const char *env = std::getenv("BB_EBOOT_ELF")) paths.push_back(env);
+    paths.push_back("bloodborne-ios/runtime/recomp/out/eboot.elf");
+    paths.push_back("../bloodborne-ios/runtime/recomp/out/eboot.elf");
+    paths.push_back("runtime/recomp/out/eboot.elf");
+    const char *found = nullptr;
+    for (const char *p : paths) {
+        std::ifstream f(p, std::ios::binary);
+        if (f.good()) { found = p; break; }
+    }
+    assert(found != nullptr);
+    std::ifstream f(found, std::ios::binary);
+    uint8_t eh[64]{};
+    f.read(reinterpret_cast<char *>(eh), 64);
+    uint64_t phoff = 0, seg_off = 0, seg_vaddr = 0;
+    uint16_t phentsize = 0, phnum = 0;
+    std::memcpy(&phoff, &eh[32], 8);
+    std::memcpy(&phentsize, &eh[54], 2);
+    std::memcpy(&phnum, &eh[56], 2);
+    for (uint16_t i = 0; i < phnum; ++i) {
+        std::vector<uint8_t> ph(phentsize);
+        f.seekg(static_cast<std::streamoff>(phoff + i * phentsize));
+        f.read(reinterpret_cast<char *>(ph.data()), phentsize);
+        uint32_t pt = 0;
+        std::memcpy(&pt, &ph[0], 4);
+        if (pt == 1) {
+            std::memcpy(&seg_off, &ph[8], 8);
+            std::memcpy(&seg_vaddr, &ph[16], 8);
+            break;
+        }
+    }
+    // Load the rodata block covering lenfix/distfix/lbase/lext/dbase/dext.
+    std::vector<uint8_t> fake_img(OFF_DEXT + 64, 0);
+    f.seekg(static_cast<std::streamoff>(seg_off + (OFF_LENFIX - seg_vaddr)));
+    f.read(reinterpret_cast<char *>(fake_img.data() + OFF_LENFIX), (OFF_DEXT + 64) - OFF_LENFIX);
+    runtime_zlib_native_set_test_base(reinterpret_cast<uint64_t>(fake_img.data()));
+
+    auto call_rc = [&](GuestZStream *strm, int32_t flush) -> int32_t {
+        uint64_t stk[2] = {0x2067ac000011ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(strm);
+        cpu.regs.r[6] = static_cast<uint64_t>(static_cast<uint32_t>(flush));
+        rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x2067ac000011ull);
+        return static_cast<int32_t>(cpu.regs.r[0]);
+    };
+
+    auto run_stream = [&](const std::vector<uint8_t> &comp, int wrap, uint32_t wbits,
+                          size_t in_chunk, size_t out_chunk, bool use_rc, int flush_mode,
+                          GuestGzHeader *head, const std::vector<uint8_t> *dict,
+                          const std::vector<uint8_t> &expected) {
+        GuestInflateState st{};
+        st.mode = 0; // HEAD
+        st.wrap = wrap;
+        st.wbits = wbits;
+        st.dmax = 32768u;
+        st.head = head;
+        GuestZStream zs{};
+        zs.state = reinterpret_cast<uint8_t *>(&st);
+        zs.zalloc = MOCK_ZALLOC_ADDR;
+        std::vector<uint8_t> out(expected.size() + 128, 0xcc);
+        size_t ipos = 0, opos = 0;
+        int rc = Z_OK;
+        for (int iter = 0; iter < 500000; ++iter) {
+            const size_t ich = std::min(in_chunk, comp.size() - ipos);
+            const size_t och = std::min(out_chunk, out.size() - opos);
+            zs.next_in = const_cast<uint8_t *>(comp.data() + ipos);
+            zs.avail_in = static_cast<uint32_t>(ich);
+            zs.next_out = out.data() + opos;
+            zs.avail_out = static_cast<uint32_t>(och);
+            rc = use_rc ? call_rc(&zs, flush_mode) : abi_fn(&zs, flush_mode);
+            ipos = static_cast<size_t>(zs.next_in - comp.data());
+            opos = static_cast<size_t>(zs.next_out - out.data());
+            if (rc == Z_NEED_DICT && dict) {
+                assert(st.window == nullptr);
+                st.window = static_cast<uint8_t *>(std::calloc(1u << wbits, 1));
+                g_mock_allocs.push_back(st.window);
+                st.wsize = 1u << wbits;
+                st.wnext = 0;
+                st.whave = static_cast<uint32_t>(dict->size());
+                std::memcpy(st.window, dict->data(), dict->size());
+                st.wnext = static_cast<uint32_t>(dict->size() % st.wsize);
+                st.havedict = 1;
+                st.mode = 10; // DICT
+                continue;
+            }
+            if (rc == Z_STREAM_END) break;
+            if (rc == Z_BUF_ERROR && ipos < comp.size()) continue;
+            assert(rc == Z_OK);
+        }
+        assert(rc == Z_STREAM_END);
+        assert(ipos == comp.size());
+        // Stock zlib 1.2.3 returns Z_NEED_DICT before inf_leave updates total_in (6 header+dictid bytes).
+        assert(zs.total_in == (dict ? comp.size() - 6u : comp.size()));
+        assert(zs.total_out == expected.size());
+        assert(std::memcmp(out.data(), expected.data(), expected.size()) == 0);
+        clear_mock_allocs();
+    };
+
+    // Build rich payload mixing compressible runs, repeated windows, and random bytes.
+    std::mt19937 rng(0x2067ac0u);
+    std::vector<uint8_t> plain(40000);
+    for (size_t i = 0; i < plain.size(); ++i) {
+        if (i % 512 < 200) plain[i] = static_cast<uint8_t>('A' + (i % 26));
+        else if (i % 512 < 350) plain[i] = plain[i - 200];
+        else plain[i] = static_cast<uint8_t>(rng() & 0xffu);
+    }
+
+    // 1. Stored, fixed Huffman, dynamic Huffman (zlib wrap=1) — single-shot & streaming.
+    for (auto cfg : {std::pair<int, int>{Z_NO_COMPRESSION, Z_DEFAULT_STRATEGY},
+                     {Z_DEFAULT_COMPRESSION, Z_FIXED},
+                     {Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY},
+                     {Z_BEST_COMPRESSION, Z_DEFAULT_STRATEGY}}) {
+        auto comp = zlib_deflate_bytes(plain, cfg.first, 15, cfg.second);
+        run_stream(comp, 1, 15, comp.size(), plain.size() + 64, false, Z_NO_FLUSH, nullptr, nullptr, plain);
+        run_stream(comp, 1, 15, comp.size(), plain.size() + 64, true, Z_FINISH, nullptr, nullptr, plain);
+        run_stream(comp, 1, 15, 7, 13, true, Z_NO_FLUSH, nullptr, nullptr, plain);
+        run_stream(comp, 1, 15, 1, 1, false, Z_NO_FLUSH, nullptr, nullptr, plain);
+    }
+
+    // 2. Raw deflate (wrap=0) — single-shot & tiny chunks forcing window wrap.
+    {
+        std::vector<uint8_t> small(plain.begin(), plain.begin() + 9000);
+        auto comp = zlib_deflate_bytes(small, Z_DEFAULT_COMPRESSION, -12, Z_DEFAULT_STRATEGY);
+        run_stream(comp, 0, 12, comp.size(), small.size() + 64, true, Z_FINISH, nullptr, nullptr, small);
+        run_stream(comp, 0, 12, 3, 5, false, Z_NO_FLUSH, nullptr, nullptr, small);
+    }
+
+    // 3. Gzip (wrap=2) with full gz_header (EXTRA, NAME, COMMENT, HCRC) + 1-byte header streaming.
+    {
+        uint8_t ex_in[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
+        char name_in[] = "bloodborne_test.bin";
+        char comm_in[] = "zlib inflate differential check";
+        gz_header gzh{};
+        gzh.text = 1;
+        gzh.time = 0x12345678u;
+        gzh.os = 3;
+        gzh.extra = ex_in; gzh.extra_len = sizeof(ex_in);
+        gzh.name = reinterpret_cast<Bytef *>(name_in);
+        gzh.comment = reinterpret_cast<Bytef *>(comm_in);
+        gzh.hcrc = 1;
+        auto comp = zlib_deflate_bytes(plain, Z_DEFAULT_COMPRESSION, 15 + 16, Z_DEFAULT_STRATEGY, &gzh);
+
+        uint8_t ex_out[16]{}, name_out[64]{}, comm_out[64]{};
+        GuestGzHeader gh{};
+        gh.extra = ex_out; gh.extra_max = sizeof(ex_out);
+        gh.name = name_out; gh.name_max = sizeof(name_out);
+        gh.comment = comm_out; gh.comm_max = sizeof(comm_out);
+        run_stream(comp, 2, 15, 1, 29, true, Z_NO_FLUSH, &gh, nullptr, plain);
+        assert(gh.done == 1 && gh.text == 1 && gh.hcrc == 1 && gh.os == 3);
+        assert(gh.time == 0x12345678u && gh.extra_len == sizeof(ex_in));
+        assert(std::memcmp(ex_out, ex_in, sizeof(ex_in)) == 0);
+        assert(std::strcmp(reinterpret_cast<char *>(name_out), name_in) == 0);
+        assert(std::strcmp(reinterpret_cast<char *>(comm_out), comm_in) == 0);
+    }
+
+    // 4. Preset dictionary (Z_NEED_DICT) + dictionary resume.
+    {
+        std::vector<uint8_t> dict(plain.begin(), plain.begin() + 1024);
+        std::vector<uint8_t> body(plain.begin() + 512, plain.begin() + 4096);
+        auto comp = zlib_deflate_bytes(body, Z_DEFAULT_COMPRESSION, 15, Z_DEFAULT_STRATEGY, nullptr, &dict);
+        run_stream(comp, 1, 15, comp.size(), body.size() + 64, true, Z_NO_FLUSH, nullptr, &dict, body);
+    }
+
+    // 5. Z_BLOCK stops at block boundary (data_type & 128).
+    {
+        auto comp = zlib_deflate_bytes(plain, Z_DEFAULT_COMPRESSION, 15, Z_DEFAULT_STRATEGY);
+        GuestInflateState st{}; st.wrap = 1; st.wbits = 15; st.dmax = 32768u;
+        GuestZStream zs{}; zs.state = reinterpret_cast<uint8_t *>(&st); zs.zalloc = MOCK_ZALLOC_ADDR;
+        std::vector<uint8_t> out(plain.size() + 64);
+        zs.next_in = comp.data(); zs.avail_in = static_cast<uint32_t>(comp.size());
+        zs.next_out = out.data(); zs.avail_out = static_cast<uint32_t>(out.size());
+        int rc = abi_fn(&zs, Z_BLOCK);
+        assert(rc == Z_OK && (zs.data_type & 128) != 0);
+        clear_mock_allocs();
+    }
+
+    // 6. Error paths: NULL args, bad header, bad checksum, bad length, OOM window alloc, Z_BUF_ERROR.
+    {
+        assert(abi_fn(nullptr, Z_NO_FLUSH) == Z_STREAM_ERROR);
+        GuestInflateState st{}; st.wrap = 1; st.wbits = 15; st.dmax = 32768u;
+        uint8_t out[64]{};
+        uint8_t bad_hdr[4] = {0x78, 0x00, 0x00, 0x00};
+        GuestZStream zs{}; zs.state = reinterpret_cast<uint8_t *>(&st);
+        zs.next_in = bad_hdr; zs.avail_in = 4; zs.next_out = out; zs.avail_out = sizeof(out);
+        assert(abi_fn(&zs, Z_NO_FLUSH) == Z_DATA_ERROR && zs.msg != nullptr);
+
+        // Bad method
+        st = {}; st.wrap = 1; st.wbits = 15;
+        uint8_t bad_method[4] = {0x79, 0x9b, 0x00, 0x00};
+        zs = {}; zs.state = reinterpret_cast<uint8_t *>(&st);
+        zs.next_in = bad_method; zs.avail_in = 4; zs.next_out = out; zs.avail_out = sizeof(out);
+        assert(abi_fn(&zs, Z_NO_FLUSH) == Z_DATA_ERROR && zs.msg != nullptr);
+
+        // Bad adler32 trailer
+        std::vector<uint8_t> tiny = {'h', 'e', 'l', 'l', 'o'};
+        auto comp = zlib_deflate_bytes(tiny, Z_DEFAULT_COMPRESSION, 15, Z_DEFAULT_STRATEGY);
+        comp.back() ^= 0xffu;
+        st = {}; st.wrap = 1; st.wbits = 15;
+        zs = {}; zs.state = reinterpret_cast<uint8_t *>(&st); zs.zalloc = MOCK_ZALLOC_ADDR;
+        zs.next_in = comp.data(); zs.avail_in = static_cast<uint32_t>(comp.size());
+        zs.next_out = out; zs.avail_out = sizeof(out);
+        assert(abi_fn(&zs, Z_FINISH) == Z_DATA_ERROR && zs.msg != nullptr);
+        clear_mock_allocs();
+
+        // Bad gzip length trailer
+        auto gcomp = zlib_deflate_bytes(tiny, Z_DEFAULT_COMPRESSION, 15 + 16, Z_DEFAULT_STRATEGY);
+        gcomp.back() ^= 0x01u;
+        st = {}; st.wrap = 2; st.wbits = 15;
+        zs = {}; zs.state = reinterpret_cast<uint8_t *>(&st); zs.zalloc = MOCK_ZALLOC_ADDR;
+        zs.next_in = gcomp.data(); zs.avail_in = static_cast<uint32_t>(gcomp.size());
+        zs.next_out = out; zs.avail_out = sizeof(out);
+        assert(abi_fn(&zs, Z_FINISH) == Z_DATA_ERROR && zs.msg != nullptr);
+        clear_mock_allocs();
+
+        // OOM from zalloc -> Z_MEM_ERROR
+        auto comp2 = zlib_deflate_bytes(plain, Z_DEFAULT_COMPRESSION, 15, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> out2(1024);
+        st = {}; st.wrap = 1; st.wbits = 15;
+        zs = {}; zs.state = reinterpret_cast<uint8_t *>(&st); zs.zalloc = MOCK_ZALLOC_ADDR;
+        zs.next_in = comp2.data(); zs.avail_in = static_cast<uint32_t>(comp2.size());
+        zs.next_out = out2.data(); zs.avail_out = static_cast<uint32_t>(out2.size());
+        g_mock_zalloc_fail = true;
+        assert(call_rc(&zs, Z_NO_FLUSH) == Z_MEM_ERROR && st.mode == 28);
+        g_mock_zalloc_fail = false;
+
+        // Z_BUF_ERROR when no input/output progress
+        st = {}; st.wrap = 1; st.wbits = 15;
+        zs = {}; zs.state = reinterpret_cast<uint8_t *>(&st);
+        zs.next_in = comp2.data(); zs.avail_in = 0; zs.next_out = out2.data(); zs.avail_out = 16;
+        assert(abi_fn(&zs, Z_NO_FLUSH) == Z_BUF_ERROR);
+    }
+
+    runtime_zlib_native_set_test_base(0);
+    std::printf("PASS inflate (0x2067ac0: stored/fixed/dyn/raw/gzip/dict/Z_BLOCK/streaming/errors, zalloc=%d)\n",
+                g_mock_zalloc_calls);
+}
+
 } // namespace
 
 int main() {
     test_live_eboot_hashes();
 
-    const void *native_fns[4]{};
-    BbNativeRc rc_fns[4]{};
-    uint64_t offsets[4]{};
-    size_t sizes[4]{};
+    const void *native_fns[5]{};
+    BbNativeRc rc_fns[5]{};
+    uint64_t offsets[5]{};
+    size_t sizes[5]{};
     int count = 0;
-    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 4, &count);
-    assert(count == 4);
+    runtime_zlib_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 5, &count);
+    assert(count == 5);
     assert(offsets[0] == OFF_ADLER32 && sizes[0] == SZ_ADLER32);
     assert(offsets[1] == OFF_INFLATE_FAST && sizes[1] == SZ_INFLATE_FAST);
     assert(offsets[2] == OFF_INFLATE_TABLE && sizes[2] == SZ_INFLATE_TABLE);
     assert(offsets[3] == OFF_CRC32 && sizes[3] == SZ_CRC32);
+    assert(offsets[4] == OFF_INFLATE && sizes[4] == SZ_INFLATE);
 
     test_adler32(reinterpret_cast<AdlerFn>(const_cast<void *>(native_fns[0])), rc_fns[0]);
     test_inflate_fast(reinterpret_cast<InflateFastFn>(const_cast<void *>(native_fns[1])), rc_fns[1]);
     test_inflate_table(reinterpret_cast<InflateTableFn>(const_cast<void *>(native_fns[2])), rc_fns[2]);
     test_crc32(reinterpret_cast<Crc32Fn>(const_cast<void *>(native_fns[3])), rc_fns[3]);
+    test_inflate(reinterpret_cast<InflateFn>(const_cast<void *>(native_fns[4])), rc_fns[4]);
     runtime_zlib_native_report();
     return 0;
 }

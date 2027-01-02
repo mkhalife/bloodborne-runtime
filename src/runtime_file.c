@@ -684,9 +684,25 @@ static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int
     }
     return n;
 }
+static void advise_readahead(int h,int64_t offset,uint64_t size) {
+    if (size<(256u*1024u) || offset<0) return;
+    const uint64_t ahead=size<(4u*1024u*1024u) ? size : (4u*1024u*1024u);
+#if defined(__APPLE__) && defined(F_RDADVISE)
+    struct radvisory ra={.ra_offset=(off_t)offset,.ra_count=(int)ahead};
+    (void)fcntl(h,F_RDADVISE,&ra);
+#elif defined(POSIX_FADV_WILLNEED)
+    (void)posix_fadvise(h,(off_t)offset,(off_t)ahead,POSIX_FADV_WILLNEED);
+#else
+    (void)h; (void)ahead;
+#endif
+}
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
+    if (size>=(256u*1024u)) {
+        const off_t cur=lseek(h,0,SEEK_CUR);
+        if (cur>=0) advise_readahead(h,(int64_t)cur,size);
+    }
     runtime_memory_note_write((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
     ssize_t n=read_retrying(h,buffer,size,0,0);
@@ -698,6 +714,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     int h=host_fd(fd);
     if (h<0) return -EBADF;
+    advise_readahead(h,offset,size);
     runtime_memory_note_write((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
     ssize_t n=read_retrying(h,buffer,size,offset,1);
