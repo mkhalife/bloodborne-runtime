@@ -35,6 +35,11 @@ cd "$(dirname "$0")/../.."
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 gen=${BB_RECOMP_GEN:-recomp/out/recomp/gen} # BB_RECOMP_GEN: another generated tree
 ios_deps=${BB_IOS_DEPS:-deps/ios-arm64}
+ios_cpu="${BB_IOS_CPU:-apple-a15}"
+cpu_cflags=()
+if [[ $ios_cpu != none ]]; then
+    cpu_cflags+=(-mcpu="$ios_cpu")
+fi
 out=out/ios/recomp
 pgo_cflags=()
 pgo_ldflags=()
@@ -50,7 +55,7 @@ fi
 mkdir -p "$out/$gen" # objects at $out/<source path>.o
 if [[ -n $pgo_data ]]; then
     pgo_sha=$(shasum -a 256 "$pgo_data" | awk '{print $1}')
-    stamp="use|sha=$pgo_sha|deps=$ios_deps"
+    stamp="use|sha=$pgo_sha|deps=$ios_deps|cpu=$ios_cpu"
     if [[ ! -f $out/.pgo_stamp || $(cat "$out/.pgo_stamp") != "$stamp" ]]; then
         rm -f "$out/$gen"/recomp*.c.o
         printf '%s\n' "$stamp" > "$out/.pgo_stamp"
@@ -66,7 +71,7 @@ for f in "$gen"/recomp*.c; do
 done
 echo "${#changed[@]} files to compile"
 if (( ${#changed[@]} > 0 )); then
-    printf '%s\n' "${changed[@]}" | xargs -P "$(sysctl -n hw.ncpu)" -I{} "${clang[@]}" -march=armv8.4-a -O2 -std=gnu11 \
+    printf '%s\n' "${changed[@]}" | xargs -P "$(sysctl -n hw.ncpu)" -I{} "${clang[@]}" -march=armv8.4-a "${cpu_cflags[@]+"${cpu_cflags[@]}"}" -O2 -std=gnu11 \
         -w -ffp-contract=off -fno-strict-aliasing -fno-stack-protector -fvisibility=hidden "${pgo_cflags[@]+"${pgo_cflags[@]}"}" \
         -I"$ios_deps/include" -Ibbcpu/src -c {} -o "$out/{}.o" || true
     for f in "${changed[@]}"; do [[ -e $out/$f.o && $out/$f.o -nt $f ]] || { echo "failed: $f"; exit 1; }; done

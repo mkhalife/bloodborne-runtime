@@ -89,10 +89,25 @@ static uint64_t grown_slots[8];
 static uint8_t allocated_entry[64];
 static int growth_calls, allocation_calls;
 static BbCpu *bridge_cpu;
+static int listener_calls;
+static uint32_t last_listener_elem_id;
+static uintptr_t mock_listener_fn_addr = 0xdeadf00d12340000ull;
 
 extern "C" {
 uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
     assert(cpu == bridge_cpu);
+    if (fn == mock_listener_fn_addr) {
+        assert(count == 4);
+        ++listener_calls;
+        last_listener_elem_id = static_cast<uint32_t>(args[2]);
+        float lv[4];
+        std::memcpy(lv, reinterpret_cast<const void *>(args[3]), sizeof(lv));
+        lv[0] += 10.0f;
+        lv[1] -= 5.0f;
+        lv[2] += 2.5f;
+        std::memcpy(reinterpret_cast<void *>(args[3]), lv, sizeof(lv));
+        return 0;
+    }
     if (fn == test_base + 0xa437b0) {
         assert(count == 2);
         ++growth_calls;
@@ -106,6 +121,9 @@ uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t 
     assert(fn == test_base + 0x25cca00 && count == 3 && args[1] == 30 && args[2] == 28);
     ++allocation_calls;
     return (uintptr_t)allocated_entry;
+}
+uint64_t bbcpu_call_abi(uintptr_t fn, int count, const uint64_t *args) {
+    return bbcpu_call_abi_cpu(bridge_cpu, fn, count, args);
 }
 void runtime_havok_native_load(uint64_t image_base);
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
@@ -205,6 +223,21 @@ enum : uint64_t {
 
     OFF_POSE_RESET_TO_POSE = 0x06c49b0u,
     SIZE_POSE_RESET_TO_POSE = 0x059u,
+
+    OFF_AXIS_SWEEP_PREFILTER = 0x2a37760u,
+    SIZE_AXIS_SWEEP_PREFILTER = 0x1beu,
+
+    OFF_VEC_ROT_INV_DIR = 0x043c300u,
+    SIZE_VEC_ROT_INV_DIR = 0x063u,
+
+    OFF_POSE_CALC_MODEL = 0x06c4aa0u,
+    SIZE_POSE_CALC_MODEL = 0x1ecu,
+
+    OFF_POSE_ACCESS_MODEL = 0x06c5570u,
+    SIZE_POSE_ACCESS_MODEL = 0x3a7u,
+
+    OFF_NARROWPHASE_LOOP = 0x11c92e0u,
+    SIZE_NARROWPHASE_LOOP = 0x31bu,
 
     MONITOR_TLS_OFFSET_SLOT = 0x53e4100u,
     STR_SOLVE_STRETCH_BEGIN = 0x47af18cu,
@@ -703,7 +736,9 @@ void test_eboot_hashes(const char *path) {
         OFF_SOLVE_STRETCH_LINKS, OFF_MEM_CLEAR16, OFF_STRING_MAP_GET,
         OFF_AABB_U16_MID, OFF_AABB_S16_MINMAX, OFF_AXIS_SWEEP_SELF,
         OFF_AXIS_SWEEP_TWO, OFF_POINTER_MAP_FIND, OFF_QUAT_SET_AXIS_ANGLE,
-        OFF_POSE_RESET_TO_POSE, 0x746d20, 0x95d800, 0xa433a0,
+        OFF_POSE_RESET_TO_POSE, OFF_AXIS_SWEEP_PREFILTER, OFF_VEC_ROT_INV_DIR,
+        OFF_POSE_CALC_MODEL, OFF_POSE_ACCESS_MODEL, OFF_NARROWPHASE_LOOP,
+        0x746d20, 0x95d800, 0xa433a0,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -734,6 +769,11 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks[base + OFF_POINTER_MAP_FIND].excl_size == SIZE_POINTER_MAP_FIND);
     assert(g_hooks[base + OFF_QUAT_SET_AXIS_ANGLE].excl_size == SIZE_QUAT_SET_AXIS_ANGLE);
     assert(g_hooks[base + OFF_POSE_RESET_TO_POSE].excl_size == SIZE_POSE_RESET_TO_POSE);
+    assert(g_hooks[base + OFF_AXIS_SWEEP_PREFILTER].excl_size == SIZE_AXIS_SWEEP_PREFILTER);
+    assert(g_hooks[base + OFF_VEC_ROT_INV_DIR].excl_size == SIZE_VEC_ROT_INV_DIR);
+    assert(g_hooks[base + OFF_POSE_CALC_MODEL].excl_size == SIZE_POSE_CALC_MODEL);
+    assert(g_hooks[base + OFF_POSE_ACCESS_MODEL].excl_size == SIZE_POSE_ACCESS_MODEL);
+    assert(g_hooks[base + OFF_NARROWPHASE_LOOP].excl_size == SIZE_NARROWPHASE_LOOP);
 
     assert(g_hooks.at(base + 0x746d20).excl_size == 0x67b);
     assert(g_hooks.at(base + 0x95d800).excl_size == 0x56f);
@@ -771,7 +811,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (28/28 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (33/33 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -2165,13 +2205,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[28] = {};
-        BbNativeRc rc_fns[28] = {};
-        uint64_t offsets[28] = {};
-        size_t sizes[28] = {};
+        const void *native_fns[33] = {};
+        BbNativeRc rc_fns[33] = {};
+        uint64_t offsets[33] = {};
+        size_t sizes[33] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 28, &count);
-        assert(count == 28);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 33, &count);
+        assert(count == 33);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -2752,6 +2792,613 @@ int main() {
             }
         }
         std::printf("  PASS hkaPose::resetToPose (0x06c49b0: nb=0/1/7/64, boneFlags=2, state=0x0100)\n");
+    }
+
+    // Test 0x2a37760: hk1AxisSweep quantized-AABB pre-filter
+    {
+        auto hook = g_hooks.at(OFF_AXIS_SWEEP_PREFILTER);
+        using Fn = uint64_t (*)(const void *, const void *, const void *, const void *, void *, int32_t);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+        auto make_box = [](uint16_t lx, uint16_t ly, uint16_t lz, uint16_t lk,
+                           uint16_t hx, uint16_t hy, uint16_t hz, uint16_t hk) {
+            std::array<uint16_t, 8> b = {lx, ly, lz, lk, hx, hy, hz, hk};
+            return b;
+        };
+        auto pack_key = [](const std::array<uint16_t, 8> &b) -> uint32_t {
+            return static_cast<uint32_t>(b[3]) | (static_cast<uint32_t>(b[7]) << 16);
+        };
+        auto ref_prefilter = [&](const std::vector<std::array<uint16_t, 8>> &la,
+                                 const std::vector<std::array<uint16_t, 8>> &lb,
+                                 const std::array<uint16_t, 8> &ba,
+                                 const std::array<uint16_t, 8> &bb,
+                                 bool same_ptr,
+                                 std::vector<std::pair<uint32_t, uint32_t>> &out) {
+            out.clear();
+            if (same_ptr) {
+                for (size_t i = 1; i + 2 < la.size(); ++i) {
+                    for (size_t j = i + 1; j + 2 < la.size(); ++j) {
+                        const auto &a = la[i], &b = la[j];
+                        if (b[0] > a[4]) break;
+                        if (a[4] >= b[0] && b[4] >= a[0] &&
+                            a[5] >= b[1] && b[5] >= a[1] &&
+                            a[6] >= b[2] && b[6] >= a[2]) {
+                            out.emplace_back(pack_key(a), pack_key(b));
+                        }
+                    }
+                }
+                return;
+            }
+            uint16_t lo[3], hi[3];
+            for (int k = 0; k < 3; ++k) {
+                int16_t sa = static_cast<int16_t>(ba[k]), sb = static_cast<int16_t>(bb[k]);
+                int16_t sA = static_cast<int16_t>(ba[k + 4]), sB = static_cast<int16_t>(bb[k + 4]);
+                lo[k] = static_cast<uint16_t>(std::max(sa, sb));
+                hi[k] = static_cast<uint16_t>(std::min(sA, sB));
+            }
+            std::vector<std::array<uint16_t, 8>> fa, fb;
+            for (size_t i = 1; i + 2 < la.size(); ++i) {
+                const auto &e = la[i];
+                if (e[4] < lb[1][0]) continue;
+                if (e[0] > hi[0]) break;
+                if (e[5] >= lo[1] && e[6] >= lo[2] && hi[1] >= e[1] && hi[2] >= e[2]) {
+                    fa.push_back(e);
+                }
+            }
+            for (size_t i = 1; i + 2 < lb.size(); ++i) {
+                const auto &e = lb[i];
+                if (e[4] < lo[0]) continue;
+                if (e[0] > hi[0]) break;
+                if (e[5] >= lo[1] && e[6] >= lo[2] && hi[1] >= e[1] && hi[2] >= e[2]) {
+                    fb.push_back(e);
+                }
+            }
+            size_t ia = 0, ib = 0;
+            while (ia < fa.size() && ib < fb.size()) {
+                if (fb[ib][0] >= fa[ia][0]) {
+                    for (size_t j = ib; j < fb.size() && fb[j][0] <= fa[ia][4]; ++j) {
+                        const auto &a = fa[ia], &b = fb[j];
+                        if (a[5] >= b[1] && b[5] >= a[1] && a[6] >= b[2] && b[6] >= a[2]) {
+                            out.emplace_back(pack_key(a), pack_key(b));
+                        }
+                    }
+                    ++ia;
+                } else {
+                    for (size_t j = ia; j < fa.size() && fa[j][0] <= fb[ib][4]; ++j) {
+                        const auto &a = fa[j], &b = fb[ib];
+                        if (a[5] >= b[1] && b[5] >= a[1] && a[6] >= b[2] && b[6] >= a[2]) {
+                            out.emplace_back(pack_key(a), pack_key(b));
+                        }
+                    }
+                    ++ib;
+                }
+            }
+        };
+        auto call_rc6 = [&](const void *la, const void *lb, const void *ba, const void *bb,
+                            void *pairs, int32_t maxp) -> uint64_t {
+            uint64_t stk[2] = {0x2a3776001234ull, 0};
+            BbCpu cpu{};
+            cpu.regs.r[0] = 0xdeadbeefdeadbeefull;
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(la);
+            cpu.regs.r[6] = reinterpret_cast<uint64_t>(lb);
+            cpu.regs.r[2] = reinterpret_cast<uint64_t>(ba);
+            cpu.regs.r[1] = reinterpret_cast<uint64_t>(bb);
+            cpu.regs.r[8] = reinterpret_cast<uint64_t>(pairs);
+            cpu.regs.r[9] = static_cast<uint64_t>(static_cast<uint32_t>(maxp));
+            hook.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x2a3776001234ull);
+            return cpu.regs.r[0];
+        };
+
+        auto make_list = [&](const std::vector<std::array<uint16_t, 8>> &items) {
+            std::vector<std::array<uint16_t, 8>> lst;
+            std::array<uint16_t, 8> hdr{};
+            uint32_t cnt = static_cast<uint32_t>(items.size());
+            std::memcpy(&hdr[0], &cnt, 4);
+            lst.push_back(hdr);
+            for (const auto &it : items) lst.push_back(it);
+            lst.push_back(make_box(0xffffu, 0, 0, 0, 0xffffu, 0, 0, 0));
+            lst.push_back(make_box(0xffffu, 0, 0, 0, 0xffffu, 0, 0, 0));
+            return lst;
+        };
+
+        std::mt19937 rng(0x2a37760u);
+        for (int trial = 0; trial < 20; ++trial) {
+            std::vector<std::array<uint16_t, 8>> items_a, items_b;
+            const int na = (trial == 0) ? 75 : (trial == 1 ? 0 : (1 + static_cast<int>(rng() % 20)));
+            const int nb = (trial == 0) ? 75 : (trial == 2 ? 0 : (1 + static_cast<int>(rng() % 20)));
+            for (int i = 0; i < na; ++i) {
+                uint16_t lx = static_cast<uint16_t>(rng() % 200);
+                uint16_t ly = static_cast<uint16_t>(rng() % 200);
+                uint16_t lz = static_cast<uint16_t>(rng() % 200);
+                items_a.push_back(make_box(lx, ly, lz, static_cast<uint16_t>(i + 1),
+                                           lx + static_cast<uint16_t>(rng() % 80),
+                                           ly + static_cast<uint16_t>(rng() % 80),
+                                           lz + static_cast<uint16_t>(rng() % 80), 0x10));
+            }
+            for (int i = 0; i < nb; ++i) {
+                uint16_t lx = static_cast<uint16_t>(rng() % 200);
+                uint16_t ly = static_cast<uint16_t>(rng() % 200);
+                uint16_t lz = static_cast<uint16_t>(rng() % 200);
+                items_b.push_back(make_box(lx, ly, lz, static_cast<uint16_t>(i + 100),
+                                           lx + static_cast<uint16_t>(rng() % 80),
+                                           ly + static_cast<uint16_t>(rng() % 80),
+                                           lz + static_cast<uint16_t>(rng() % 80), 0x20));
+            }
+            std::sort(items_a.begin(), items_a.end(), [](const auto &x, const auto &y) { return x[0] < y[0]; });
+            std::sort(items_b.begin(), items_b.end(), [](const auto &x, const auto &y) { return x[0] < y[0]; });
+            auto la = make_list(items_a);
+            auto lb = make_list(items_b);
+            auto ba = (trial == 0) ? make_box(0, 0, 0, 0, 400, 400, 400, 0) : make_box(10, 15, 20, 0, 220, 210, 230, 0);
+            auto bb = (trial == 0) ? make_box(0, 0, 0, 0, 400, 400, 400, 0) : make_box(30, 25, 10, 0, 200, 220, 210, 0);
+            if (trial == 3) { ba = make_box(200, 200, 200, 0, 250, 250, 250, 0); bb = make_box(10, 10, 10, 0, 20, 20, 20, 0); }
+
+            const bool same_ptr = (trial == 4);
+            std::vector<std::pair<uint32_t, uint32_t>> ref;
+            ref_prefilter(la, same_ptr ? la : lb, ba, same_ptr ? ba : bb, same_ptr, ref);
+            const int32_t maxp = static_cast<int32_t>(ref.size() + 16);
+            std::vector<uint32_t> pa(maxp * 2, 0xddddddddu), pr(maxp * 2, 0xddddddddu);
+            const uint64_t ret_nat = fn(la.data(), same_ptr ? la.data() : lb.data(), ba.data(), same_ptr ? ba.data() : bb.data(), pa.data(), maxp);
+            const uint64_t ret_rc = call_rc6(la.data(), same_ptr ? la.data() : lb.data(), ba.data(), same_ptr ? ba.data() : bb.data(), pr.data(), maxp);
+            assert(ret_nat == ref.size());
+            assert(ret_rc == ref.size());
+            assert(std::memcmp(pa.data(), pr.data(), pa.size() * 4) == 0);
+            for (size_t i = 0; i < ref.size(); ++i) {
+                assert(pa[i * 2 + 0] == ref[i].first && pa[i * 2 + 1] == ref[i].second);
+            }
+            if (ref.size() < static_cast<size_t>(maxp)) {
+                assert(pa[ref.size() * 2] == 0xddddddddu);
+            }
+        }
+        std::printf("  PASS hk1AxisSweep pre-filter (0x2a37760: two-list, self, disjoint, empty, heap>64)\n");
+    }
+
+    // Test 0x043c300, 0x06c4aa0, 0x06c5570: hkaPose syncModelSpace cluster
+    {
+        auto ref_dot3 = [](const float a[4], const float b[4]) -> float {
+            return (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + 0.0f);
+        };
+        auto ref_cross = [](const float e1[4], const float e2[4], float out[4]) {
+            float ax = e1[0] * e2[1] - e1[1] * e2[0];
+            float ay = e1[1] * e2[2] - e1[2] * e2[1];
+            float az = e1[2] * e2[0] - e1[0] * e2[2];
+            out[0] = ay; out[1] = az; out[2] = ax; out[3] = 0.0f;
+        };
+        auto ref_rot_inv_dir = [&](const float q[4], const float v[4], float out[4]) {
+            float qw2 = q[3] * q[3] - 0.5f;
+            float d = ref_dot3(q, v);
+            float c[4]; ref_cross(v, q, c);
+            for (int k = 0; k < 4; ++k) {
+                float t = ((qw2 * v[k]) + (d * q[k])) + (c[k] * q[3]);
+                out[k] = t + t;
+            }
+        };
+        auto ref_rot_dir = [&](const float q[4], const float v[4], float out[4]) {
+            float qw2 = q[3] * q[3] - 0.5f;
+            float d = ref_dot3(q, v);
+            float c[4]; ref_cross(q, v, c);
+            for (int k = 0; k < 4; ++k) {
+                float t = ((qw2 * v[k]) + (d * q[k])) + (c[k] * q[3]);
+                out[k] = t + t;
+            }
+        };
+        auto ref_qmul = [&](const float p[4], const float c[4], float out[4]) {
+            float cr[4]; ref_cross(p, c, cr);
+            for (int k = 0; k < 3; ++k) out[k] = ((p[3] * c[k]) + cr[k]) + (c[3] * p[k]);
+            out[3] = (p[3] * c[3]) - ref_dot3(p, c);
+        };
+        auto ref_calc = [&](uint8_t *pose, int32_t bone) -> uint8_t * {
+            uint32_t *bf = *reinterpret_cast<uint32_t **>(pose + 0x28);
+            uint8_t *mp = *reinterpret_cast<uint8_t **>(pose + 0x18);
+            uint8_t *lp = *reinterpret_cast<uint8_t **>(pose + 0x08);
+            uint8_t *sk = *reinterpret_cast<uint8_t **>(pose + 0x00);
+            int16_t *par = *reinterpret_cast<int16_t **>(sk + 0x18);
+            if (!(bf[bone] & 2u)) return mp + bone * 48;
+            int32_t cur = bone;
+            while (true) {
+                int32_t p = par[cur];
+                if (p == -1) {
+                    std::memcpy(mp + cur * 48, lp + cur * 48, 48);
+                    bf[cur] &= ~2u;
+                    break;
+                }
+                bf[cur] |= 8u;
+                cur = p;
+                if (!(bf[cur] & 2u)) break;
+            }
+            for (int32_t d = cur; d < bone; ++d) {
+                int32_t ch = d + 1;
+                if (!(bf[ch] & 8u)) continue;
+                int32_t p = par[ch];
+                float pm[12], cl[12], cm[12];
+                std::memcpy(pm, mp + p * 48, 48);
+                std::memcpy(cl, lp + ch * 48, 48);
+                float rp[4]; ref_rot_dir(pm + 4, cl, rp);
+                for (int k = 0; k < 4; ++k) cm[k] = pm[k] + rp[k];
+                ref_qmul(pm + 4, cl + 4, cm + 4);
+                for (int k = 0; k < 4; ++k) cm[8 + k] = pm[8 + k] * cl[8 + k];
+                std::memcpy(mp + ch * 48, cm, 48);
+                bf[ch] &= ~0xau;
+            }
+            return mp + bone * 48;
+        };
+        auto ref_access = [&](uint8_t *pose, int32_t bone, int32_t mode) -> uint8_t * {
+            uint8_t *sk = *reinterpret_cast<uint8_t **>(pose + 0x00);
+            int32_t nb = *reinterpret_cast<int32_t *>(sk + 0x30);
+            int16_t *par = *reinterpret_cast<int16_t **>(sk + 0x18);
+            uint32_t *bf = *reinterpret_cast<uint32_t **>(pose + 0x28);
+            uint8_t *mp = *reinterpret_cast<uint8_t **>(pose + 0x18);
+            uint8_t *lp = *reinterpret_cast<uint8_t **>(pose + 0x08);
+            if (mode != 0) {
+                bf[bone] |= 4u;
+                if (bone + 1 < nb) {
+                    for (int32_t i = bone + 1; i < nb; ++i) {
+                        int32_t p = par[i];
+                        if (p == -1 || !(bf[p] & 4u)) continue;
+                        if (bf[i] & 1u) {
+                            uint8_t *pm_ptr = (bf[p] & 2u) ? ref_calc(pose, p) : (mp + p * 48);
+                            float pm[12], cm[12], cl[12], inv_p[4], inv_q[4], inv_s[4], rp[4];
+                            std::memcpy(pm, pm_ptr, 48);
+                            std::memcpy(cm, mp + i * 48, 48);
+                            ref_rot_inv_dir(pm + 4, pm, inv_p);
+                            for (int k = 0; k < 4; ++k) inv_p[k] = bits_f32(f32_bits(inv_p[k]) ^ 0x80000000u);
+                            for (int k = 0; k < 3; ++k) inv_q[k] = bits_f32(f32_bits(pm[4 + k]) ^ 0x80000000u);
+                            inv_q[3] = pm[7];
+                            for (int k = 0; k < 3; ++k) inv_s[k] = ref_rcp_nr(pm[8 + k]);
+                            inv_s[3] = 0.0f;
+                            ref_rot_dir(inv_q, cm, rp);
+                            for (int k = 0; k < 4; ++k) cl[k] = inv_p[k] + rp[k];
+                            ref_qmul(inv_q, cm + 4, cl + 4);
+                            for (int k = 0; k < 4; ++k) cl[8 + k] = cm[8 + k] * inv_s[k];
+                            std::memcpy(lp + i * 48, cl, 48);
+                            bf[i] &= ~1u;
+                        }
+                        bf[i] |= 4u;
+                        pose[0x38] = 0;
+                    }
+                    for (int32_t i = bone + 1; i < nb; ++i) {
+                        if (bf[i] & 4u) bf[i] = (bf[i] & ~6u) | 2u;
+                    }
+                }
+            } else {
+                for (int32_t i = bone + 1; i < nb; ++i) {
+                    if (par[i] == bone) {
+                        if (bf[i] & 2u) ref_calc(pose, i);
+                        bf[i] = 1u;
+                        pose[0x39] = 0;
+                    }
+                }
+            }
+            if (bf[bone] & 2u) ref_calc(pose, bone);
+            bf[bone] = 1u;
+            pose[0x39] = 0;
+            return mp + bone * 48;
+        };
+
+        // 0x043c300
+        {
+            auto hook = g_hooks.at(OFF_VEC_ROT_INV_DIR);
+            using Fn = void (*)(void *, const void *, const void *);
+            Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+            alignas(16) const float q[4] = {0.2f, -0.3f, 0.4f, 0.84261498f};
+            alignas(16) const float v[4] = {1.5f, -2.5f, 3.25f, 0.0f};
+            alignas(16) float ref[4]{}, abi[4]{}, rc[4]{};
+            ref_rot_inv_dir(q, v, ref);
+            fn(abi, q, v);
+            call_rc3(hook.rc_fn, reinterpret_cast<uint64_t>(rc),
+                     reinterpret_cast<uint64_t>(q), reinterpret_cast<uint64_t>(v));
+            for (int k = 0; k < 4; ++k) {
+                assert_f32_exact(abi[k], ref[k], "rot_inv_dir_abi", k);
+                assert_f32_exact(rc[k], ref[k], "rot_inv_dir_rc", k);
+            }
+            // Alias test: out == v
+            alignas(16) float av[4] = {v[0], v[1], v[2], v[3]};
+            fn(av, q, av);
+            for (int k = 0; k < 4; ++k) assert_f32_exact(av[k], ref[k], "rot_inv_dir_alias", k);
+        }
+
+        // 0x06c4aa0 and 0x06c5570
+        auto h_calc = g_hooks.at(OFF_POSE_CALC_MODEL);
+        auto h_acc = g_hooks.at(OFF_POSE_ACCESS_MODEL);
+        using CalcFn = void *(*)(void *, int32_t);
+        using AccFn = void *(*)(void *, int32_t, int32_t);
+        CalcFn calc_fn = reinterpret_cast<CalcFn>(const_cast<void *>(h_calc.native_fn));
+        AccFn acc_fn = reinterpret_cast<AccFn>(const_cast<void *>(h_acc.native_fn));
+
+        const int32_t kBones = 6;
+        const int16_t parents[kBones] = {-1, 0, 1, 1, 2, 0};
+        std::mt19937 rng(0x6c5570u);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        auto init_pose = [&](std::vector<uint8_t> &sk, std::vector<float> &lp,
+                             std::vector<float> &mp, std::vector<uint32_t> &bf,
+                             std::vector<uint8_t> &pose, uint32_t init_flags[kBones]) {
+            sk.assign(0x40, 0);
+            uint64_t pp = reinterpret_cast<uint64_t>(parents);
+            std::memcpy(sk.data() + 0x18, &pp, 8);
+            std::memcpy(sk.data() + 0x30, &kBones, 4);
+            lp.resize(kBones * 12);
+            mp.resize(kBones * 12);
+            std::mt19937 local_rng(0x13579u);
+            for (int b = 0; b < kBones; ++b) {
+                for (int k = 0; k < 3; ++k) { lp[b * 12 + k] = dist(local_rng); mp[b * 12 + k] = dist(local_rng); }
+                lp[b * 12 + 3] = 0.0f; mp[b * 12 + 3] = 0.0f;
+                float qx = dist(local_rng) * 0.25f, qy = dist(local_rng) * 0.25f, qz = dist(local_rng) * 0.25f;
+                float qw = std::sqrt(std::max(0.01f, 1.0f - (qx * qx + qy * qy + qz * qz)));
+                lp[b * 12 + 4] = qx; lp[b * 12 + 5] = qy; lp[b * 12 + 6] = qz; lp[b * 12 + 7] = qw;
+                mp[b * 12 + 4] = qx * 0.5f; mp[b * 12 + 5] = qy * 0.5f; mp[b * 12 + 6] = qz * 0.5f;
+                mp[b * 12 + 7] = std::sqrt(std::max(0.01f, 1.0f - (qx * qx + qy * qy + qz * qz) * 0.25f));
+                for (int k = 0; k < 3; ++k) {
+                    lp[b * 12 + 8 + k] = 0.5f + std::fabs(dist(local_rng));
+                    mp[b * 12 + 8 + k] = 0.5f + std::fabs(dist(local_rng));
+                }
+                lp[b * 12 + 11] = 0.0f; mp[b * 12 + 11] = 0.0f;
+            }
+            bf.assign(init_flags, init_flags + kBones);
+            pose.assign(0x40, 0);
+            uint64_t p_sk = reinterpret_cast<uint64_t>(sk.data());
+            uint64_t p_lp = reinterpret_cast<uint64_t>(lp.data());
+            uint64_t p_mp = reinterpret_cast<uint64_t>(mp.data());
+            uint64_t p_bf = reinterpret_cast<uint64_t>(bf.data());
+            std::memcpy(pose.data() + 0x00, &p_sk, 8);
+            std::memcpy(pose.data() + 0x08, &p_lp, 8);
+            std::memcpy(pose.data() + 0x18, &p_mp, 8);
+            std::memcpy(pose.data() + 0x28, &p_bf, 8);
+            pose[0x38] = 1; pose[0x39] = 1;
+        };
+
+        // Test calcModelSpace across bones 0..5
+        uint32_t calc_flags[kBones] = {2, 2, 2, 0, 2, 2};
+        for (int32_t target = 0; target < kBones; ++target) {
+            std::vector<uint8_t> skr, ska, skc, pr, pa, pc;
+            std::vector<float> lpr, lpa, lpc, mpr, mpa, mpc;
+            std::vector<uint32_t> bfr, bfa, bfc;
+            init_pose(skr, lpr, mpr, bfr, pr, calc_flags);
+            init_pose(ska, lpa, mpa, bfa, pa, calc_flags);
+            init_pose(skc, lpc, mpc, bfc, pc, calc_flags);
+            uint8_t *rr = ref_calc(pr.data(), target);
+            void *ra = calc_fn(pa.data(), target);
+            BbCpu cpu{}; uint64_t stk[2] = {0x06c4aa001111ull, 0};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(pc.data());
+            cpu.regs.r[6] = static_cast<uint64_t>(target);
+            h_calc.rc_fn(&cpu);
+            assert(cpu.regs.rip == 0x06c4aa001111ull);
+            assert(reinterpret_cast<uint8_t *>(ra) - pa.data() == 0 ? true : (static_cast<uint8_t *>(ra) - reinterpret_cast<uint8_t *>(mpa.data())) == (rr - reinterpret_cast<uint8_t *>(mpr.data())));
+            assert(reinterpret_cast<uint8_t *>(cpu.regs.r[0]) - reinterpret_cast<uint8_t *>(mpc.data()) == rr - reinterpret_cast<uint8_t *>(mpr.data()));
+            for (size_t k = 0; k < mpr.size(); ++k) {
+                assert_f32_exact(mpa[k], mpr[k], "calc_mp_abi", static_cast<int>(k));
+                assert_f32_exact(mpc[k], mpr[k], "calc_mp_rc", static_cast<int>(k));
+            }
+            assert(bfa == bfr && bfc == bfr);
+        }
+
+        // Test accessBoneModelSpace for mode=0 and mode=1 across bones 0..5
+        uint32_t acc_flags[kBones] = {2, 1, 2, 1, 1, 2};
+        for (int32_t mode : {0, 1}) {
+            for (int32_t target = 0; target < kBones; ++target) {
+                std::vector<uint8_t> skr, ska, skc, pr, pa, pc;
+                std::vector<float> lpr, lpa, lpc, mpr, mpa, mpc;
+                std::vector<uint32_t> bfr, bfa, bfc;
+                init_pose(skr, lpr, mpr, bfr, pr, acc_flags);
+                init_pose(ska, lpa, mpa, bfa, pa, acc_flags);
+                init_pose(skc, lpc, mpc, bfc, pc, acc_flags);
+                uint8_t *rr = ref_access(pr.data(), target, mode);
+                void *ra = acc_fn(pa.data(), target, mode);
+                BbCpu cpu{}; uint64_t stk[2] = {0x06c557002222ull, 0};
+                cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+                cpu.regs.r[7] = reinterpret_cast<uint64_t>(pc.data());
+                cpu.regs.r[6] = static_cast<uint64_t>(target);
+                cpu.regs.r[2] = static_cast<uint64_t>(mode);
+                h_acc.rc_fn(&cpu);
+                assert(cpu.regs.rip == 0x06c557002222ull);
+                assert(static_cast<uint8_t *>(ra) - reinterpret_cast<uint8_t *>(mpa.data()) == rr - reinterpret_cast<uint8_t *>(mpr.data()));
+                assert(reinterpret_cast<uint8_t *>(cpu.regs.r[0]) - reinterpret_cast<uint8_t *>(mpc.data()) == rr - reinterpret_cast<uint8_t *>(mpr.data()));
+                for (size_t k = 0; k < mpr.size(); ++k) {
+                    assert_f32_exact(mpa[k], mpr[k], "acc_mp_abi", static_cast<int>(k));
+                    assert_f32_exact(mpc[k], mpr[k], "acc_mp_rc", static_cast<int>(k));
+                    assert_f32_exact(lpa[k], lpr[k], "acc_lp_abi", static_cast<int>(k));
+                    assert_f32_exact(lpc[k], lpr[k], "acc_lp_rc", static_cast<int>(k));
+                }
+                assert(bfa == bfr && bfc == bfr);
+                assert(pa[0x38] == pr[0x38] && pc[0x38] == pr[0x38]);
+                assert(pa[0x39] == pr[0x39] && pc[0x39] == pr[0x39]);
+            }
+        }
+        std::printf("  PASS hkaPose::syncModelSpace cluster (0x043c300, 0x06c4aa0, 0x06c5570: 0-ULP)\n");
+    }
+
+    // Test 0x11c92e0: Havok narrowphase contact loop
+    {
+        auto hook = g_hooks.at(OFF_NARROWPHASE_LOOP);
+        using Fn = void (*)(void *, uint64_t, void *, void *, int32_t, const void *, const void *);
+        Fn fn = reinterpret_cast<Fn>(const_cast<void *>(hook.native_fn));
+
+        auto ref_narrow = [&](uint8_t *ctx, uint8_t *out_a, uint8_t *in_a, int32_t count,
+                              const uint8_t *params, const uint8_t *mats, int &cb_hits) {
+            cb_hits = 0;
+            auto rf = [](const uint8_t *p) { float v; std::memcpy(&v, p, 4); return v; };
+            auto ru16 = [](const uint8_t *p) { uint16_t v; std::memcpy(&v, p, 2); return v; };
+            auto ru32 = [](const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+            auto ru64 = [](const uint8_t *p) { uint64_t v; std::memcpy(&v, p, 8); return v; };
+            auto dot3 = [](const float a[4]) { return (a[0] * a[0] + a[1] * a[1]) + (a[2] * a[2] + 0.0f); };
+            auto rsqrt_nr = [](float d) {
+                if (d <= 0.0f) return 0.0f;
+                float r = 1.0f / std::sqrt(d);
+                return (0.5f * r) * (3.0f - d * (r * r));
+            };
+            float p40[4], pd0[4], pf0[4];
+            std::memcpy(p40, params + 0x40, 16);
+            std::memcpy(pd0, params + 0xd0, 16);
+            std::memcpy(pf0, params + 0xf0, 16);
+            for (int32_t i = 0; i < count; ++i) {
+                float d0[4], d1[4] = {}, b0[4], b1[4] = {}, diff0[4], diff1[4];
+                std::memcpy(d0, out_a, 16);
+                std::memcpy(d1, out_a + 0x0c, 12);
+                std::memcpy(b0, in_a, 16);
+                std::memcpy(b1, in_a + 0x0c, 12);
+                for (int k = 0; k < 4; ++k) { diff0[k] = d0[k] - b0[k]; diff1[k] = d1[k] - b1[k]; }
+                const uint8_t *m = mats + (static_cast<size_t>(ru16(in_a + 0x1c)) << 6);
+                float dot0 = dot3(diff0);
+                float inv0 = (dot0 <= 0.0f) ? 0.0f : (1.0f / std::sqrt(dot0));
+                float len0 = inv0 * dot0;
+                float thr20 = rf(m + 0x20);
+                float r0[4];
+                for (int k = 0; k < 4; ++k) {
+                    float dir = diff0[k] * inv0;
+                    float s24 = rf(m + 0x24) * p40[k];
+                    float mn = (s24 < len0) ? s24 : len0;
+                    float sc = (len0 - mn) * dir;
+                    r0[k] = (thr20 < len0) ? diff0[k] : sc;
+                }
+                float lim10 = rf(m + 0x10);
+                if (dot0 > lim10 * lim10) {
+                    for (int k = 0; k < 4; ++k) if (std::isnan(r0[k])) r0[k] = 0.0f;
+                    float dd = dot3(r0);
+                    float iv = rsqrt_nr(dd);
+                    float cl = iv * dd;
+                    if (lim10 < cl) {
+                        for (int k = 0; k < 4; ++k) r0[k] = r0[k] * (iv * lim10);
+                    }
+                }
+                float lim14 = rf(m + 0x14);
+                float blim = bits_f32(static_cast<uint32_t>(ru16(in_a + 0x1e)) << 16);
+                float ml1 = (lim14 < blim) ? lim14 : blim;
+                float dot1 = dot3(diff1);
+                if (dot1 > ml1 * ml1) {
+                    for (int k = 0; k < 4; ++k) if (std::isnan(diff1[k])) diff1[k] = 0.0f;
+                    float dd = dot3(diff1);
+                    float iv = rsqrt_nr(dd);
+                    float cl = iv * dd;
+                    if (ml1 < cl) {
+                        for (int k = 0; k < 4; ++k) diff1[k] = diff1[k] * (iv * ml1);
+                    }
+                }
+                float nb0[4], nb1[4];
+                for (int k = 0; k < 4; ++k) {
+                    nb0[k] = b0[k] + pf0[k] * r0[k];
+                    nb1[k] = b1[k] + pf0[k] * diff1[k];
+                }
+                std::memcpy(in_a, nb0, 16);
+                std::memcpy(in_a + 0x0c, nb1, 12);
+                float lv[4];
+                for (int k = 0; k < 4; ++k) lv[k] = pd0[k] * rf(m + 0x08);
+                if (ctx) {
+                    const uint8_t *obj = reinterpret_cast<const uint8_t *>(ru64(ctx + 0x30));
+                    uint32_t mm = ru32(m + 0x04);
+                    if (mm & ru32(obj + 0x440)) {
+                        int32_t nl = static_cast<int32_t>(ru32(obj + 0x444));
+                        for (int32_t k = 0; k < nl; ++k) {
+                            const uint8_t *ent = obj + 0x450 + k * 0x10;
+                            if (mm & ru32(ent - 8)) {
+                                ++cb_hits;
+                                lv[0] += 10.0f; lv[1] -= 5.0f; lv[2] += 2.5f;
+                            }
+                        }
+                    }
+                }
+                float o0[4], o1[4];
+                for (int k = 0; k < 4; ++k) { o0[k] = (r0[k] + nb0[k]) + lv[k]; o1[k] = diff1[k] + nb1[k]; }
+                o0[3] = o1[0];
+                std::memcpy(out_a, o0, 16);
+                std::memcpy(out_a + 0x10, o1 + 1, 8);
+                out_a += 0x20;
+                in_a += 0x20;
+            }
+        };
+
+        std::vector<uint8_t> params(0x100, 0);
+        float p40[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        float pd0[4] = {1.0f, -0.5f, 0.25f, 0.0f};
+        float pf0[4] = {0.5f, 0.5f, 0.5f, 0.0f};
+        std::memcpy(params.data() + 0x40, p40, 16);
+        std::memcpy(params.data() + 0xd0, pd0, 16);
+        std::memcpy(params.data() + 0xf0, pf0, 16);
+
+        std::vector<uint8_t> mats(4 * 0x40, 0);
+        auto set_mat = [&](int idx, uint32_t mask, float f08, float f10, float f14, float f20, float f24) {
+            uint8_t *m = mats.data() + idx * 0x40;
+            std::memcpy(m + 0x04, &mask, 4);
+            std::memcpy(m + 0x08, &f08, 4);
+            std::memcpy(m + 0x10, &f10, 4);
+            std::memcpy(m + 0x14, &f14, 4);
+            std::memcpy(m + 0x20, &f20, 4);
+            std::memcpy(m + 0x24, &f24, 4);
+        };
+        set_mat(0, 0x0u, 1.5f, 1.0f, 0.75f, 0.5f, 0.8f);
+        set_mat(1, 0x3u, 2.0f, 0.5f, 0.5f, 5.0f, 0.4f);
+
+        std::vector<uint8_t> vtbl(0x80, 0);
+        std::memcpy(vtbl.data() + 0x60, &mock_listener_fn_addr, 8);
+        std::vector<uint8_t> listener(0x10, 0);
+        uint64_t vt_ptr = reinterpret_cast<uint64_t>(vtbl.data());
+        std::memcpy(listener.data(), &vt_ptr, 8);
+        std::vector<uint8_t> obj(0x470, 0);
+        uint32_t obj_mask = 0x1u; int32_t nl = 2;
+        uint32_t em0 = 0x2u, em1 = 0x1u;
+        uint64_t lp = reinterpret_cast<uint64_t>(listener.data());
+        std::memcpy(obj.data() + 0x440, &obj_mask, 4);
+        std::memcpy(obj.data() + 0x444, &nl, 4);
+        std::memcpy(obj.data() + 0x448, &em0, 4);
+        std::memcpy(obj.data() + 0x450, &lp, 8);
+        std::memcpy(obj.data() + 0x458, &em1, 4);
+        std::memcpy(obj.data() + 0x460, &lp, 8);
+        std::vector<uint8_t> ctx(0x40, 0);
+        uint64_t op = reinterpret_cast<uint64_t>(obj.data());
+        std::memcpy(ctx.data() + 0x30, &op, 8);
+
+        const int32_t cnt = 3;
+        std::vector<uint8_t> out_init(cnt * 0x20, 0), in_init(cnt * 0x20, 0);
+        auto set_elem = [&](std::vector<uint8_t> &o, std::vector<uint8_t> &in, int idx,
+                            float dx, float dy, float dz, float dw, float ex, float ey, float ez,
+                            float bx, float by, float bz, float bw, float fx, float fy, float fz,
+                            uint32_t id, uint16_t mat_idx, uint16_t bf16) {
+            float d[6] = {dx, dy, dz, ex, ey, ez};
+            float b[6] = {bx, by, bz, fx, fy, fz};
+            std::memcpy(o.data() + idx * 0x20, d, 24);
+            std::memcpy(o.data() + idx * 0x20 + 0x18, &dw, 4);
+            std::memcpy(in.data() + idx * 0x20, b, 24);
+            std::memcpy(in.data() + idx * 0x20 + 0x18, &id, 4);
+            std::memcpy(in.data() + idx * 0x20 + 0x1c, &mat_idx, 2);
+            std::memcpy(in.data() + idx * 0x20 + 0x1e, &bf16, 2);
+            (void)bw;
+        };
+        set_elem(out_init, in_init, 0, 3.0f, 4.0f, 0.0f, 0.0f, 1.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 42u, 0, 0x3f80u);
+        set_elem(out_init, in_init, 1, 0.5f, 0.25f, 0.1f, 0.0f, 2.0f, -1.0f, 0.5f, 0.1f, 0.2f, 0.3f, 0.0f, 0.0f, 0.0f, 0.0f, 99u, 1, 0x3f00u);
+        set_elem(out_init, in_init, 2, std::numeric_limits<float>::quiet_NaN(), 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 77u, 1, 0x4000u);
+
+        auto oa = out_init, oc = out_init, orr = out_init;
+        auto ia = in_init, ic = in_init, irr = in_init;
+        int ref_hits = 0;
+        ref_narrow(ctx.data(), orr.data(), irr.data(), cnt, params.data(), mats.data(), ref_hits);
+
+        BbCpu cpu{};
+        bridge_cpu = &cpu;
+        listener_calls = 0;
+        fn(ctx.data(), 0, oa.data(), ia.data(), cnt, params.data(), mats.data());
+        assert(listener_calls == ref_hits && listener_calls == 4);
+        assert(last_listener_elem_id == 77u);
+
+        listener_calls = 0;
+        uint64_t stk[2] = {0x11c92e003333ull, reinterpret_cast<uint64_t>(mats.data())};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(ctx.data());
+        cpu.regs.r[6] = 0;
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(oc.data());
+        cpu.regs.r[1] = reinterpret_cast<uint64_t>(ic.data());
+        cpu.regs.r[8] = static_cast<uint64_t>(cnt);
+        cpu.regs.r[9] = reinterpret_cast<uint64_t>(params.data());
+        hook.rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x11c92e003333ull);
+        assert(listener_calls == ref_hits && listener_calls == 4);
+        assert(std::memcmp(oa.data(), orr.data(), oa.size()) == 0);
+        assert(std::memcmp(oc.data(), orr.data(), oc.size()) == 0);
+        assert(std::memcmp(ia.data(), irr.data(), ia.size()) == 0);
+        assert(std::memcmp(ic.data(), irr.data(), ic.size()) == 0);
+        // Zero-count no-op check
+        auto oz = out_init;
+        fn(ctx.data(), 0, oz.data(), ia.data(), 0, params.data(), mats.data());
+        assert(oz == out_init);
+        std::printf("  PASS Havok narrowphase loop (0x11c92e0: NR clamp, bf16, NaN scrub, listener vcall, 0-ULP)\n");
     }
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

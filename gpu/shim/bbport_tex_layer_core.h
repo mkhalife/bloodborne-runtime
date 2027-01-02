@@ -55,6 +55,7 @@ struct PendingRelease {
     std::uint64_t gpu_addr = 0;
     std::uint32_t size = 0;
     std::uint64_t gen = 0;
+    std::uint64_t enqueue_tick = 0;
     bool immutable = false;
 };
 
@@ -203,6 +204,38 @@ public:
         return true;
     }
 
+    void SetCurrentGpuTick(std::uint64_t tick) noexcept {
+        gpu_tick_.store(tick, std::memory_order_release);
+    }
+
+    /// Enqueues a non-sentinel release for a destroyed DeviceTexture that never had an SRV
+    /// (pure RTV/DSV). Uses gen == 0 and stamps enqueue_tick so DrainEngineReleasedImages only
+    /// untracks images strictly older than destroy time (zero ABA/UAF risk).
+    void EnqueueRawRelease(std::uint64_t gpu_addr, std::uint32_t size) {
+        if (gpu_addr == 0 || size == 0 || gpu_addr > UINT64_MAX - size || max_pending_ == 0) {
+            return;
+        }
+        if (IsSentinelAddr(gpu_addr)) {
+            return;
+        }
+        const std::uint64_t tick = gpu_tick_.load(std::memory_order_acquire);
+        std::scoped_lock lock{mutex_};
+        if (pending_.size() >= max_pending_) {
+            pending_.pop_front();
+            pending_count_.fetch_sub(1, std::memory_order_release);
+            ++pending_dropped_;
+        }
+        pending_.push_back(PendingRelease{
+            .gpu_addr = gpu_addr,
+            .size = size,
+            .gen = 0,
+            .enqueue_tick = tick,
+            .immutable = false,
+        });
+        pending_count_.fetch_add(1, std::memory_order_release);
+        has_pending_.store(true, std::memory_order_release);
+    }
+
     /// Looks up active DeviceTexture(s) covering [addr, addr + size).
     /// Returns found=true only when at least one active entry covers the whole range.
     /// `immutable` is true only when every active entry overlapping the range is immutable.
@@ -338,6 +371,7 @@ private:
     std::uint64_t pending_dropped_ = 0;
     std::uint64_t next_gen_ = 1;
     std::atomic<std::uint64_t> release_epoch_{0};
+    std::atomic<std::uint64_t> gpu_tick_{0};
     std::atomic<std::size_t> pending_count_{0};
     std::atomic<bool> has_pending_{false};
 };

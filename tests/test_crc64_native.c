@@ -62,6 +62,10 @@ void bbcpu_recomp_exclude(uint64_t address, size_t size) {
 void bbcpu_note_native_call(void) {
     g_mock.note_calls++;
 }
+void bbcpu_note_native_call_cpu(BbCpu *cpu) {
+    (void)cpu;
+    g_mock.note_calls++;
+}
 
 enum {
     OFF_CRC64 = 0xe48060u,

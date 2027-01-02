@@ -529,10 +529,11 @@ bool Present(void* layer_ptr, PresentInfo info) {
               on_done();
           }
         }];
-        BbMetalResidency::Flush();
         if (bb_app_is_backgrounded()) {
             bb_app_wait_foreground();
         }
+        BbMetalResidency::Flush();
+        MetalFrame::FlushResidency(cmd);
         [cmd commit];
         return true;
     }

@@ -133,6 +133,8 @@ public:
     /// through the queue's residency set.
     void MakeResident(void* buffer);
     void Evict(void* buffer);
+    /// Commits any queued residency-set updates outside caller locks.
+    void FlushResidency();
     /// Bytes of the buffers made resident (each counted once): the guest arena and the other
     /// address-reached buffers, which AllocatedSize() includes in full from their creation.
     [[nodiscard]] u64 ResidentBytes() const;
@@ -186,6 +188,11 @@ private:
     std::string name;
     Limits limits;
     mutable std::mutex residency_mutex;
+    std::mutex residency_commit_mutex;       ///< serializes FlushResidency commits (outer to residency_mutex)
+    std::atomic<bool> residency_dirty{false};
+    std::vector<std::pair<void*, bool>> pending_residency_ops; ///< (retained MTLBuffer*, is_add)
+    std::vector<void*> retired_residency_buffers;              ///< retained until commit + GPU completion
+    std::vector<void*> pending_gpu_retired;                    ///< committed removals awaiting CB completion
     std::unordered_map<void*, u64> resident; ///< buffer -> length (residency_mutex)
     u64 resident_bytes{};                    ///< sum of `resident` (residency_mutex)
     std::atomic<u64> current_tick{1};

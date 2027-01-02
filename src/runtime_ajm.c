@@ -181,7 +181,7 @@ static void output_write(Output *o, const unsigned char *data, uint64_t size) {
     while (size && o->current<o->count) {
         ChunkBuffer *c=&o->chunks[o->current];
         uint64_t n=c->size-o->offset; if (n>size) n=size;
-        memcpy((unsigned char *)c->address+o->offset,data,n);
+        runtime_guest_memcpy((unsigned char *)c->address+o->offset,data,n);
         data+=n; size-=n; o->offset+=(uint32_t)n;
         if (o->offset==c->size) { ++o->current; o->offset=0; }
     }

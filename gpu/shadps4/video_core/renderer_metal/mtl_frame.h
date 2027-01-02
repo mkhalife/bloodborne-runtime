@@ -519,6 +519,11 @@ id<MTLTexture> ImageTexture(VkImage image);
 /// Buffers declared on every encoder (device-address use), for the reports.
 size_t AddressBufferCount();
 
+/// Commits any queued add/remove operations on the device-address MTLResidencySet outside
+/// registered_mutex and maps_mutex. When `cmd` is on the main queue, retired buffers are
+/// released in its completion handler.
+void FlushResidency(id<MTLCommandBuffer> cmd = nil);
+
 /// Counters for BB_FRAME_STATS-style reports (skipped work by reason).
 struct Stats {
     std::atomic<u64> draws{}, dispatches{}, skipped_no_pipeline{}, skipped_tess{},

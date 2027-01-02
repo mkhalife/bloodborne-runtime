@@ -469,6 +469,7 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
                   }
                 }];
                 BbMetalResidency::Flush();
+                MetalFrame::FlushResidency(cmd);
                 [cmd commit];
             }
             return;
@@ -523,6 +524,7 @@ void CommitOwned(uint32_t count, Get&& get, const std::vector<EventSignal>* sign
           }
         }];
         BbMetalResidency::Flush();
+        MetalFrame::FlushResidency(o->cmd);
         [o->cmd commit];
         }
         static std::atomic<unsigned long long> committed{0};
@@ -1669,6 +1671,8 @@ VKAPI_ATTR VkResult VKAPI_CALL NativeWaitIdle(VkDevice) {
     }
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
     if (!cmd) return VK_ERROR_DEVICE_LOST;
+    BbMetalResidency::Flush();
+    MetalFrame::FlushResidency(cmd);
     [cmd commit];
     [cmd waitUntilCompleted];
     return cmd.status == MTLCommandBufferStatusCompleted ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;

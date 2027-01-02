@@ -686,7 +686,6 @@ void Scheduler::WaitHostCopies() {
 
 void Scheduler::KickRecording(bool force) {
     ProducerScope producer{*this, "KickRecording"};
-    ++pass_epoch;
     if (workers.empty()) {
         return;
     }
@@ -706,6 +705,7 @@ void Scheduler::KickRecording(bool force) {
     if (!force && full_chunks.empty() && CurrentChunk().Size() < 32 * 1024) {
         return;
     }
+    ++pass_epoch;
     HandOver();
 }
 

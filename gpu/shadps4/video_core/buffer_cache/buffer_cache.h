@@ -3,6 +3,180 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace VideoCore::PoolPolicy {
+
+enum class PieceAction {
+    UseExisting,
+    ImportSingle,
+    Merge,
+    FallbackStaging,
+};
+
+inline PieceAction EvaluatePieceAction(bool has_covering_region, uint64_t first_piece,
+                                       uint64_t last_piece, bool allow_merge,
+                                       uint64_t merged_bytes, uint64_t max_merge_bytes) noexcept {
+    if (has_covering_region) {
+        return PieceAction::UseExisting;
+    }
+    if (first_piece == last_piece) {
+        return PieceAction::ImportSingle;
+    }
+    if (!allow_merge) {
+        return PieceAction::FallbackStaging;
+    }
+    (void)merged_bytes;
+    (void)max_merge_bytes;
+    return PieceAction::Merge;
+}
+
+struct RegionCandidate {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t last_tick = 0;
+    uint32_t last_used_sec = 0;
+    uint8_t backoff_shift = 0;
+};
+
+struct BackoffState {
+    static constexpr size_t MaxPieces = 128;
+    static constexpr uint8_t MaxShift = 3; // 1x -> 2x -> 4x -> 8x (e.g. 30s -> 240s)
+    static constexpr uint32_t ReimportThrashSec = 60;
+    static constexpr uint32_t DecaySec = 300;
+
+    std::array<uint32_t, MaxPieces> piece_last_evict_sec{};
+    std::array<uint8_t, MaxPieces> piece_backoff_shift{};
+
+    void OnRegionCreated(uint64_t first, uint64_t last, uint32_t now_sec) noexcept {
+        if (now_sec == 0) {
+            return;
+        }
+        const uint64_t hi = std::min<uint64_t>(last + 1, MaxPieces);
+        for (uint64_t i = first; i < hi; ++i) {
+            const uint32_t evicted_at = piece_last_evict_sec[i];
+            if (evicted_at == 0 || now_sec < evicted_at) {
+                continue;
+            }
+            const uint32_t elapsed = now_sec - evicted_at;
+            if (elapsed < ReimportThrashSec) {
+                piece_backoff_shift[i] =
+                    std::min<uint8_t>(MaxShift, static_cast<uint8_t>(piece_backoff_shift[i] + 1));
+            } else if (elapsed >= DecaySec) {
+                piece_backoff_shift[i] = 0;
+            }
+        }
+    }
+
+    void OnRegionEvicted(uint64_t first, uint64_t last, uint32_t now_sec) noexcept {
+        if (now_sec == 0) {
+            return;
+        }
+        const uint64_t hi = std::min<uint64_t>(last + 1, MaxPieces);
+        for (uint64_t i = first; i < hi; ++i) {
+            piece_last_evict_sec[i] = now_sec;
+        }
+    }
+
+    uint8_t MaxShiftForRange(uint64_t first, uint64_t last) const noexcept {
+        uint8_t best = 0;
+        const uint64_t hi = std::min<uint64_t>(last + 1, MaxPieces);
+        for (uint64_t i = first; i < hi; ++i) {
+            best = std::max(best, piece_backoff_shift[i]);
+        }
+        return best;
+    }
+};
+
+inline std::vector<size_t> SelectIdleEviction(const std::vector<RegionCandidate>& regions,
+                                              uint64_t completed_tick, uint32_t now_sec,
+                                              uint32_t base_idle_sec, uint64_t imported_bytes,
+                                              uint64_t idle_floor_bytes, size_t max_evict = 1) {
+    std::vector<size_t> out;
+    if (base_idle_sec == 0 || now_sec == 0 || imported_bytes <= idle_floor_bytes ||
+        max_evict == 0) {
+        return out;
+    }
+    std::vector<size_t> eligible;
+    eligible.reserve(regions.size());
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& r = regions[i];
+        if (r.last_tick > completed_tick || r.last_used_sec == 0 || now_sec < r.last_used_sec) {
+            continue;
+        }
+        const uint8_t shift = std::min<uint8_t>(BackoffState::MaxShift, r.backoff_shift);
+        const uint64_t need_idle = uint64_t(base_idle_sec) << shift;
+        if (uint64_t(now_sec - r.last_used_sec) >= need_idle) {
+            eligible.push_back(i);
+        }
+    }
+    std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) {
+        if (regions[a].last_used_sec != regions[b].last_used_sec) {
+            return regions[a].last_used_sec < regions[b].last_used_sec;
+        }
+        return regions[a].last_tick < regions[b].last_tick;
+    });
+    uint64_t remaining = imported_bytes;
+    for (const size_t idx : eligible) {
+        if (remaining <= idle_floor_bytes || out.size() >= max_evict) {
+            break;
+        }
+        out.push_back(idx);
+        const uint64_t span = regions[idx].end - regions[idx].start;
+        remaining = remaining > span ? remaining - span : 0;
+    }
+    return out;
+}
+
+inline std::vector<size_t> SelectHardEviction(const std::vector<RegionCandidate>& regions,
+                                              uint64_t completed_tick, uint32_t now_sec,
+                                              uint64_t imported_bytes, uint64_t budget_bytes) {
+    std::vector<size_t> out;
+    const uint64_t target = (budget_bytes / 100) * 85;
+    if (budget_bytes == 0 || imported_bytes <= target) {
+        return out;
+    }
+    std::vector<size_t> eligible;
+    eligible.reserve(regions.size());
+    for (size_t i = 0; i < regions.size(); ++i) {
+        if (regions[i].last_tick <= completed_tick) {
+            eligible.push_back(i);
+        }
+    }
+    const auto is_cool = [&](const RegionCandidate& r) {
+        return r.last_used_sec > 0 && now_sec >= r.last_used_sec &&
+               (now_sec - r.last_used_sec) >= 5;
+    };
+    std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) {
+        const bool cool_a = is_cool(regions[a]);
+        const bool cool_b = is_cool(regions[b]);
+        if (cool_a != cool_b) {
+            return cool_a;
+        }
+        if (regions[a].last_used_sec != regions[b].last_used_sec) {
+            return regions[a].last_used_sec < regions[b].last_used_sec;
+        }
+        return regions[a].last_tick < regions[b].last_tick;
+    });
+    uint64_t remaining = imported_bytes;
+    for (const size_t idx : eligible) {
+        if (remaining <= target) {
+            break;
+        }
+        out.push_back(idx);
+        const uint64_t span = regions[idx].end - regions[idx].start;
+        remaining = remaining > span ? remaining - span : 0;
+    }
+    return out;
+}
+
+} // namespace VideoCore::PoolPolicy
+
+#ifndef BB_POOL_POLICY_ONLY
+
 #include "video_core/renderer_backend/transfers.h"
 #include "bbport_copy.h"
 
@@ -396,7 +570,10 @@ private:
 
     /// bbport UnifiedGuestMemory: the pool buffer and offset of [addr, addr + size) when it is in one
     /// mapping of pool memory (its page table entries are set on the way), else nothing.
-    std::optional<std::pair<const Buffer*, u64>> UnifiedRange(VAddr addr, u64 size);
+    /// When `allow_merge` is false, cross-piece straddlers without an existing covering region
+    /// return std::nullopt instead of merging two PoolPieces regions.
+    std::optional<std::pair<const Buffer*, u64>> UnifiedRange(VAddr addr, u64 size,
+                                                              bool allow_merge = true);
     /// Sets the BDA page table entries of the blocks of [addr, addr + size) not set yet.
     void UnifiedPageTable(VAddr addr, u64 size);
     /// Clears the entries of memory the game unmapped (queued by UnmapInPlace, any thread).
@@ -423,7 +600,8 @@ private:
     struct PoolRegion {
         u64 end = 0;
         std::unique_ptr<Buffer> buffer;
-        u64 last_tick = 0; ///< the submission it was last handed out in
+        u64 last_tick = 0;    ///< the submission it was last handed out in
+        u32 last_used_sec = 0; ///< coarse wall-clock second when last accessed
     };
     struct PoolPieces {
         u8* base = nullptr;
@@ -436,15 +614,26 @@ private:
         /// Regions past this many bytes are freed, the least recently used first, once the GPU is
         /// done with them (BB_POOL_BUDGET_MB, 2048 by default; 0: none).
         u64 budget = 0, evicted = 0, evictions = 0, evict_reported = 0, evict_checked = 0;
+        /// Soft idle eviction (BB_POOL_IDLE_SECONDS, BB_POOL_IDLE_FLOOR_MB) and merge cap
+        /// (BB_POOL_MAX_MERGE_MB, default 256 MiB).
+        u64 idle_floor = 0;
+        u64 max_merge_bytes = 256ull << 20;
+        u32 idle_seconds = 0;
+        u32 idle_scan_sec = 0;
+        PoolPolicy::BackoffState backoff{};
         std::recursive_mutex mutex;
     } pool_pieces;
     /// The region holding pool pieces [first, last] whole (made or merged on first use), and the
-    /// pool offset it starts at.
-    std::pair<const Buffer*, u64> PoolPiece(u64 first, u64 last);
+    /// pool offset it starts at. Returns {nullptr, 0} when merge is disallowed or exceeds cap.
+    std::pair<const Buffer*, u64> PoolPiece(u64 first, u64 last, bool allow_merge = true);
     /// The region holding pool offset `phys` (it must exist), and its start.
     std::pair<const Buffer*, u64> PoolRegionAt(u64 phys);
-    /// Frees replaced regions the GPU is done with.
+    /// Shared helper to clear BDA entries and erase evicted pool regions (caller holds mutex).
+    void EvictPoolRegionListLocked(const std::vector<std::pair<u64, u64>>& freed, u32 now_sec,
+                                   bool is_idle);
+    /// Frees replaced regions the GPU is done with, and runs once/sec soft idle eviction.
     void ReleasePoolRegions();
+    void EvictIdlePoolRegions();
     /// Over the budget: frees the least recently used regions the GPU is done with, their page
     /// table entries cleared first (the command thread, as UnifiedPageTable).
     void EvictPoolRegions();
@@ -748,3 +937,5 @@ private:
 };
 
 } // namespace VideoCore
+
+#endif // BB_POOL_POLICY_ONLY

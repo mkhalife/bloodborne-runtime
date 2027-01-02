@@ -29,6 +29,13 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "fsr4_metal/fsr411_runtime.h"
 
+namespace BbMetalResidency {
+void Flush();
+}
+namespace MetalFrame {
+void FlushResidency(id<MTLCommandBuffer> cmd = nil);
+}
+
 namespace Vulkan {
 
 namespace {
@@ -203,6 +210,8 @@ public:
                 timing->Add((done.GPUEndTime - done.GPUStartTime) * 1000.0);
             }
         }];
+        BbMetalResidency::Flush();
+        MetalFrame::FlushResidency(cmd);
         [cmd commit];
         last_ = cmd;
         if (events_) {

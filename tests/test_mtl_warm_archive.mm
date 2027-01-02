@@ -207,6 +207,110 @@ int main() {
             assert(cache.ArchiveDescriptorCount() == 4);
         }
 
+        // Non-warm shrink-guard suite on a fresh directory.
+        const fs::path nw_dir =
+            fs::temp_directory_path() / ("bb-mtl-nonwarm-archive-test-" + std::to_string(getpid()));
+        fs::remove_all(nw_dir, ec);
+        fs::create_directories(nw_dir, ec);
+
+        Vulkan::GraphicsPipelineKey key2 = key;
+        key2.color_buffers[0].data_format = AmdGpu::DataFormat::Format16_16_16_16;
+        key2.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+        Vulkan::GraphicsPipelineKey key3 = key;
+        key3.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32_32_32;
+        key3.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+        Vulkan::GraphicsPipelineKey key4 = key;
+        key4.color_buffers[0].data_format = AmdGpu::DataFormat::Format32_32;
+        key4.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+        Vulkan::GraphicsPipelineKey key5 = key;
+        key5.color_buffers[0].data_format = AmdGpu::DataFormat::Format16_16;
+        key5.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+        Vulkan::GraphicsPipelineKey key6 = key;
+        key6.color_buffers[0].data_format = AmdGpu::DataFormat::Format32;
+        key6.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+
+        {
+            // Seed a 4-pipeline NON-warm archive via normal Flush().
+            Metal::Device device;
+            Metal::PsoCache cache{device, nw_dir};
+            assert(cache.GetRenderPipeline(key, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key2, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key3, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key4, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.Flush());
+            assert(cache.GetCounters().archive_writes.load() == 1);
+            assert(cache.ArchiveDescriptorCount() == 4);
+        }
+        {
+            // Test A: Non-warm title-screen shrink guard. Compile 2 brand-new pipelines (100% miss)
+            // -> Flush() must NOT overwrite the 4-pipeline non-warm archive.
+            Metal::Device device;
+            Metal::PsoCache cache{device, nw_dir};
+            assert(cache.ArchiveLoaded());
+            assert(cache.ArchiveDescriptorCount() == 4);
+            assert(cache.GetRenderPipeline(key5, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key6, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.Flush());
+            assert(cache.GetCounters().archive_writes.load() == 0);
+            assert(cache.ArchiveDescriptorCount() == 4);
+
+            // All 4 original pipelines must still hit the archive with 0 compiles.
+            const u64 prev_hits = cache.GetCounters().archive_hits.load();
+            const u64 prev_compiled = cache.GetCounters().compiled.load();
+            assert(cache.GetRenderPipeline(key, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key2, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key3, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key4, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetCounters().archive_hits.load() == prev_hits + 4);
+            assert(cache.GetCounters().compiled.load() == prev_compiled);
+
+            // Test B: Non-warm archive growth IS allowed once recorded >= disk_count (now 6 >= 4).
+            assert(cache.Flush());
+            assert(cache.GetCounters().archive_writes.load() == 1);
+            assert(cache.ArchiveDescriptorCount() == 6);
+        }
+        {
+            // Test C: Warm-flush shrink guard: FinishWarmArchive(true) with only 2 pipelines
+            // (including 1 uncached miss so WriteArchive(true) runs) must NOT overwrite the
+            // existing 6-pipeline archive.
+            Vulkan::GraphicsPipelineKey key7 = key;
+            key7.color_buffers[0].data_format = AmdGpu::DataFormat::Format16;
+            key7.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
+            Metal::Device device;
+            Metal::PsoCache cache{device, nw_dir};
+            assert(cache.ArchiveLoaded());
+            assert(cache.ArchiveDescriptorCount() == 6);
+            cache.BeginWarmArchive();
+            Metal::PsoCache::warming = true;
+            Metal::PsoCache::warming_to_archive = true;
+            assert(cache.GetRenderPipeline(key, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.GetRenderPipeline(key7, &vs, &fs_shader, {}) != nullptr);
+            Metal::PsoCache::warming_to_archive = false;
+            Metal::PsoCache::warming = false;
+            assert(!cache.FinishWarmArchive(/*complete=*/true));
+            assert(cache.GetCounters().archive_writes.load() == 0);
+            assert(cache.ArchiveDescriptorCount() == 6);
+        }
+        {
+            // Test D: Missing .count sidecar protection: deleting .count next to a valid archive
+            // must preserve the file on disk when compiling fewer pipelines than the fallback floor.
+            const fs::path count_file = fs::path{nw_dir / "pipelines.binaryarchive"}.concat(".count");
+            const fs::path arch_file = nw_dir / "pipelines.binaryarchive";
+            const auto orig_size = fs::file_size(arch_file, ec);
+            assert(!ec && orig_size > 0);
+            fs::remove(count_file, ec);
+            assert(!fs::exists(count_file, ec));
+
+            Metal::Device device;
+            Metal::PsoCache cache{device, nw_dir};
+            assert(cache.ArchiveLoaded());
+            assert(cache.GetRenderPipeline(key5, &vs, &fs_shader, {}) != nullptr);
+            assert(cache.Flush());
+            assert(cache.GetCounters().archive_writes.load() == 0);
+            assert(fs::file_size(arch_file, ec) == orig_size);
+        }
+
+        fs::remove_all(nw_dir, ec);
         fs::remove_all(cache_dir, ec);
     }
     std::printf("mtl-warm-archive-test: OK\n");

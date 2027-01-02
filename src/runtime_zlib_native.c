@@ -296,6 +296,12 @@ static void inflate_fast_core(uint8_t *strm, uint32_t start) {
     const uint32_t avail_out = zlib_load_u32(strm + 0x20);
     uint8_t *beg = out - (uint32_t)(start - avail_out);
     uint8_t *end = out + (uint32_t)(avail_out - 257u);
+#ifndef BB_ZLIB_NATIVE_TEST_EXPORTS
+    uint8_t *const out_start = out + 1;
+    if (avail_out != 0u) {
+        runtime_memory_prepare_cpu_write((uintptr_t)out_start, (uint64_t)avail_out);
+    }
+#endif
 
     const uint32_t wsize = zlib_load_u32(state + 0x34);
     const uint32_t whave = zlib_load_u32(state + 0x38);
@@ -453,6 +459,13 @@ static void inflate_fast_core(uint8_t *strm, uint32_t start) {
     in -= drop;
     bits -= drop << 3;
     hold &= (1ull << (bits & 63u)) - 1ull;
+
+#ifndef BB_ZLIB_NATIVE_TEST_EXPORTS
+    if (out + 1 > out_start) {
+        runtime_memory_note_cpu_write((uintptr_t)out_start,
+                                      (uint64_t)((uintptr_t)(out + 1) - (uintptr_t)out_start));
+    }
+#endif
 
     zlib_store_u64(strm + 0x00, (uint64_t)(uintptr_t)(in + 1));
     zlib_store_u64(strm + 0x18, (uint64_t)(uintptr_t)(out + 1));

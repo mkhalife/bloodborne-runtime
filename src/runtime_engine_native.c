@@ -415,6 +415,40 @@ enum {
     ENG_MB_TO_WIDE_LEN_OFFSET = 0x20e2ff0u,
     ENG_MB_TO_WIDE_LEN_SIZE = 0x2f4u, /* 756 bytes */
 
+    ENG_DRAW_MODEL_OFFSET = 0x21cfb30u,
+    ENG_DRAW_MODEL_SIZE = 1640u,
+    ENG_MAT_APPLY_OFFSET = 0x0e573d0u,
+    ENG_MAT_APPLY_SIZE = 1567u,
+    ENG_DRAW_MESH_OFFSET = 0x21d0640u,
+    ENG_DRAW_MESH_SIZE = 2621u,
+
+    ENG_MAT_LEAF_21C5860_OFFSET = 0x21c5860u,
+    ENG_MAT_LEAF_21C5860_SIZE = 26u,
+    ENG_MAT_LEAF_E4B0A0_OFFSET = 0x0e4b0a0u,
+    ENG_MAT_LEAF_E4B0A0_SIZE = 19u,
+    ENG_MAT_LEAF_21C4250_OFFSET = 0x21c4250u,
+    ENG_MAT_LEAF_21C4250_SIZE = 7u,
+    ENG_MAT_LEAF_229CAB0_OFFSET = 0x229cab0u,
+    ENG_MAT_LEAF_229CAB0_SIZE = 75u,
+    ENG_MAT_LEAF_EDF990_OFFSET = 0x0edf990u,
+    ENG_MAT_LEAF_EDF990_SIZE = 16u,
+
+    ENG_MAT_BIND_PROG_OFFSET = 0x292f510u,
+    ENG_MAT_PARAM_BEGIN_OFFSET = 0x21c3f60u,
+    ENG_MAT_PARAM_BY_NAME_OFFSET = 0x0edb160u,
+    ENG_MAT_PARAM_INST_OFFSET = 0x0edca60u,
+    ENG_MAT_TEX_BIND_OFFSET = 0x0e4b0c0u,
+    ENG_MAT_TAIL_OFFSET = 0x0eddd20u,
+    ENG_MAT_GLOBAL_BYTE_OFFSET = 0x5122740u,
+    ENG_MAT_MGR_PTR_OFFSET = 0x5540dd8u,
+    ENG_MAT_DS_GLOBAL_OFFSET = 0x55406c8u,
+    ENG_DRAW_MODEL_BATCH_BYTE_OFFSET = 0x5540dd5u,
+    ENG_DRAW_MESH_SKIN_C1_OFFSET = 0x21d1080u,
+    ENG_DRAW_MESH_SKIN_C2_OFFSET = 0x21d1650u,
+    ENG_DRAW_MESH_CULL_TBL_OFFSET = 0x4738fa0u,
+    ENG_DRAW_INDEXED_OFFSET = 0x2169780u,
+    ENG_DRAW_INDEXED_INST_OFFSET = 0x2169900u,
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). */
     BBCPU_OFF_V0_F0 = 0x90u,
     BBCPU_OFF_V1_F0 = 0xb0u,
@@ -491,6 +525,14 @@ static const uint64_t ENG_LIST_FLAG_QUERY_FNV1A = 0xd100ac7f02818c5full;
 static const uint64_t ENG_VEC88_FIND_FNV1A = 0xb033975e67596151ull;
 static const uint64_t ENG_VSNPRINTF_WIDE_FNV1A = 0x5c79159dcdae4faeull;
 static const uint64_t ENG_MB_TO_WIDE_LEN_FNV1A = 0xb80676bd5b59a68aull;
+static const uint64_t ENG_DRAW_MODEL_FNV1A = 0x4b656df8f3723c66ull;
+static const uint64_t ENG_MAT_APPLY_FNV1A = 0x0783c65f614497faull;
+static const uint64_t ENG_DRAW_MESH_FNV1A = 0x623edbcbc89afae1ull;
+static const uint64_t ENG_MAT_LEAF_21C5860_FNV1A = 0xde221ad0be436797ull;
+static const uint64_t ENG_MAT_LEAF_E4B0A0_FNV1A = 0xa1ef2574b7944eb2ull;
+static const uint64_t ENG_MAT_LEAF_21C4250_FNV1A = 0x9a3c289819a5f736ull;
+static const uint64_t ENG_MAT_LEAF_229CAB0_FNV1A = 0x39e40eee101d7836ull;
+static const uint64_t ENG_MAT_LEAF_EDF990_FNV1A = 0x1cfe170f0ffb1f95ull;
 
 typedef int32_t (ABI *EngSyncFn)(void *obj);
 
@@ -504,6 +546,14 @@ static int g_has_ret0_leaf = 0;
 static int g_has_nop_leaf = 0;
 static int g_has_heap_mgr_fast = 0;
 static int g_has_fmt_bytes = 0;
+static int g_has_set_pixel_cb = 0;
+static int g_has_mat_has_x = 0;
+static int g_has_draw_mesh = 0;
+static int g_has_mat_leaf_21c5860 = 0;
+static int g_has_mat_leaf_e4b0a0 = 0;
+static int g_has_mat_leaf_21c4250 = 0;
+static int g_has_mat_leaf_229cab0 = 0;
+static int g_has_mat_leaf_edf990 = 0;
 static EngSyncFn g_host_mutex_lock = NULL;
 static EngSyncFn g_host_mutex_unlock = NULL;
 static EngSyncFn g_host_rw_rdlock = NULL;
@@ -557,6 +607,9 @@ static _Atomic uint64_t g_list_flag_query_calls = 0;
 static _Atomic uint64_t g_vec88_find_calls = 0;
 static _Atomic uint64_t g_vsnprintf_wide_calls = 0;
 static _Atomic uint64_t g_mb_to_wide_len_calls = 0;
+static _Atomic uint64_t g_draw_model_calls = 0;
+static _Atomic uint64_t g_mat_apply_calls = 0;
+static _Atomic uint64_t g_draw_mesh_calls = 0;
 
 static uint64_t engine_fnv1a_64(const uint8_t *data, size_t len) {
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -2855,14 +2908,29 @@ static void native_set_pixel_textures_rc(BbCpu *cpu) {
  * so ARM64 ldsetal never faults on 4-byte alignment. */
 static void set_const_bufs_core(uint8_t *ctx, uint32_t start_slot, uint32_t count,
                                 const uint64_t *cbs, size_t dirty_off, uint64_t stage_flag) {
-    const uint64_t dirty_mask = ((1ull << (count & 63u)) - 1ull) << ((start_slot + 16u) & 63u);
-    engine_store_u64(ctx + dirty_off, engine_load_u64(ctx + dirty_off) | dirty_mask);
+    uint64_t dirty_mask = 0ull;
+    if (count != 0u) {
+        const uint32_t shift = start_slot + 16u;
+        if (shift < 64u) {
+            const uint64_t raw = count >= 64u ? ~0ull : ((1ull << count) - 1ull);
+            dirty_mask = raw << shift;
+        }
+    }
+    if (dirty_mask != 0ull) {
+        uint8_t *dirty_addr = ctx + dirty_off;
+        if (((uintptr_t)dirty_addr & 7u) == 0u) {
+            __atomic_fetch_or((uint64_t *)dirty_addr, dirty_mask, __ATOMIC_RELEASE);
+        } else {
+            engine_store_u64(dirty_addr, engine_load_u64(dirty_addr) | dirty_mask);
+        }
+    }
     if (count == 0u) return;
 
-    uint64_t bit = 1ull << (start_slot & 63u);
-    for (uint32_t i = 0u; i < count; ++i, bit <<= 1) {
+    for (uint32_t i = 0u; i < count; ++i) {
         const uint64_t cb_addr = engine_load_u64((const uint8_t *)(cbs + i));
         if (cb_addr == 0u) continue;
+        const uint32_t slot = start_slot + i;
+        const uint64_t bit = slot < 64u ? (1ull << slot) : 0ull;
         uint8_t *cb = (uint8_t *)(uintptr_t)cb_addr;
         const uint64_t want = bit | stage_flag;
         const uint32_t want_lo = (uint32_t)want;
@@ -5236,6 +5304,2098 @@ static void native_find_chr_rc(BbCpu *cpu) {
     r->rip = engine_pop_ret_rc(r);
 }
 
+/* ---- DL::vsnwprintf (0x20e59f0, 2232 B) ---- */
+typedef struct {
+    int32_t gp_offset;
+    int32_t fp_offset;
+    uint8_t *overflow_arg_area;
+    uint8_t *reg_save_area;
+} EngSysVVaList;
+
+static inline uint64_t vsnw_va_pop_gp(EngSysVVaList *ap) {
+    const uint8_t *slot;
+    if ((uint32_t)ap->gp_offset <= 40u) {
+        slot = ap->reg_save_area + (int64_t)ap->gp_offset;
+        ap->gp_offset += 8;
+    } else {
+        slot = ap->overflow_arg_area;
+        ap->overflow_arg_area += 8;
+    }
+    return engine_load_u64(slot);
+}
+
+static inline void vsnw_emit_char(uint8_t *ctx, uint16_t ch) {
+    engine_store_i32(ctx + 0x10u, engine_load_i32(ctx + 0x10u) - 1);
+    uint64_t out = engine_load_u64(ctx + 0x08u);
+    if (ctx[0x28u] == 0u) {
+        engine_store_u16((uint8_t *)(uintptr_t)out, ch);
+    }
+    engine_store_u64(ctx + 0x08u, out + 2u);
+}
+
+/* Exact match to 0x20e6f00 (DL::emit_num_padded). */
+static void vsnw_emit_num_padded(uint8_t *ctx, const uint16_t *s, int32_t len) {
+    int32_t width = engine_load_i32(ctx + 0x1cu);
+    int32_t prec = engine_load_i32(ctx + 0x20u);
+    const uint32_t flags = engine_load_u32(ctx + 0x18u);
+    if (s[0] == '0' && len == 1 && prec == 0) {
+        len = (int32_t)((flags >> 8) & 1u);
+    }
+    const int32_t min_digits = prec >= len ? prec : len;
+    const int32_t rem = engine_load_i32(ctx + 0x10u);
+    if (rem < width || rem < min_digits) return;
+
+    uint16_t sign = 0u;
+    if (s[0] == '+' || s[0] == '-') {
+        sign = s[0];
+        ++s;
+        --len;
+        --width;
+    } else if (flags & 0x08u) {
+        sign = ' ';
+        --width;
+    }
+
+    if (prec == -1 && (flags & 0x01u)) {
+        prec = width;
+    }
+    const int32_t pad_base = prec >= len ? prec : len;
+    int32_t pad_spaces = width - pad_base;
+    if ((flags & 0x10u) == 0u) {
+        if (pad_spaces > 0) {
+            for (int32_t i = 0; i < pad_spaces; ++i) {
+                vsnw_emit_char(ctx, ' ');
+            }
+        }
+        pad_spaces = -1;
+    }
+    if (sign != 0u) {
+        vsnw_emit_char(ctx, sign);
+    }
+    if (flags & 0x20u) {
+        while (s[0] == '0' || s[0] == 'X' || s[0] == 'x') {
+            vsnw_emit_char(ctx, *s++);
+            --pad_spaces;
+            --len;
+            --prec;
+        }
+    }
+    while (prec > len) {
+        vsnw_emit_char(ctx, '0');
+        --prec;
+    }
+    while (len > 0) {
+        vsnw_emit_char(ctx, *s++);
+        --len;
+    }
+    while (pad_spaces > 0) {
+        vsnw_emit_char(ctx, ' ');
+        --pad_spaces;
+    }
+}
+
+/* Exact match to 0x20e70e0 (DL::fmt_int). */
+static void vsnw_fmt_int(BbCpu *cpu, uint8_t *ctx, uint16_t spec, EngSysVVaList *ap) {
+    uint32_t radix = 10u;
+    uint32_t flags = engine_load_u32(ctx + 0x18u);
+    switch (spec) {
+        case 'b': flags &= ~0x08u; radix = 2u; break;
+        case 'd':
+        case 'i': flags |= 0x02u; break;
+        case 'o': flags &= ~0x08u; radix = 8u; break;
+        case 'u': flags &= ~0x08u; radix = 10u; break;
+        case 'x': flags &= ~0x08u; radix = 16u; break;
+        default: break;
+    }
+    engine_store_u32(ctx + 0x18u, flags);
+
+    const uint16_t len_mod = engine_load_u16(ctx + 0x26u);
+    uint64_t val;
+    if (len_mod == 'l' || len_mod == 'L' || len_mod == 'I') {
+        val = vsnw_va_pop_gp(ap);
+    } else if (flags & 0x02u) {
+        val = (uint64_t)(int64_t)(int32_t)vsnw_va_pop_gp(ap);
+    } else {
+        val = (uint64_t)(uint32_t)vsnw_va_pop_gp(ap);
+    }
+
+    if ((flags & 0x20u) && val == 0u) {
+        flags &= ~0x20u;
+        if (spec == 'o') flags |= 0x100u;
+        engine_store_u32(ctx + 0x18u, flags);
+    }
+
+    uint16_t tmp[72];
+    const int32_t len = (int32_t)format_int_core(tmp, val, radix, flags);
+    if ((uint32_t)len >= 72u && cpu != NULL) {
+        eng_call_abi3(cpu, g_engine_image_base + ENG_EVENT_FLAG_ASSERT_OFFSET,
+                      g_engine_image_base + 0x493df80ull, 0x1b9ull,
+                      g_engine_image_base + 0x493dfddull);
+    }
+    if (len != 0) {
+        vsnw_emit_num_padded(ctx, tmp, len);
+    }
+}
+
+/* Exact match to 0x20e62b0 (DL::fmt_string_s). Only %hS formats narrow char*. */
+static void vsnw_fmt_string_s(uint8_t *ctx, EngSysVVaList *ap) {
+    const uint32_t flags = engine_load_u32(ctx + 0x18u);
+    const uint16_t len_mod = engine_load_u16(ctx + 0x26u);
+    const uint64_t ptr = vsnw_va_pop_gp(ap);
+    if ((flags & 0x40u) && len_mod == 'h' && ptr != 0u) {
+        const char *ns = (const char *)(uintptr_t)ptr;
+        const int32_t slen = (int32_t)strlen(ns);
+        const int32_t rem0 = engine_load_i32(ctx + 0x10u);
+        const int32_t width0 = engine_load_i32(ctx + 0x1cu);
+        const uint32_t prec = engine_load_u32(ctx + 0x20u);
+        int32_t emit = (rem0 > slen) ? slen : (rem0 - 1);
+        if ((uint32_t)emit > prec) emit = (int32_t)prec;
+        if (rem0 < width0) return;
+
+        int32_t width = width0;
+        if ((flags & 0x10u) == 0u) {
+            const uint16_t fill = (uint16_t)(((flags << 4) & 0x10u) | 0x20u);
+            while (emit < width && engine_load_i32(ctx + 0x10u) > 0) {
+                vsnw_emit_char(ctx, fill);
+                --width;
+            }
+        }
+        while (emit > 0 && engine_load_i32(ctx + 0x10u) > 0) {
+            vsnw_emit_char(ctx, (uint16_t)(int16_t)(int8_t)*ns++);
+            --emit;
+            --width;
+        }
+        while (width > 0 && engine_load_i32(ctx + 0x10u) > 0) {
+            vsnw_emit_char(ctx, ' ');
+            --width;
+        }
+        return;
+    }
+    vsnprintf_wide_core(ctx, (const uint16_t *)(uintptr_t)ptr);
+}
+
+static inline uint16_t vsnw_ascii_lower(uint16_t ch, uint32_t *flags) {
+    if (ch >= 'A' && ch <= 'Z') {
+        *flags |= 0x40u;
+        return (uint16_t)(ch + 32u);
+    }
+    return ch;
+}
+
+static int32_t vsnwprintf_core(BbCpu *cpu, uint16_t *dst, size_t max_chars,
+                               const uint16_t *fmt, const void *caller_ap) {
+    uint8_t ctx[0x30];
+    memset(ctx, 0, sizeof(ctx));
+    const int32_t initial_cap = (int32_t)max_chars;
+    engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)fmt);
+    engine_store_u64(ctx + 0x08u, (uint64_t)(uintptr_t)dst);
+    engine_store_i32(ctx + 0x10u, initial_cap);
+    engine_store_i32(ctx + 0x14u, initial_cap);
+    ctx[0x28u] = (dst == NULL) ? 1u : 0u;
+
+    EngSysVVaList ap;
+    memcpy(&ap, caller_ap, sizeof(ap));
+
+    for (;;) {
+        const uint16_t *cur = (const uint16_t *)(uintptr_t)engine_load_u64(ctx + 0x00u);
+        const int32_t rem0 = engine_load_i32(ctx + 0x10u);
+        const int32_t slen = (int32_t)eng_utf16_len(cur);
+        const int32_t limit = (rem0 <= slen) ? (rem0 - 1) : slen;
+        int32_t copied = 0;
+
+        uint16_t ch = *cur;
+        while (ch != 0u && ch != '%') {
+            if (limit - copied <= 0) goto finish;
+            if (ctx[0x28u] == 0u) {
+                uint64_t out = engine_load_u64(ctx + 0x08u);
+                engine_store_u16((uint8_t *)(uintptr_t)out, ch);
+                engine_store_u64(ctx + 0x08u, out + 2u);
+            }
+            ++cur;
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            ++copied;
+            engine_store_i32(ctx + 0x10u, rem0 - copied);
+            ch = *cur;
+        }
+        if (ch == 0u) goto finish;
+
+        const int32_t rem_before_spec = rem0 - copied;
+        ++cur;
+        uint32_t flags = 0u;
+        for (;;) {
+            ch = *cur;
+            if (ch == ' ') flags |= 0x08u;
+            else if (ch == '#') flags |= 0x20u;
+            else if (ch == '+') flags |= 0x04u;
+            else if (ch == '-') flags |= 0x10u;
+            else if (ch == '0') flags |= 0x01u;
+            else break;
+            ++cur;
+        }
+        engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+        engine_store_u32(ctx + 0x18u, flags);
+
+        int32_t width = -1;
+        if (*cur >= '0' && *cur <= '9') {
+            width = 0;
+            do {
+                width = width * 10 + (int32_t)(*cur - '0');
+                ++cur;
+            } while (*cur >= '0' && *cur <= '9');
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+        } else if (*cur == '*') {
+            ++cur;
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            width = (int32_t)vsnw_va_pop_gp(&ap);
+            if (width < 0) {
+                width = -width;
+                flags |= 0x10u;
+                engine_store_u32(ctx + 0x18u, flags);
+            }
+        }
+        engine_store_i32(ctx + 0x1cu, width);
+
+        int32_t prec = -1;
+        if (*cur == '.') {
+            ++cur;
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            if (*cur >= '0' && *cur <= '9') {
+                prec = 0;
+                do {
+                    prec = prec * 10 + (int32_t)(*cur - '0');
+                    ++cur;
+                } while (*cur >= '0' && *cur <= '9');
+                engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            } else if (*cur == '*') {
+                ++cur;
+                engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+                prec = (int32_t)vsnw_va_pop_gp(&ap);
+            }
+            if (prec < 0) prec = 0;
+        }
+        engine_store_i32(ctx + 0x20u, prec);
+
+        uint16_t len_mod = 0u;
+        const uint16_t lm = *cur;
+        if (lm == 'L' || lm == 'h' || lm == 'l' || lm == 'w') {
+            len_mod = lm;
+            ++cur;
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+        } else if (lm == 'I') {
+            if (cur[1] == '6' && cur[2] == '4') {
+                len_mod = 'I';
+                cur += 3;
+                engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            }
+        } else if (lm == 'Z') {
+            len_mod = 'Z';
+            const uint16_t nx = cur[1];
+            if (nx == 'X' || nx == 'b' || nx == 'd' || nx == 'i' ||
+                nx == 'o' || nx == 'u' || nx == 'x') {
+                ++cur;
+                engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+            }
+        }
+        if (*cur == 'l') {
+            len_mod = 'L';
+            ++cur;
+            engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+        }
+        engine_store_u16(ctx + 0x26u, len_mod);
+
+        if (rem_before_spec < width) goto finish;
+
+        const uint16_t raw_spec = *cur++;
+        engine_store_u64(ctx + 0x00u, (uint64_t)(uintptr_t)cur);
+        const uint16_t spec = vsnw_ascii_lower(raw_spec, &flags);
+        engine_store_u32(ctx + 0x18u, flags);
+        engine_store_u16(ctx + 0x24u, spec);
+        if (spec == 0u) goto finish;
+
+        switch (spec) {
+            case 'b':
+            case 'd':
+            case 'i':
+            case 'o':
+            case 'u':
+            case 'x':
+                vsnw_fmt_int(cpu, ctx, spec, &ap);
+                break;
+            case 'e':
+            case 'f':
+            case 'g':
+                if (cpu != NULL) {
+                    eng_call_abi3(cpu, g_engine_image_base + 0x20e6450ull,
+                                  (uintptr_t)ctx, (uint64_t)spec, (uintptr_t)&ap);
+                }
+                break;
+            case 's':
+                vsnw_fmt_string_s(ctx, &ap);
+                break;
+            case 'c': {
+                const uint16_t cval = (uint16_t)vsnw_va_pop_gp(&ap);
+                const int32_t w = width < 0 ? 1 : width;
+                if (rem_before_spec < w) break;
+                if ((flags & 0x10u) == 0u) {
+                    const uint16_t fill = (uint16_t)(((flags << 4) & 0x10u) | 0x20u);
+                    for (int32_t i = 1; i < w; ++i) vsnw_emit_char(ctx, fill);
+                    vsnw_emit_char(ctx, cval);
+                } else {
+                    vsnw_emit_char(ctx, cval);
+                    for (int32_t i = 1; i < w; ++i) vsnw_emit_char(ctx, ' ');
+                }
+                break;
+            }
+            case 'n': {
+                const uint64_t ptr = vsnw_va_pop_gp(&ap);
+                const int32_t written = initial_cap - rem_before_spec;
+                if (len_mod == 'l') {
+                    engine_store_u64((uint8_t *)(uintptr_t)ptr, (uint64_t)(int64_t)written);
+                } else {
+                    engine_store_i32((uint8_t *)(uintptr_t)ptr, written);
+                }
+                break;
+            }
+            case 'p': {
+                if (width == -1) {
+                    engine_store_i32(ctx + 0x1cu, 16);
+                    engine_store_u32(ctx + 0x18u, flags | 0x01u);
+                }
+                const uint64_t ptr = vsnw_va_pop_gp(&ap);
+                uint16_t tmp[32];
+                const int32_t len = (int32_t)format_int_core(
+                    tmp, ptr, 16u, engine_load_u32(ctx + 0x18u));
+                if ((uint32_t)len >= 32u && cpu != NULL) {
+                    eng_call_abi3(cpu, g_engine_image_base + ENG_EVENT_FLAG_ASSERT_OFFSET,
+                                  g_engine_image_base + 0x493df80ull, 0x38eull,
+                                  g_engine_image_base + 0x493dfddull);
+                }
+                if (len != 0) vsnw_emit_num_padded(ctx, tmp, len);
+                break;
+            }
+            default: {
+                if (rem_before_spec > 0) {
+                    vsnw_emit_char(ctx, raw_spec);
+                }
+                break;
+            }
+        }
+    }
+
+finish: {
+    int32_t rem = engine_load_i32(ctx + 0x10u);
+    if (rem > 0) {
+        if (ctx[0x28u] == 0u) {
+            uint64_t out = engine_load_u64(ctx + 0x08u);
+            engine_store_u16((uint8_t *)(uintptr_t)out, 0u);
+            engine_store_u64(ctx + 0x08u, out + 2u);
+        }
+        --rem;
+        engine_store_i32(ctx + 0x10u, rem);
+    }
+    return (int32_t)((uint32_t)initial_cap + ~(uint32_t)rem);
+}
+}
+
+static ABI int32_t native_vsnwprintf(uint16_t *dst, size_t max_chars,
+                                     const uint16_t *fmt, const void *ap) {
+    return vsnwprintf_core(NULL, dst, max_chars, fmt, ap);
+}
+
+static void native_vsnwprintf_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    const int32_t ret = vsnwprintf_core(cpu, (uint16_t *)(uintptr_t)r->r[7],
+                                        (size_t)r->r[6],
+                                        (const uint16_t *)(uintptr_t)r->r[2],
+                                        (const void *)(uintptr_t)r->r[1]);
+    r->r[0] = (uint64_t)(uint32_t)ret;
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ---- GXDrawContext::commitPendingState (0x219fcf0, 7286 B, pure leaf) ---- */
+static inline void gx_or_bits_128(uint8_t *ctx, size_t off, uint32_t lo, uint32_t hi) {
+    if (lo < 64u) {
+        const uint32_t end_lo = hi < 64u ? hi : 64u;
+        const uint32_t n = end_lo - lo;
+        const uint64_t m = (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << lo;
+        engine_store_u64(ctx + off, engine_load_u64(ctx + off) | m);
+    }
+    if (hi > 64u) {
+        const uint32_t start_hi = lo > 64u ? lo - 64u : 0u;
+        const uint32_t n = (hi - 64u) - start_hi;
+        const uint64_t m = (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << start_hi;
+        engine_store_u64(ctx + off + 8u, engine_load_u64(ctx + off + 8u) | m);
+    }
+}
+
+static inline void gx_or_bits_64_shifted(uint8_t *ctx, size_t off, uint32_t lo,
+                                         uint32_t hi, uint32_t shift) {
+    const uint32_t n = hi - lo;
+    const uint64_t m = (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << ((lo + shift) & 63u);
+    engine_store_u64(ctx + off, engine_load_u64(ctx + off) | m);
+}
+
+static inline void gx_mark_cb_bound(uint8_t *cb, uint32_t slot, uint32_t stage_flag) {
+    const uint64_t want = (slot < 64u ? (1ull << slot) : 0ull) | (uint64_t)stage_flag;
+    const uint32_t want_lo = (uint32_t)want;
+    const uint32_t want_hi = (uint32_t)(want >> 32);
+    const uint32_t cur_lo = engine_load_u32(cb + 0x44u);
+    const uint32_t cur_hi = want_hi != 0u ? engine_load_u32(cb + 0x48u) : 0u;
+    if ((cur_lo & want_lo) != want_lo || (cur_hi & want_hi) != want_hi) {
+        if (want_hi != 0u) {
+            __atomic_fetch_or((uint32_t *)(cb + 0x48u), want_hi, __ATOMIC_SEQ_CST);
+        }
+        if (want_lo != 0u) {
+            __atomic_fetch_or((uint32_t *)(cb + 0x44u), want_lo, __ATOMIC_SEQ_CST);
+        }
+    }
+}
+
+static inline void gx_flush_stage_cb(uint8_t *self, uint8_t *ctx, size_t range_off,
+                                     size_t mask_off, size_t src_off, size_t dst_off,
+                                     size_t dirty_off, uint32_t cb_flag) {
+    uint32_t cur = engine_load_u32(self + range_off);
+    const uint32_t hi = engine_load_u32(self + range_off + 4u);
+    if (cur < hi) {
+        const uint64_t mask = engine_load_u64(self + mask_off);
+        const uint64_t hi_mask = hi >= 64u ? ~0ull : ((1ull << hi) - 1ull);
+        while (cur < hi) {
+            const uint64_t after_cur = (cur + 1u) >= 64u
+                ? 0ull : (~mask & hi_mask & (~0ull << (cur + 1u)));
+            const uint32_t end = after_cur ? (uint32_t)__builtin_ctzll(after_cur) : hi;
+            gx_or_bits_64_shifted(ctx, dirty_off, cur, end, 16u);
+            for (uint32_t i = cur; i < end; ++i) {
+                uint8_t *cb = (uint8_t *)(uintptr_t)engine_load_u64(self + src_off + (size_t)i * 8u);
+                if (cb != NULL) gx_mark_cb_bound(cb, i, cb_flag);
+            }
+            memcpy(ctx + dst_off + (size_t)cur * 8u,
+                   self + src_off + (size_t)cur * 8u,
+                   (size_t)(end - cur) * 8u);
+            const uint64_t next_bits = (end + 1u) >= 64u
+                ? 0ull : (mask & hi_mask & (~0ull << (end + 1u)));
+            cur = next_bits ? (uint32_t)__builtin_ctzll(next_bits) : hi;
+        }
+    }
+    engine_store_u64(self + range_off, 14ull);
+}
+
+static inline void gx_flush_stage_u64(uint8_t *self, uint8_t *ctx, size_t range_off,
+                                      size_t mask_off, size_t src_off, size_t dst_off,
+                                      size_t dirty_off, int is_128, uint32_t reset_val) {
+    uint32_t cur = engine_load_u32(self + range_off);
+    const uint32_t hi = engine_load_u32(self + range_off + 4u);
+    if (cur < hi) {
+        const uint64_t mask = engine_load_u64(self + mask_off);
+        const uint64_t hi_mask = hi >= 64u ? ~0ull : ((1ull << hi) - 1ull);
+        while (cur < hi) {
+            const uint64_t after_cur = (cur + 1u) >= 64u
+                ? 0ull : (~mask & hi_mask & (~0ull << (cur + 1u)));
+            const uint32_t end = after_cur ? (uint32_t)__builtin_ctzll(after_cur) : hi;
+            if (is_128) {
+                gx_or_bits_128(ctx, dirty_off, cur, end);
+            } else {
+                gx_or_bits_64_shifted(ctx, dirty_off, cur, end, 0u);
+            }
+            memcpy(ctx + dst_off + (size_t)cur * 8u,
+                   self + src_off + (size_t)cur * 8u,
+                   (size_t)(end - cur) * 8u);
+            const uint64_t next_bits = (end + 1u) >= 64u
+                ? 0ull : (mask & hi_mask & (~0ull << (end + 1u)));
+            cur = next_bits ? (uint32_t)__builtin_ctzll(next_bits) : hi;
+        }
+    }
+    engine_store_u64(self + range_off, (uint64_t)reset_val);
+}
+
+static inline void gx_inline_update_default_vp(uint8_t *self, uint8_t *ctx) {
+    uint32_t shift = 0u;
+    const uint8_t *surf = NULL;
+    uint8_t *rt = (uint8_t *)(uintptr_t)engine_load_u64(self + 0x18u);
+    if (rt != NULL) {
+        surf = (const uint8_t *)(uintptr_t)engine_load_u64(rt + 0x08u);
+        shift = engine_load_u32(rt + 0x44u);
+    } else {
+        uint8_t *ds = (uint8_t *)(uintptr_t)engine_load_u64(self + 0x58u);
+        if (ds == NULL) return;
+        surf = (const uint8_t *)(uintptr_t)engine_load_u64(ds + 0x08u);
+        shift = engine_load_u32(ds + 0x50u);
+    }
+    float dims[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (surf[0x38u] == 3u) {
+        const uint32_t w = (uint32_t)engine_load_u16(surf + 0x44u) >> (shift & 31u);
+        const uint32_t h = (uint32_t)engine_load_u16(surf + 0x46u) >> (shift & 31u);
+        dims[2] = (float)w;
+        dims[3] = (float)h;
+    }
+    uint32_t nv = engine_load_u32(self + 0xc8u);
+    if (nv <= 1u) nv = 1u;
+    engine_store_u32(self + 0xc8u, nv);
+    memcpy(self + 0xccu, dims, 16u);
+    engine_store_u64(self + 0xdcu, 0x3f80000000000000ull);
+    engine_store_u32(ctx + 0xb550u, engine_load_u32(ctx + 0xb550u) | 1u);
+    engine_store_u32(ctx + 0xbbf8u, 1u);
+    memcpy(ctx + 0xb978u, dims, 16u);
+    engine_store_u64(ctx + 0xb988u, 0x3f80000000000000ull);
+}
+
+static void gx_commit_pending_state_core(uint8_t *self) {
+    uint8_t *ctx = (uint8_t *)(uintptr_t)engine_load_u64(self + 0x08u);
+    uint64_t dirty = engine_load_u64(self + 0x1670u);
+
+    if (dirty & 0x02ull) {
+        const uint32_t nrt = engine_load_u32(self + 0x10u);
+        const uint64_t ds = engine_load_u64(self + 0x58u);
+        const uint32_t uav_start = engine_load_u32(self + 0x60u);
+        const uint32_t uav_count = engine_load_u32(self + 0x64u);
+        ctx[0xb656u] = (uint8_t)nrt;
+        if (nrt != 0u) memcpy(ctx + 0xbc10u, self + 0x18u, (size_t)nrt * 8u);
+        engine_store_u64(ctx + 0xbc50u, ds);
+        if (uav_count != 0u) {
+            memcpy(ctx + 0xbc58u + (size_t)uav_start * 8u,
+                   self + 0x68u + (size_t)uav_start * 8u,
+                   (size_t)uav_count * 8u);
+        }
+    } else if (dirty & 0x01ull) {
+        const uint32_t nrt = engine_load_u32(self + 0x10u);
+        const uint64_t ds = engine_load_u64(self + 0x58u);
+        ctx[0xb656u] = (uint8_t)nrt;
+        if (nrt != 0u) memcpy(ctx + 0xbc10u, self + 0x18u, (size_t)nrt * 8u);
+        engine_store_u64(ctx + 0xbc50u, ds);
+        ctx[0xbcb5u] = (uint8_t)nrt;
+    }
+
+    if (dirty & 0x04ull) {
+        uint32_t nv = engine_load_u32(self + 0xc8u);
+        if (nv == 0u) {
+            gx_inline_update_default_vp(self, ctx);
+            nv = engine_load_u32(self + 0xc8u);
+        }
+        const uint32_t mask = (nv >= 32u ? 0xffffffffu : ((1u << nv) - 1u));
+        engine_store_u32(ctx + 0xb550u, engine_load_u32(ctx + 0xb550u) | mask);
+        engine_store_u32(ctx + 0xbbf8u, nv);
+        if (nv != 0u) memcpy(ctx + 0xb978u, self + 0xccu, (size_t)nv * 24u);
+    }
+
+    if (dirty & 0x08ull) {
+        uint32_t ns = engine_load_u32(self + 0x18cu);
+        if (ns == 0u) {
+            uint8_t *rt = (uint8_t *)(uintptr_t)engine_load_u64(self + 0x18u);
+            if (rt != NULL) {
+                uint8_t sc[16] = {0};
+                const uint8_t *surf = (const uint8_t *)(uintptr_t)engine_load_u64(rt + 0x08u);
+                if (surf[0x38u] == 3u) {
+                    const uint32_t w = (uint32_t)engine_load_u16(surf + 0x44u);
+                    const uint32_t h = (uint32_t)engine_load_u16(surf + 0x46u);
+                    engine_store_u32(sc + 8u, w);
+                    engine_store_u32(sc + 12u, h);
+                }
+                engine_store_u32(self + 0x18cu, 1u);
+                memcpy(self + 0x190u, sc, 16u);
+                engine_store_u32(ctx + 0xb554u, engine_load_u32(ctx + 0xb554u) | 1u);
+                engine_store_u32(ctx + 0xbbfcu, 1u);
+                memcpy(ctx + 0xbaf8u, sc, 16u);
+                ns = 1u;
+            }
+        }
+        const uint32_t mask = (ns >= 32u ? 0xffffffffu : ((1u << ns) - 1u));
+        engine_store_u32(ctx + 0xb554u, engine_load_u32(ctx + 0xb554u) | mask);
+        engine_store_u32(ctx + 0xbbfcu, ns);
+        if (ns != 0u) memcpy(ctx + 0xbaf8u, self + 0x190u, (size_t)ns * 16u);
+    }
+
+    if (dirty & (1ull << 32)) {
+        const uint32_t nvb = engine_load_u32(self + 0x250u);
+        if (nvb != 0u) memcpy(ctx + 0x2920u, self + 0x240u, (size_t)nvb * 4u);
+        const uint64_t vb_mask = (0x0010000000000000ull << (nvb & 63u)) + 0xfff0000000000000ull;
+        engine_store_u64(ctx + 0x1338u, engine_load_u64(ctx + 0x1338u) | vb_mask);
+        if (nvb != 0u) memcpy(ctx + 0xb950u, self + 0x220u, (size_t)nvb * 8u);
+    }
+
+    if (dirty & 0x10ull) {
+        engine_store_u64(ctx + 0xbc08u, engine_load_u64(self + 0x210u));
+        ctx[0xbcb4u] = self[0x218u];
+        dirty &= ~0x10ull;
+        engine_store_u64(self + 0x1670u, dirty);
+    }
+    if (dirty & 0x40ull) {
+        engine_store_u64(ctx + 0xbc00u, engine_load_u64(self + 0x480u));
+        memcpy(ctx + 0xbc98u, self + 0x488u, 16u);
+        engine_store_u32(ctx + 0xbcb0u, engine_load_u32(self + 0x498u));
+        dirty &= ~0x40ull;
+        engine_store_u64(self + 0x1670u, dirty);
+    }
+    if (dirty & 0x20ull) {
+        engine_store_u64(ctx + 0xb970u, engine_load_u64(self + 0x258u));
+        dirty &= ~0x20ull;
+        engine_store_u64(self + 0x1670u, dirty);
+    }
+
+    /* Vertex stage (bits 9, 8, 7, 10) */
+    if (dirty & 0x200ull) {
+        gx_flush_stage_u64(self, ctx, 0x778u, 0x16a0u, 0x6f8u, 0xbcc8u, 0x78u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x100ull) {
+        gx_flush_stage_cb(self, ctx, 0x6f0u, 0x1698u, 0x680u, 0xc148u, 0x78u, 0x10000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x80ull) {
+        gx_flush_stage_u64(self, ctx, 0x678u, 0x1690u, 0x4a0u, 0xbd48u, 0x68u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x400ull) {
+        engine_store_u64(ctx + 0xc1b8u, engine_load_u64(self + 0x780u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    /* Pixel stage (bits 13, 12, 11, 14) */
+    if (dirty & 0x2000ull) {
+        gx_flush_stage_u64(self, ctx, 0xa60u, 0x16b8u, 0x9e0u, 0xd0a8u, 0x1978u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x1000ull) {
+        gx_flush_stage_cb(self, ctx, 0x9d8u, 0x16b0u, 0x968u, 0xd528u, 0x1978u, 0x100000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x800ull) {
+        gx_flush_stage_u64(self, ctx, 0x960u, 0x16a8u, 0x788u, 0xd128u, 0x1968u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x4000ull) {
+        engine_store_u64(ctx + 0xd598u, engine_load_u64(self + 0xa68u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    /* Hull stage (bits 17, 16, 15, 18) */
+    if (dirty & 0x20000ull) {
+        gx_flush_stage_u64(self, ctx, 0xd48u, 0x16d0u, 0xcc8u, 0xcbb0u, 0x1338u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x10000ull) {
+        gx_flush_stage_cb(self, ctx, 0xcc0u, 0x16c8u, 0xc50u, 0xd030u, 0x1338u, 0x80000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x8000ull) {
+        gx_flush_stage_u64(self, ctx, 0xc48u, 0x16c0u, 0xa70u, 0xcc30u, 0x1328u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x40000ull) {
+        engine_store_u64(ctx + 0xd0a0u, engine_load_u64(self + 0xd50u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    /* Domain stage (bits 21, 20, 19, 22) */
+    if (dirty & 0x200000ull) {
+        gx_flush_stage_u64(self, ctx, 0x1030u, 0x16e8u, 0xfb0u, 0xc6b8u, 0xcf8u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x100000ull) {
+        gx_flush_stage_cb(self, ctx, 0xfa8u, 0x16e0u, 0xf38u, 0xcb38u, 0xcf8u, 0x40000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x80000ull) {
+        gx_flush_stage_u64(self, ctx, 0xf30u, 0x16d8u, 0xd58u, 0xc738u, 0xce8u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x400000ull) {
+        engine_store_u64(ctx + 0xcba8u, engine_load_u64(self + 0x1038u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    /* Geometry stage (bits 25, 24, 23, 26) */
+    if (dirty & 0x2000000ull) {
+        gx_flush_stage_u64(self, ctx, 0x1318u, 0x1700u, 0x1298u, 0xc1c0u, 0x6b8u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x1000000ull) {
+        gx_flush_stage_cb(self, ctx, 0x1290u, 0x16f8u, 0x1220u, 0xc640u, 0x6b8u, 0x20000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x800000ull) {
+        gx_flush_stage_u64(self, ctx, 0x1218u, 0x16f0u, 0x1040u, 0xc240u, 0x6a8u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x4000000ull) {
+        engine_store_u64(ctx + 0xc6b0u, engine_load_u64(self + 0x1320u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    /* Compute stage (bits 29, 28, 27, 30, 31) */
+    if (dirty & 0x20000000ull) {
+        gx_flush_stage_u64(self, ctx, 0x1600u, 0x1718u, 0x1580u, 0xd5a0u, 0x1fb8u, 0, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x10000000ull) {
+        gx_flush_stage_cb(self, ctx, 0x1578u, 0x1710u, 0x1508u, 0xda20u, 0x1fb8u, 0x200000u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x8000000ull) {
+        gx_flush_stage_u64(self, ctx, 0x1500u, 0x1708u, 0x1328u, 0xd620u, 0x1fa8u, 1, 0x3bu);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x40000000ull) {
+        engine_store_u64(ctx + 0xda90u, engine_load_u64(self + 0x1608u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & 0x80000000ull) {
+        uint32_t cur = engine_load_u32(self + 0x1688u);
+        const uint32_t hi = engine_load_u32(self + 0x168cu);
+        if (cur < hi) {
+            const uint64_t mask = engine_load_u64(self + 0x1720u);
+            const uint64_t hi_mask = hi >= 64u ? ~0ull : ((1ull << hi) - 1ull);
+            while (cur < hi) {
+                const uint64_t after_cur = (cur + 1u) >= 64u
+                    ? 0ull : (~mask & hi_mask & (~0ull << (cur + 1u)));
+                const uint32_t end = after_cur ? (uint32_t)__builtin_ctzll(after_cur) : hi;
+                gx_or_bits_64_shifted(ctx, 0x1fb8u, cur, end, 0x24u);
+                memcpy(ctx + 0x1fd0u + (size_t)cur * 4u,
+                       self + 0x1650u + (size_t)cur * 4u,
+                       (size_t)(end - cur) * 4u);
+                memcpy(ctx + 0xda98u + (size_t)cur * 8u,
+                       self + 0x1610u + (size_t)cur * 8u,
+                       (size_t)(end - cur) * 8u);
+                const uint64_t next_bits = (end + 1u) >= 64u
+                    ? 0ull : (mask & hi_mask & (~0ull << (end + 1u)));
+                cur = next_bits ? (uint32_t)__builtin_ctzll(next_bits) : hi;
+            }
+        }
+        engine_store_u64(self + 0x1688u, 8ull);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+
+    if (dirty & (1ull << 36)) {
+        engine_store_u64(ctx + 0xb730u, engine_load_u64(self + 0x260u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & (1ull << 35)) {
+        engine_store_u32(ctx + 0xb738u, engine_load_u32(self + 0x268u));
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & (1ull << 33)) {
+        memcpy(ctx + 0xb740u, self + 0x270u, 16u);
+        dirty = engine_load_u64(self + 0x1670u);
+    }
+    if (dirty & (1ull << 34)) {
+        uint32_t cur = engine_load_u32(self + 0x1680u);
+        const uint32_t hi = engine_load_u32(self + 0x1684u);
+        if (cur < hi) {
+            const uint64_t mask = engine_load_u64(self + 0x1678u);
+            const uint64_t hi_mask = hi >= 64u ? ~0ull : ((1ull << hi) - 1ull);
+            while (cur < hi) {
+                const uint64_t after_cur = (cur + 1u) >= 64u
+                    ? 0ull : (~mask & hi_mask & (~0ull << (cur + 1u)));
+                const uint32_t end = after_cur ? (uint32_t)__builtin_ctzll(after_cur) : hi;
+                const uint32_t n = end - cur;
+                const uint32_t m = (n >= 32u ? 0xffffffffu : ((1u << n) - 1u)) << (cur & 31u);
+                engine_store_u32(ctx + 0x25f0u, engine_load_u32(ctx + 0x25f0u) | m);
+                memcpy(ctx + 0xb750u + (size_t)cur * 8u,
+                       self + 0x280u + (size_t)cur * 8u,
+                       (size_t)n * 8u);
+                memcpy(ctx + 0xb850u + (size_t)cur * 4u,
+                       self + 0x380u + (size_t)cur * 4u,
+                       (size_t)n * 4u);
+                memcpy(ctx + 0xb8d0u + (size_t)cur * 4u,
+                       self + 0x400u + (size_t)cur * 4u,
+                       (size_t)n * 4u);
+                const uint64_t next_bits = (end + 1u) >= 64u
+                    ? 0ull : (mask & hi_mask & (~0ull << (end + 1u)));
+                cur = next_bits ? (uint32_t)__builtin_ctzll(next_bits) : hi;
+            }
+        }
+    }
+
+    memset(self + 0x1670u, 0, 0xb8u);
+    engine_store_u32(self + 0x1680u, 14u);
+    engine_store_u32(self + 0x1684u, 0u);
+    engine_store_u64(self + 0x1688u, 8ull);
+}
+
+static ABI void native_gx_commit_pending_state(uint8_t *self) {
+    gx_commit_pending_state_core(self);
+}
+
+static void native_gx_commit_pending_state_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    gx_commit_pending_state_core((uint8_t *)(uintptr_t)r->r[7]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ---- Scaleform bitstream readers: 0x401f0 (412 B) & 0x3ec10 (196 B) ---- */
+static uint32_t scaleform_read_bits_core(uint8_t *self, uint32_t count) {
+    const uint32_t bit_pos = engine_load_u32(self + 0x18u);
+    const uint32_t mask = (1u << ((8u - bit_pos) & 31u)) - 1u;
+    const uint32_t total = bit_pos + count;
+    const uint8_t *data = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x00u);
+    uint64_t pos = engine_load_u64(self + 0x10u);
+
+    uint32_t out = 0u;
+    if (count == 0u || count > 32u) {
+        engine_store_u64(self + 0x10u, pos + 1u);
+        engine_store_u32(self + 0x18u, 0u);
+        return 0u;
+    }
+
+    uint32_t bytes_used = 0u;
+    if (count <= 8u) {
+        out = (uint32_t)data[pos] & mask;
+        if (total <= 8u) {
+            bytes_used = 1u;
+        } else {
+            out = (out << 8) | (uint32_t)data[pos + 1u];
+            pos += 1u;
+            bytes_used = 2u;
+        }
+    } else if (count <= 16u) {
+        const uint32_t b0 = (uint32_t)data[pos] & mask;
+        if (total <= 16u) {
+            out = (b0 << 8) | (uint32_t)data[pos + 1u];
+            pos += 1u;
+            bytes_used = 2u;
+        } else {
+            out = (b0 << 16) | ((uint32_t)data[pos + 1u] << 8) | (uint32_t)data[pos + 2u];
+            pos += 2u;
+            bytes_used = 3u;
+        }
+    } else if (count <= 24u) {
+        const uint32_t b0 = (uint32_t)data[pos] & mask;
+        if (total <= 24u) {
+            out = (b0 << 16) | ((uint32_t)data[pos + 1u] << 8) | (uint32_t)data[pos + 2u];
+            pos += 2u;
+            bytes_used = 3u;
+        } else {
+            out = (b0 << 24) | ((uint32_t)data[pos + 1u] << 16) |
+                  ((uint32_t)data[pos + 2u] << 8) | (uint32_t)data[pos + 3u];
+            pos += 3u;
+            bytes_used = 4u;
+        }
+    } else {
+        out = (((uint32_t)data[pos] & mask) << 24) |
+              ((uint32_t)data[pos + 1u] << 16) |
+              ((uint32_t)data[pos + 2u] << 8) |
+              (uint32_t)data[pos + 3u];
+        if (total > 32u) {
+            const uint32_t rem_bits = total - 32u;
+            out = (out << (rem_bits & 31u)) |
+                  ((uint32_t)data[pos + 4u] >> ((40u - total) & 31u));
+            engine_store_u64(self + 0x10u, pos + 4u);
+            engine_store_u32(self + 0x18u, rem_bits);
+            return out;
+        }
+        pos += 3u;
+        bytes_used = 4u;
+    }
+
+    const uint32_t rem_shift = (bytes_used * 8u) - total;
+    if (rem_shift == 0u) {
+        engine_store_u64(self + 0x10u, pos + 1u);
+        engine_store_u32(self + 0x18u, 0u);
+    } else {
+        engine_store_u64(self + 0x10u, pos);
+        out >>= (rem_shift & 31u);
+        engine_store_u32(self + 0x18u, 8u - rem_shift);
+    }
+    return out;
+}
+
+static ABI uint32_t native_sf_read_bits(uint8_t *self, uint32_t count) {
+    return scaleform_read_bits_core(self, count);
+}
+
+static void native_sf_read_bits_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = (uint64_t)scaleform_read_bits_core((uint8_t *)(uintptr_t)r->r[7], (uint32_t)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static uint32_t scaleform_read_uint_core(BbCpu *cpu, uint8_t *self, int32_t nbits) {
+    uint32_t out = 0u;
+    while (nbits > 0) {
+        uint8_t avail = self[0x29u];
+        if (avail == 0u) {
+            int32_t pos = engine_load_i32(self + 0x4cu);
+            const int32_t end = engine_load_i32(self + 0x50u);
+            if (end - pos <= 0) {
+                if (cpu != NULL) {
+                    eng_call_abi2(cpu, g_engine_image_base + 0x3ed90ull, (uintptr_t)self, 1ull);
+                }
+                pos = engine_load_i32(self + 0x4cu);
+            }
+            const uint8_t *buf = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x60u);
+            self[0x28u] = buf[(uint32_t)pos];
+            engine_store_i32(self + 0x4cu, pos + 1);
+            avail = 8u;
+            self[0x29u] = 8u;
+        }
+        const int32_t diff = nbits - (int32_t)avail;
+        if (diff >= 0) {
+            out |= (uint32_t)self[0x28u] << ((uint32_t)diff & 31u);
+            self[0x29u] = 0u;
+            nbits = diff;
+        } else {
+            const uint32_t keep = (uint32_t)((int32_t)avail - nbits);
+            const uint32_t cur = (uint32_t)self[0x28u];
+            out |= cur >> (keep & 31u);
+            self[0x28u] = (uint8_t)(cur & (((1u << (keep & 31u)) + 0xffu)));
+            self[0x29u] = (uint8_t)keep;
+            break;
+        }
+    }
+    return out;
+}
+
+static ABI uint32_t native_sf_read_uint(uint8_t *self, int32_t nbits) {
+    return scaleform_read_uint_core(NULL, self, nbits);
+}
+
+static void native_sf_read_uint_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = (uint64_t)scaleform_read_uint_core(cpu, (uint8_t *)(uintptr_t)r->r[7], (int32_t)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ---- Dinkumware 2-level hash_map lookup: 0x221eaa0 (+0x1c8) & 0x2236c40 (+0x128) ---- */
+static inline uint64_t dinkum_park_miller_hash(uint32_t key) {
+    const int64_t x = (int64_t)((uint64_t)key ^ 0xdeadbeefull);
+    const int64_t q = x / 127773ll;
+    const int64_t r = x % 127773ll;
+    const int64_t h = 16807ll * r - 2836ll * q;
+    return (uint64_t)(h >= 0 ? h : (h + INT64_MAX));
+}
+
+static uint64_t dinkum_bucket_find_ge(const uint8_t *table, size_t base_off, uint32_t key) {
+    const uint64_t mask = engine_load_u64(table + base_off + 0x40u);
+    const uint64_t max_idx = engine_load_u64(table + base_off + 0x48u);
+    uint64_t idx = dinkum_park_miller_hash(key) & mask;
+    if (max_idx <= idx) {
+        idx += ~(mask >> 1);
+    }
+    const uint64_t end = engine_load_u64(table + base_off);
+    const uint8_t *vec = (const uint8_t *)(uintptr_t)engine_load_u64(table + base_off + 0x20u);
+    uint64_t node = engine_load_u64(vec + idx * 48u + 0x10u);
+    if (node == end) return end;
+
+    const uint64_t bucket_end_ptr = engine_load_u64(vec + (idx * 2u + 1u) * 24u + 0x10u);
+    const uint64_t stop = engine_load_u64((const uint8_t *)(uintptr_t)bucket_end_ptr);
+    while (node != stop) {
+        const uint32_t nkey = engine_load_u32((const uint8_t *)(uintptr_t)(node + 0x10u));
+        if (nkey >= key) {
+            return (nkey == key) ? node : end;
+        }
+        node = engine_load_u64((const uint8_t *)(uintptr_t)node);
+    }
+    return end;
+}
+
+static uint64_t dinkum_hash2_lookup_core(uint8_t *map, const uint64_t *key_ptr, size_t miss_off) {
+    const uint64_t raw = engine_load_u64((const uint8_t *)key_ptr);
+    uint32_t k0 = (uint32_t)raw;
+    uint32_t k1 = (uint32_t)(raw >> 32);
+    if (k0 == 0xffffffffu && k1 == 0xffffffffu) {
+        k0 = 1u;
+        k1 = 0u;
+    }
+
+    const uint64_t outer_end = engine_load_u64(map + 0x10u);
+    uint64_t outer = dinkum_bucket_find_ge(map, 0x10u, k0);
+    if (outer != outer_end) {
+        const uint8_t *sub = (const uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(outer + 0x18u));
+        const uint64_t inner_end = engine_load_u64(sub + 0x08u);
+        const uint64_t inner = dinkum_bucket_find_ge(sub, 0x08u, k1);
+        if (inner != inner_end) {
+            return engine_load_u64((const uint8_t *)(uintptr_t)(inner + 0x18u));
+        }
+    }
+
+    /* Fallback lookup with sentinel key (1, 0) */
+    outer = dinkum_bucket_find_ge(map, 0x10u, 1u);
+    if (outer != outer_end) {
+        const uint8_t *sub = (const uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(outer + 0x18u));
+        const uint64_t inner_end = engine_load_u64(sub + 0x08u);
+        const uint64_t inner = dinkum_bucket_find_ge(sub, 0x08u, 0u);
+        if (inner != inner_end) {
+            return engine_load_u64((const uint8_t *)(uintptr_t)(inner + 0x18u));
+        }
+    }
+
+    return (uint64_t)(uintptr_t)(map + miss_off);
+}
+
+static ABI uint64_t native_hash2_1c8(uint8_t *map, const uint64_t *key) {
+    return dinkum_hash2_lookup_core(map, key, 0x1c8u);
+}
+
+static void native_hash2_1c8_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = dinkum_hash2_lookup_core((uint8_t *)(uintptr_t)r->r[7],
+                                       (const uint64_t *)(uintptr_t)r->r[6], 0x1c8u);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint64_t native_hash2_128(uint8_t *map, const uint64_t *key) {
+    return dinkum_hash2_lookup_core(map, key, 0x128u);
+}
+
+static void native_hash2_128_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    r->r[0] = dinkum_hash2_lookup_core((uint8_t *)(uintptr_t)r->r[7],
+                                       (const uint64_t *)(uintptr_t)r->r[6], 0x128u);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ---- GX 1025-entry RGB gamma LUT generator (0x219e740, 255 B) ---- */
+static inline float gx_gamma_clamp01(float p) {
+    if (0.0f > p) return 0.0f;
+    return (1.0f < p) ? 1.0f : p;
+}
+
+static void gx_gamma_lut_core(const uint8_t *params, float *out_rgb) {
+    const float exp_r = engine_load_f32(params + 0x08u) / engine_load_f32(params + 0x14u);
+    const float exp_g = engine_load_f32(params + 0x0cu) / engine_load_f32(params + 0x18u);
+    const float exp_b = engine_load_f32(params + 0x10u) / engine_load_f32(params + 0x1cu);
+    const float inv_1024 = 1.0f / 1024.0f;
+    for (int i = 0; i < 1025; ++i) {
+        const float x = (float)i * inv_1024;
+        out_rgb[i * 3 + 0] = gx_gamma_clamp01(powf(x, exp_r));
+        out_rgb[i * 3 + 1] = gx_gamma_clamp01(powf(x, exp_g));
+        out_rgb[i * 3 + 2] = gx_gamma_clamp01(powf(x, exp_b));
+    }
+}
+
+static ABI void native_gx_gamma_lut(const uint8_t *params, float *out_rgb) {
+    gx_gamma_lut_core(params, out_rgb);
+}
+
+static void native_gx_gamma_lut_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    gx_gamma_lut_core((const uint8_t *)(uintptr_t)r->r[7], (float *)(uintptr_t)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ---- Scaleform::RefCountBaseGC::release (0x23ee1e0, 335 B) ---- */
+static void sf_gc_release_core(BbCpu *cpu, uint8_t *obj) {
+    uint32_t rc = engine_load_u32(obj + 0x20u);
+    if ((rc & 0x3fffffu) != 0u) {
+        if ((rc & 0x70000000u) == 0x30000000u) return;
+        if ((rc & 0x81000000u) != 0u) {
+            rc = (rc & 0x8fffffffu) | 0x30000000u;
+            engine_store_u32(obj + 0x20u, rc);
+            return;
+        }
+        const uint64_t raw_mgr = engine_load_u64(obj + 0x08u);
+        uint8_t *mgr = (uint8_t *)(uintptr_t)(raw_mgr & ~3ull);
+        if (mgr[0x94u] & 0x08u) return;
+        const size_t list_off = 0x10u + (size_t)(raw_mgr & 3ull) * 0x10u;
+        uint64_t head = engine_load_u64(mgr + list_off);
+        engine_store_u64(obj + 0x10u, head);
+        engine_store_u64(obj + 0x18u, 0ull);
+        if (head != 0ull) {
+            engine_store_u64((uint8_t *)(uintptr_t)(head + 0x18u), (uint64_t)(uintptr_t)obj);
+        }
+        engine_store_u64(mgr + list_off, (uint64_t)(uintptr_t)obj);
+        engine_store_u32(mgr + list_off + 0x08u, engine_load_u32(mgr + list_off + 0x08u) + 1u);
+        rc = (rc & 0x0fffffffu) | 0xb0000000u;
+        engine_store_u32(obj + 0x20u, rc);
+        return;
+    }
+
+    if (rc & 0x02000000u) {
+        if (cpu != NULL) {
+            const uint64_t vtbl = engine_load_u64(obj);
+            eng_call_abi1(cpu, (uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x18u)),
+                          (uintptr_t)obj);
+        }
+        rc = engine_load_u32(obj + 0x20u);
+    }
+    if (rc & 0x01000000u) {
+        engine_store_u32(obj + 0x20u, rc | 0x00800000u);
+        return;
+    }
+
+    const uint32_t cleared = rc & 0x8fffffffu;
+    engine_store_u32(obj + 0x20u, cleared);
+    if ((int32_t)cleared < 0 && (rc & 0x81000000u) == 0x80000000u) {
+        const uint64_t raw_mgr = engine_load_u64(obj + 0x08u);
+        uint8_t *mgr = (uint8_t *)(uintptr_t)(raw_mgr & ~3ull);
+        const size_t list_off = 0x10u + (size_t)(raw_mgr & 3ull) * 0x10u;
+        const uint64_t next = engine_load_u64(obj + 0x10u);
+        const uint64_t prev = engine_load_u64(obj + 0x18u);
+        if (prev != 0ull) {
+            engine_store_u64((uint8_t *)(uintptr_t)(prev + 0x10u), next);
+        } else {
+            engine_store_u64(mgr + list_off, next);
+        }
+        if (next != 0ull) {
+            engine_store_u64((uint8_t *)(uintptr_t)(next + 0x18u), prev);
+        }
+        engine_store_u64(obj + 0x18u, 0ull);
+        engine_store_u64(obj + 0x10u, 0ull);
+        engine_store_u32(obj + 0x20u, rc & 0x0fffffffu);
+        engine_store_u32(mgr + list_off + 0x08u, engine_load_u32(mgr + list_off + 0x08u) - 1u);
+    }
+
+    if (cpu != NULL) {
+        const uint64_t vtbl = engine_load_u64(obj);
+        eng_call_abi1(cpu, (uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)(vtbl + 0x20u)),
+                      (uintptr_t)obj);
+    }
+}
+
+static ABI void native_sf_gc_release(uint8_t *obj) {
+    sf_gc_release_core(NULL, obj);
+}
+
+static void native_sf_gc_release_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    sf_gc_release_core(cpu, (uint8_t *)(uintptr_t)r->r[7]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* ============================================================================
+ * 0x21d0640: CG::MeshRenderer::drawMesh (2621 B)
+ * 0x21cfb30: CG::ModelRenderer::drawModel (1640 B)
+ * 0x0e573d0: FD4::Material::apply (1567 B)
+ * ============================================================================ */
+
+static void draw_mesh_skin_pair_a(BbCpu *cpu, uint8_t *draw_ctx, const uint8_t *inst,
+                                  uint8_t *skin_buf) {
+    const uint64_t ctx_vt = engine_load_u64(draw_ctx);
+    const uint64_t fn40 = engine_load_u64((const uint8_t *)(uintptr_t)(ctx_vt + 0x40u));
+    const uint64_t sb_b0 = engine_load_u64(skin_buf + 0xb0u);
+    uint64_t a1 = 0u;
+    uint64_t a2 = 0u;
+    if (((const uint8_t *)(uintptr_t)sb_b0)[0x200u] != 0u) {
+        const int64_t cur = (int64_t)engine_load_i32(skin_buf + 0x98u);
+        const uint64_t arr1 = engine_load_u64(skin_buf + 0x10u);
+        const uint64_t arr2 = engine_load_u64(skin_buf + 0x18u);
+        a1 = engine_load_u64((const uint8_t *)(uintptr_t)(arr1 + (uint64_t)(cur * 8)));
+        a2 = engine_load_u64((const uint8_t *)(uintptr_t)(arr2 + (uint64_t)(cur * 8)));
+    }
+    eng_call_abi3(cpu, (uintptr_t)fn40, (uint64_t)(uintptr_t)draw_ctx, a1, a2);
+
+    const uint64_t ctx_vt2 = engine_load_u64(draw_ctx);
+    const uint64_t fn48 = engine_load_u64((const uint8_t *)(uintptr_t)(ctx_vt2 + 0x48u));
+    skin_buf = (uint8_t *)(uintptr_t)engine_load_u64(inst + 0x08u);
+    const int32_t cur2 = engine_load_i32(skin_buf + 0x98u);
+    uint32_t prev = (uint32_t)(cur2 - 1);
+    if (cur2 <= 0) {
+        prev = (uint32_t)(engine_load_u32(skin_buf + 0x9cu) + prev);
+    }
+    const uint64_t sb_b0_2 = engine_load_u64(skin_buf + 0xb0u);
+    uint64_t b1 = 0u;
+    uint64_t b2 = 0u;
+    if (((const uint8_t *)(uintptr_t)sb_b0_2)[0x200u] != 0u) {
+        const int64_t pi = (int64_t)(int32_t)prev;
+        const uint64_t arr1 = engine_load_u64(skin_buf + 0x10u);
+        const uint64_t arr2 = engine_load_u64(skin_buf + 0x18u);
+        b1 = engine_load_u64((const uint8_t *)(uintptr_t)(arr1 + (uint64_t)(pi * 8)));
+        b2 = engine_load_u64((const uint8_t *)(uintptr_t)(arr2 + (uint64_t)(pi * 8)));
+    }
+    eng_call_abi3(cpu, (uintptr_t)fn48, (uint64_t)(uintptr_t)draw_ctx, b1, b2);
+}
+
+static void draw_mesh_skin_pair_b(BbCpu *cpu, uint8_t *draw_ctx, const uint8_t *mesh,
+                                  const uint8_t *inst, uint8_t *skin_buf) {
+    const uint64_t ctx_vt = engine_load_u64(draw_ctx);
+    const uint64_t fn30 = engine_load_u64((const uint8_t *)(uintptr_t)(ctx_vt + 0x30u));
+    const int64_t cur = (int64_t)engine_load_i32(skin_buf + 0x98u);
+    uint64_t a1_addr;
+    if (((const uint8_t *)(uintptr_t)engine_load_u64(skin_buf + 0xb0u))[0x200u] != 0u) {
+        a1_addr = engine_load_u64(skin_buf + 0x08u) + (uint64_t)(cur * 8);
+    } else {
+        const uint64_t base0 = engine_load_u64(skin_buf + 0x00u);
+        const uint64_t m_idx = (uint64_t)engine_load_u16(mesh + 0x02u);
+        const uint64_t slot_ptr = engine_load_u64(
+            (const uint8_t *)(uintptr_t)(base0 + 0x08u + (uint64_t)(cur * 40)));
+        a1_addr = slot_ptr + m_idx * 8u;
+    }
+    eng_call_abi2(cpu, (uintptr_t)fn30, (uint64_t)(uintptr_t)draw_ctx,
+                  engine_load_u64((const uint8_t *)(uintptr_t)a1_addr));
+
+    const uint64_t ctx_vt2 = engine_load_u64(draw_ctx);
+    const uint64_t fn38 = engine_load_u64((const uint8_t *)(uintptr_t)(ctx_vt2 + 0x38u));
+    skin_buf = (uint8_t *)(uintptr_t)engine_load_u64(inst + 0x08u);
+    const uint64_t m_idx2 = (uint64_t)engine_load_u16(mesh + 0x02u);
+    const int32_t cur2 = engine_load_i32(skin_buf + 0x98u);
+    uint32_t prev = (uint32_t)(cur2 - 1);
+    if (cur2 <= 0) {
+        prev = (uint32_t)(engine_load_u32(skin_buf + 0x9cu) + prev);
+    }
+    const int64_t pi = (int64_t)(int32_t)prev;
+    uint64_t b1_addr;
+    if (((const uint8_t *)(uintptr_t)engine_load_u64(skin_buf + 0xb0u))[0x200u] != 0u) {
+        b1_addr = engine_load_u64(skin_buf + 0x08u) + (uint64_t)(pi * 8);
+    } else {
+        const uint64_t base0 = engine_load_u64(skin_buf + 0x00u);
+        const uint64_t slot_ptr = engine_load_u64(
+            (const uint8_t *)(uintptr_t)(base0 + 0x08u + (uint64_t)(pi * 40)));
+        b1_addr = slot_ptr + m_idx2 * 8u;
+    }
+    eng_call_abi2(cpu, (uintptr_t)fn38, (uint64_t)(uintptr_t)draw_ctx,
+                  engine_load_u64((const uint8_t *)(uintptr_t)b1_addr));
+}
+
+static void draw_mesh_skin_c(BbCpu *cpu, uint8_t *model, uint8_t *draw_ctx,
+                             const uint8_t *mesh, const uint8_t *inst) {
+    const uint64_t base = g_engine_image_base;
+    const uint64_t inst_zero = engine_load_u64(inst + 0x00u);
+    eng_call_abi4(cpu, base + ENG_DRAW_MESH_SKIN_C1_OFFSET,
+                  (uint64_t)(uintptr_t)model, (uint64_t)(uintptr_t)draw_ctx,
+                  (uint64_t)(uintptr_t)mesh, inst_zero);
+    const uint64_t ctx_180 = engine_load_u64(draw_ctx + 0x180u);
+    if (ctx_180 != 0u) {
+        eng_call_abi4(cpu, base + ENG_DRAW_MESH_SKIN_C2_OFFSET,
+                      (uint64_t)(uintptr_t)model, (uint64_t)(uintptr_t)draw_ctx,
+                      (uint64_t)(uintptr_t)mesh, ctx_180);
+    }
+}
+
+static void draw_mesh_core(BbCpu *cpu, uint8_t *model, uint8_t *draw_ctx,
+                           const uint8_t *mesh, const uint8_t *mat,
+                           const uint8_t *inst, uint32_t instance_count) {
+    const uint64_t base = g_engine_image_base;
+    uint8_t *rs_state = (uint8_t *)(uintptr_t)engine_load_u64(draw_ctx + 0xf8u);
+    const uint32_t ctx_170 = engine_load_u32(draw_ctx + 0x170u);
+    const uint32_t cull_mode_row = ((ctx_170 & 0x200u) != 0u) ? 2u : ((ctx_170 >> 7) & 1u);
+    const uint32_t flag_2 = ctx_170 & 2u;
+    const uint32_t flag_4 = ctx_170 & 4u;
+    const uint32_t flag_8 = ctx_170 & 8u;
+    const uint32_t cur_lod = engine_load_u32(draw_ctx + 0x18u);
+    uint8_t *const g0 = (uint8_t *)(uintptr_t)engine_load_u64(draw_ctx + 0x08u);
+    uint8_t *const gx_ctx = (uint8_t *)(uintptr_t)engine_load_u64(g0 + 0x00u);
+
+    uint8_t r18 = rs_state[0x18u];
+    if ((mat[0x18u] & 8u) != 0u) r18 |= 8u;
+    else r18 &= 0xf7u;
+    rs_state[0x18u] = r18;
+    rs_state[0x30u] |= 1u;
+
+    uint8_t *skin_buf = (uint8_t *)(uintptr_t)engine_load_u64(inst + 0x08u);
+    if (skin_buf != NULL && mat[0x2cu] != 0u) {
+        draw_mesh_skin_pair_a(cpu, draw_ctx, inst, skin_buf);
+    } else if ((draw_ctx[0x171u] & 1u) != 0u && mat[0x1du] != 0u) {
+        if (skin_buf == NULL) {
+            draw_mesh_skin_c(cpu, model, draw_ctx, mesh, inst);
+        } else if (skin_buf[0xa4u] != 0u) {
+            draw_mesh_skin_pair_a(cpu, draw_ctx, inst, skin_buf);
+        } else {
+            draw_mesh_skin_pair_b(cpu, draw_ctx, mesh, inst, skin_buf);
+        }
+    } else {
+        if (skin_buf == NULL) {
+            draw_mesh_skin_c(cpu, model, draw_ctx, mesh, inst);
+        } else {
+            draw_mesh_skin_pair_b(cpu, draw_ctx, mesh, inst, skin_buf);
+        }
+    }
+
+    uint8_t s18 = rs_state[0x18u];
+    if (flag_8 != 0u) s18 |= 1u;
+    else s18 &= 0xfeu;
+    rs_state[0x18u] = s18;
+    rs_state[0x30u] |= 1u;
+
+    const uint8_t *vb_indices = (const uint8_t *)(uintptr_t)engine_load_u64(mesh + 0x38u);
+    const uint8_t *vb_array = (const uint8_t *)(uintptr_t)engine_load_u64(model + 0x170u);
+    const int64_t idx0 = (int64_t)engine_load_i32(vb_indices);
+    const uint32_t base0 = engine_load_u32(vb_array + (uint64_t)(idx0 * 0x90) + 0x6cu);
+    const uint16_t vb_count_check = engine_load_u16(mesh + 0x2au);
+    uint8_t uniform_vb = 1u;
+    uint32_t uniform_stride = base0;
+    for (uint32_t vi = 1u; vi < (uint32_t)vb_count_check; ++vi) {
+        const int64_t idx = (int64_t)engine_load_i32(vb_indices + (uint64_t)vi * 4u);
+        const uint32_t b = engine_load_u32(vb_array + (uint64_t)(idx * 0x90) + 0x6cu);
+        if (b != base0) {
+            uniform_vb = 0u;
+            uniform_stride = 0u;
+            break;
+        }
+    }
+
+    const uint16_t fs_count = engine_load_u16(mesh + 0x28u);
+    for (uint32_t fsi = 0u; fsi < (uint32_t)fs_count; ++fsi) {
+        const uint8_t *fs_indices = (const uint8_t *)(uintptr_t)engine_load_u64(mesh + 0x30u);
+        const int64_t fs_idx = (int64_t)engine_load_i32(fs_indices + (uint64_t)fsi * 4u);
+        const uint8_t *fs_array = (const uint8_t *)(uintptr_t)engine_load_u64(model + 0x138u);
+        const uint8_t *fs = fs_array + (uint64_t)(fs_idx * 0x20);
+        const uint32_t fs_flags = engine_load_u32(fs + 0x00u);
+        if ((int32_t)fs_flags < 0 && flag_2 == 0u) continue;
+        if ((int32_t)fs_flags >= 0 && flag_4 == 0u) continue;
+        const uint32_t fs_lod = (fs_flags >> 24) & 0xfu;
+        if (fs_lod != cur_lod) continue;
+
+        const uint32_t fs_cull = engine_load_u32(fs + 0x0cu);
+        const uint8_t cull_val = *(const uint8_t *)(uintptr_t)(
+            base + ENG_DRAW_MESH_CULL_TBL_OFFSET + (uint64_t)cull_mode_row * 12u +
+            (uint64_t)fs_cull * 4u);
+        uint8_t c18 = rs_state[0x18u];
+        c18 = (uint8_t)((c18 & 0xf9u) | ((uint8_t)(cull_val << 1) & 0x06u));
+        rs_state[0x18u] = c18;
+        rs_state[0x30u] |= 1u;
+
+        const uint64_t lp = engine_load_u64(mesh + 0x40u);
+        const uint64_t lp_vt = engine_load_u64((const uint8_t *)(uintptr_t)lp);
+        const uint64_t lp_fn = engine_load_u64((const uint8_t *)(uintptr_t)(lp_vt + 0x10u));
+        const uint64_t il = eng_call_abi5(
+            cpu, (uintptr_t)lp_fn, lp,
+            (uint64_t)engine_load_u32(draw_ctx + 0x100u),
+            (uint64_t)engine_load_u32(draw_ctx + 0x20u),
+            (uint64_t)engine_load_u32(draw_ctx + 0x104u),
+            (uint64_t)engine_load_u32(draw_ctx + 0x108u));
+        if (il == 0u) continue;
+
+        engine_store_u64(gx_ctx + 0x260u, il);
+        uint8_t *cmd = (uint8_t *)(uintptr_t)engine_load_u64(gx_ctx + 0x08u);
+        engine_store_u64(cmd + 0xb730u, il);
+        const uint64_t ib_obj = engine_load_u64(fs + 0x18u);
+        const uint64_t ib_ptr = engine_load_u64((const uint8_t *)(uintptr_t)(ib_obj + 0x10u));
+        const uint32_t ib_fmt = engine_load_u32(fs + 0x08u);
+        engine_store_u64(gx_ctx + 0x270u, ib_ptr);
+        engine_store_u32(gx_ctx + 0x278u, ib_fmt);
+        engine_store_u32(gx_ctx + 0x27cu, 0u);
+        engine_store_u64(cmd + 0xb740u, ib_ptr);
+        engine_store_u32(cmd + 0xb748u, ib_fmt);
+        engine_store_u32(cmd + 0xb74cu, 0u);
+
+        const uint16_t vbc = engine_load_u16(mesh + 0x2au);
+        for (uint32_t vi = 0u; vi < (uint32_t)vbc; ++vi) {
+            const uint8_t *vbi_p = (const uint8_t *)(uintptr_t)engine_load_u64(mesh + 0x38u);
+            const int64_t vbi = (int64_t)engine_load_i32(vbi_p + (uint64_t)vi * 4u);
+            const uint8_t *vba_p = (const uint8_t *)(uintptr_t)engine_load_u64(model + 0x170u);
+            const uint8_t *vb = vba_p + (uint64_t)(vbi * 0x90);
+            const uint32_t vb_str_init = engine_load_u32(vb + 0x68u);
+            const uint32_t vb_offset = uniform_vb
+                ? engine_load_u32(vb + 0x78u)
+                : (uint32_t)((int32_t)engine_load_u32(vb + 0x6cu) * (int32_t)vb_str_init +
+                             (int32_t)engine_load_u32(vb + 0x78u));
+            const uint64_t vb_hook = engine_load_u64(inst + 0x18u);
+            if (vb_hook != 0u) {
+                struct {
+                    uint32_t slot;
+                    uint32_t offset;
+                    uint64_t vb;
+                    uint64_t mesh;
+                    uint64_t inst;
+                } hook_arg = {vi, vb_offset, (uint64_t)(uintptr_t)vb,
+                              (uint64_t)(uintptr_t)mesh, (uint64_t)(uintptr_t)inst};
+                const uint64_t hv = engine_load_u64((const uint8_t *)(uintptr_t)vb_hook);
+                const uint64_t hfn = engine_load_u64((const uint8_t *)(uintptr_t)(hv + 0x10u));
+                const uint8_t skip = (uint8_t)eng_call_abi3(
+                    cpu, (uintptr_t)hfn, vb_hook, (uint64_t)(uintptr_t)draw_ctx,
+                    (uint64_t)(uintptr_t)&hook_arg);
+                if (skip != 0u) continue;
+            }
+            const uint64_t vb_ptr = engine_load_u64(vb + 0x70u);
+            const uint32_t vb_str = engine_load_u32(vb + 0x68u);
+            engine_store_u64(gx_ctx + 0x280u + (uint64_t)vi * 8u, vb_ptr);
+            engine_store_u32(gx_ctx + 0x380u + (uint64_t)vi * 4u, vb_str);
+            engine_store_u32(gx_ctx + 0x400u + (uint64_t)vi * 4u, vb_offset);
+            uint8_t *cmd2 = (uint8_t *)(uintptr_t)engine_load_u64(gx_ctx + 0x08u);
+            const uint32_t bit = (uint32_t)(1ull << (vi & 63u));
+            engine_store_u32(cmd2 + 0x25f0u, engine_load_u32(cmd2 + 0x25f0u) | bit);
+            engine_store_u64(cmd2 + 0xb750u + (uint64_t)vi * 8u, vb_ptr);
+            engine_store_u32(cmd2 + 0xb850u + (uint64_t)vi * 4u, vb_str);
+            engine_store_u32(cmd2 + 0xb8d0u + (uint64_t)vi * 4u, vb_offset);
+        }
+
+        const uint64_t post_hook = engine_load_u64(draw_ctx + 0x1b8u);
+        if (post_hook != 0u) {
+            const uint8_t *vbi_p = (const uint8_t *)(uintptr_t)engine_load_u64(mesh + 0x38u);
+            const int64_t idx0_p = (int64_t)engine_load_i32(vbi_p);
+            const uint8_t *vba_p = (const uint8_t *)(uintptr_t)engine_load_u64(model + 0x170u);
+            const uint64_t vb0 = (uint64_t)(uintptr_t)(vba_p + (uint64_t)(idx0_p * 0x90));
+            struct {
+                uint32_t one;
+                uint32_t zero;
+                uint64_t vb0;
+                uint64_t mesh;
+                uint64_t inst;
+            } ph_arg = {1u, 0u, vb0, (uint64_t)(uintptr_t)mesh, (uint64_t)(uintptr_t)inst};
+            const uint64_t pv = engine_load_u64((const uint8_t *)(uintptr_t)post_hook);
+            const uint64_t pfn = engine_load_u64((const uint8_t *)(uintptr_t)(pv + 0x10u));
+            eng_call_abi3(cpu, (uintptr_t)pfn, post_hook, (uint64_t)(uintptr_t)draw_ctx,
+                          (uint64_t)(uintptr_t)&ph_arg);
+        }
+
+        const uint32_t topo = (engine_load_u32(draw_ctx + 0x20u) == 0u)
+            ? engine_load_u32(fs + 0x04u)
+            : 0xcu;
+        engine_store_u32(gx_ctx + 0x268u, topo);
+        uint8_t *cmd3 = (uint8_t *)(uintptr_t)engine_load_u64(gx_ctx + 0x08u);
+        engine_store_u32(cmd3 + 0xb738u, topo);
+
+        uint8_t dirty = rs_state[0x30u];
+        if ((dirty & 1u) != 0u) {
+            uint8_t *r10 = (uint8_t *)(uintptr_t)engine_load_u64(rs_state + 0x10u);
+            const uint8_t *r18_ptr = (const uint8_t *)(uintptr_t)engine_load_u64(r10 + 0x18u);
+            if (r18_ptr != NULL) {
+                uint8_t s18_2 = rs_state[0x18u];
+                if (engine_load_u32(r18_ptr + 0x40u) == 6u) s18_2 |= 0x80u;
+                else s18_2 &= 0x7fu;
+                rs_state[0x18u] = s18_2;
+            }
+            const uint32_t rs_key = engine_load_u32(rs_state + 0x18u);
+            const uint64_t g_mgr = engine_load_u64(
+                (const uint8_t *)(uintptr_t)(base + ENG_MAT_MGR_PTR_OFFSET));
+            const uint64_t rs_obj = engine_load_u64(
+                (const uint8_t *)(uintptr_t)(g_mgr + 0x6e70u + (uint64_t)rs_key * 8u));
+            engine_store_u64(r10 + 0x258u, rs_obj);
+            uint8_t *r_cmd = (uint8_t *)(uintptr_t)engine_load_u64(r10 + 0x08u);
+            engine_store_u64(r_cmd + 0xb970u, rs_obj);
+            dirty &= 0xfeu;
+            rs_state[0x30u] = dirty;
+        }
+        if ((dirty & 2u) != 0u) {
+            uint8_t *r10 = (uint8_t *)(uintptr_t)engine_load_u64(rs_state + 0x10u);
+            const uint64_t ds_obj = engine_load_u64(rs_state + 0x20u);
+            const uint8_t ds_ref = rs_state[0x28u];
+            engine_store_u64(r10 + 0x210u, ds_obj);
+            r10[0x218u] = ds_ref;
+            uint8_t *r_cmd = (uint8_t *)(uintptr_t)engine_load_u64(r10 + 0x08u);
+            engine_store_u64(r_cmd + 0xbc08u, ds_obj);
+            r_cmd[0xbcb4u] = ds_ref;
+            rs_state[0x30u] &= 0xfdu;
+        }
+
+        const uint32_t index_count = engine_load_u32(fs + 0x10u);
+        const uint64_t ib_obj2 = engine_load_u64(fs + 0x18u);
+        const uint32_t start_index =
+            engine_load_u32((const uint8_t *)(uintptr_t)(ib_obj2 + 0x08u)) +
+            engine_load_u32(fs + 0x14u);
+        memset(gx_ctx + 0x1670u, 0, 0xb8u);
+        engine_store_u64(gx_ctx + 0x1680u, 0xeull);
+        engine_store_u64(gx_ctx + 0x1688u, 0x8ull);
+        uint8_t *draw_cmd = (uint8_t *)(uintptr_t)engine_load_u64(gx_ctx + 0x08u);
+        const uint64_t state_ptr = (uint64_t)(uintptr_t)(draw_cmd + 0xb730u);
+        if (instance_count == 1u) {
+            eng_call_abi5(cpu, base + ENG_DRAW_INDEXED_OFFSET,
+                          (uint64_t)(uintptr_t)draw_cmd, state_ptr,
+                          (uint64_t)index_count, (uint64_t)start_index,
+                          (uint64_t)uniform_stride);
+        } else {
+            eng_call_abi6(cpu, base + ENG_DRAW_INDEXED_INST_OFFSET,
+                          (uint64_t)(uintptr_t)draw_cmd, state_ptr,
+                          (uint64_t)index_count, (uint64_t)instance_count,
+                          (uint64_t)start_index, (uint64_t)uniform_stride);
+        }
+    }
+}
+
+static ABI void native_draw_mesh(void *model_p, void *draw_ctx_p, void *mesh_p,
+                                 void *mat_p, void *inst_p, uint32_t instance_count) {
+    atomic_fetch_add_explicit(&g_draw_mesh_calls, 1u, memory_order_relaxed);
+    draw_mesh_core(NULL, (uint8_t *)model_p, (uint8_t *)draw_ctx_p,
+                   (const uint8_t *)mesh_p, (const uint8_t *)mat_p,
+                   (const uint8_t *)inst_p, instance_count);
+}
+
+static void native_draw_mesh_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_draw_mesh_calls, 1u, memory_order_relaxed);
+    draw_mesh_core(cpu,
+                   (uint8_t *)(uintptr_t)r->r[7],
+                   (uint8_t *)(uintptr_t)r->r[6],
+                   (const uint8_t *)(uintptr_t)r->r[2],
+                   (const uint8_t *)(uintptr_t)r->r[1],
+                   (const uint8_t *)(uintptr_t)r->r[8],
+                   (uint32_t)r->r[9]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static void draw_model_close_mat(BbCpu *cpu, uint8_t *draw_ctx, uint64_t cur_mat) {
+    if (cur_mat == 0u) return;
+    const uint64_t obs1 = engine_load_u64(draw_ctx + 0x1a0u);
+    if (obs1 != 0u) {
+        uint64_t m_copy = cur_mat;
+        const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obs1);
+        const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x20u));
+        eng_call_abi3(cpu, (uintptr_t)fn, obs1, (uint64_t)(uintptr_t)draw_ctx,
+                      (uint64_t)(uintptr_t)&m_copy);
+    }
+    const uint64_t obs2 = engine_load_u64(draw_ctx + 0x1a8u);
+    if (obs2 != 0u) {
+        uint64_t m_copy = cur_mat;
+        const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obs2);
+        const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x20u));
+        eng_call_abi3(cpu, (uintptr_t)fn, obs2, (uint64_t)(uintptr_t)draw_ctx,
+                      (uint64_t)(uintptr_t)&m_copy);
+    }
+    const uint64_t m_vt = engine_load_u64((const uint8_t *)(uintptr_t)cur_mat);
+    const uint64_t m_fn = engine_load_u64((const uint8_t *)(uintptr_t)(m_vt + 0x20u));
+    eng_call_abi2(cpu, (uintptr_t)m_fn, cur_mat, (uint64_t)(uintptr_t)draw_ctx);
+}
+
+static void draw_model_core(BbCpu *cpu, uint8_t *model, uint8_t *mat_resolver,
+                            uint8_t *draw_ctx, uint32_t instance_count,
+                            const uint8_t *instances, uint8_t skip_pre_cb) {
+    const uint64_t base = g_engine_image_base;
+    const uint32_t raw_170 = engine_load_u32(draw_ctx + 0x170u);
+    const uint32_t mesh_req_mask = (raw_170 & 2u) | ((raw_170 >> 2) & 1u);
+    const uint32_t orig_lod = engine_load_u32(draw_ctx + 0x18u);
+    const uint64_t ctx_mask_lo = engine_load_u64(draw_ctx + 0x30u);
+    const uint64_t ctx_mask_hi = engine_load_u64(draw_ctx + 0x38u);
+    const uint32_t ctx_layer_mask = engine_load_u32(draw_ctx + 0x40u);
+
+    uint8_t inst_opt = (instance_count < 2u) ? 0u : ((draw_ctx[0x179u] & 1u) == 0u ? 1u : 0u);
+    if (inst_opt == 0u && skip_pre_cb == 0u) {
+        const uint32_t flag = (engine_load_u32(draw_ctx + 0x178u) >> 8) & 1u;
+        engine_store_u32(draw_ctx + 0x108u, flag);
+        const uint64_t inst0 = engine_load_u64(instances);
+        const uint64_t cb_obj = engine_load_u64((const uint8_t *)(uintptr_t)(inst0 + 0x10u));
+        if (cb_obj != 0u) {
+            const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)cb_obj);
+            const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x10u));
+            eng_call_abi3(cpu, (uintptr_t)fn, cb_obj, (uint64_t)(uintptr_t)draw_ctx, 0u);
+        }
+    }
+
+    if (orig_lod != 0u) {
+        const uint32_t lod_bits = engine_load_u32(model + 0xb4u);
+        if (((lod_bits >> (orig_lod & 31u)) & 1u) == 0u) {
+            uint32_t new_lod = 0u;
+            uint32_t cur = orig_lod - 1u;
+            while (cur != 0u) {
+                const uint32_t next = cur - 1u;
+                if (((lod_bits >> (cur & 31u)) & 1u) != 0u) {
+                    new_lod = next + 1u;
+                    break;
+                }
+                cur = next;
+            }
+            engine_store_u32(draw_ctx + 0x18u, new_lod);
+        }
+    }
+
+    const uint32_t mesh_count = engine_load_u32(model + 0xa0u);
+    if ((int32_t)mesh_count <= 0) {
+        engine_store_u32(draw_ctx + 0x18u, orig_lod);
+        return;
+    }
+
+    const uint8_t inst_mode = (uint8_t)(inst_opt & (instance_count > 1u ? 1u : 0u));
+    uint32_t saved_flag8 = (engine_load_u32(draw_ctx + 0x178u) >> 8) & 1u;
+    uint32_t prev_submesh_id = 0xffffffffu;
+    uint64_t cur_mat = 0u;
+
+    for (uint32_t mesh_idx = 0u; mesh_idx < mesh_count; ++mesh_idx) {
+        const uint64_t meshes = engine_load_u64(model + 0xa8u);
+        const uint8_t *mesh = (const uint8_t *)(uintptr_t)(meshes + (uint64_t)mesh_idx * 0x48u);
+        if ((engine_load_u32(mesh + 0x10u) & mesh_req_mask) != mesh_req_mask) continue;
+
+        const uint32_t mesh_lod = (uint32_t)engine_load_u16(mesh + 0x14u);
+        const uint32_t cur_lod = engine_load_u32(draw_ctx + 0x18u);
+        if (((mesh_lod >> (cur_lod & 31u)) & 1u) == 0u) continue;
+
+        const uint32_t mat_idx = (uint32_t)engine_load_u16(mesh + 0x00u);
+        const uint64_t mr_vt = engine_load_u64(mat_resolver);
+        const uint64_t mr_fn = engine_load_u64((const uint8_t *)(uintptr_t)(mr_vt + 0x18u));
+        const uint64_t mat = eng_call_abi2(cpu, (uintptr_t)mr_fn,
+                                           (uint64_t)(uintptr_t)mat_resolver, (uint64_t)mat_idx);
+        if (mat == 0u) continue;
+
+        const uint8_t *mat_p = (const uint8_t *)(uintptr_t)mat;
+        if ((engine_load_u32(mat_p + 0x18u) & ctx_layer_mask) == 0u) continue;
+        const uint64_t m_lo = engine_load_u64(mat_p + 0x08u);
+        const uint64_t m_hi = engine_load_u64(mat_p + 0x10u);
+        if (((m_lo & ctx_mask_lo) | (m_hi & ctx_mask_hi)) == 0u) continue;
+
+        if (cur_mat != mat || prev_submesh_id != engine_load_u32(mesh + 0x08u)) {
+            draw_model_close_mat(cpu, draw_ctx, cur_mat);
+            const uint32_t sub_arg = engine_load_u32(mesh + 0x08u);
+            const uint64_t m_vt = engine_load_u64((const uint8_t *)(uintptr_t)mat);
+            const uint64_t m_fn = engine_load_u64((const uint8_t *)(uintptr_t)(m_vt + 0x10u));
+            const uint8_t ok = (uint8_t)eng_call_abi3(cpu, (uintptr_t)m_fn, mat,
+                                                      (uint64_t)sub_arg,
+                                                      (uint64_t)(uintptr_t)draw_ctx);
+            if (ok == 0u) {
+                cur_mat = 0u;
+                continue;
+            }
+            const uint64_t obs1 = engine_load_u64(draw_ctx + 0x1a0u);
+            if (obs1 != 0u) {
+                uint64_t pair[2] = {mat, (uint64_t)(uintptr_t)mesh};
+                const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obs1);
+                const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x18u));
+                eng_call_abi3(cpu, (uintptr_t)fn, obs1, (uint64_t)(uintptr_t)draw_ctx,
+                              (uint64_t)(uintptr_t)pair);
+            }
+            const uint64_t obs2 = engine_load_u64(draw_ctx + 0x1a8u);
+            if (obs2 != 0u) {
+                uint64_t pair[2] = {mat, (uint64_t)(uintptr_t)mesh};
+                const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obs2);
+                const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x18u));
+                eng_call_abi3(cpu, (uintptr_t)fn, obs2, (uint64_t)(uintptr_t)draw_ctx,
+                              (uint64_t)(uintptr_t)pair);
+            }
+            prev_submesh_id = engine_load_u32(mesh + 0x08u);
+            cur_mat = mat;
+        }
+
+        uint32_t ctx_108;
+        if (saved_flag8 != 0u) {
+            ctx_108 = engine_load_u32(draw_ctx + 0x108u);
+        } else {
+            ctx_108 = engine_load_u32(draw_ctx + 0x108u);
+            if (ctx_108 == 1u) {
+                const uint64_t inst0 = engine_load_u64(instances);
+                const uint64_t cb_obj = engine_load_u64((const uint8_t *)(uintptr_t)(inst0 + 0x10u));
+                if (cb_obj != 0u) {
+                    const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)cb_obj);
+                    const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x10u));
+                    eng_call_abi3(cpu, (uintptr_t)fn, cb_obj, (uint64_t)(uintptr_t)draw_ctx, 0u);
+                }
+                ctx_108 = engine_load_u32(draw_ctx + 0x108u);
+            }
+        }
+
+        uint8_t per_inst_cb;
+        if (ctx_108 == 0u && inst_mode != 0u) {
+            saved_flag8 = 0u;
+            per_inst_cb = 1u;
+        } else if (ctx_108 == 1u) {
+            per_inst_cb = (*(const uint8_t *)(uintptr_t)(base + ENG_DRAW_MODEL_BATCH_BYTE_OFFSET) != 0u) ? 1u : 0u;
+            saved_flag8 = 1u;
+        } else {
+            saved_flag8 = ctx_108;
+            per_inst_cb = 0u;
+        }
+
+        if ((int32_t)instance_count > 0) {
+            const uint64_t mask_lo = (mesh_idx <= 63u) ? (1ull << (mesh_idx & 63u)) : 0ull;
+            const uint64_t mask_hi = (mesh_idx > 63u) ? (1ull << ((mesh_idx - 64u) & 63u)) : 0ull;
+            for (uint32_t i = 0u; i < instance_count; ++i) {
+                const uint8_t *inst = (const uint8_t *)(uintptr_t)engine_load_u64(
+                    instances + (uint64_t)i * 8u);
+                if (saved_flag8 == 0u) {
+                    const uint64_t im_lo = engine_load_u64(mat_p + 0x08u) & engine_load_u64(inst + 0x20u);
+                    const uint64_t im_hi = engine_load_u64(mat_p + 0x10u) & engine_load_u64(inst + 0x28u);
+                    if ((im_lo | im_hi) == 0u) continue;
+                    const uint64_t vis_lo = engine_load_u64(inst + 0x30u) & mask_lo;
+                    const uint64_t vis_hi = engine_load_u64(inst + 0x38u) & mask_hi;
+                    if ((vis_lo | vis_hi) == 0u) continue;
+                }
+                uint64_t cb_obj = engine_load_u64(inst + 0x10u);
+                if (cb_obj != 0u) {
+                    if (per_inst_cb != 0u) {
+                        const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)cb_obj);
+                        const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x10u));
+                        eng_call_abi3(cpu, (uintptr_t)fn, cb_obj,
+                                      (uint64_t)(uintptr_t)draw_ctx, (uint64_t)i);
+                        cb_obj = engine_load_u64(inst + 0x10u);
+                    }
+                    const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)cb_obj);
+                    const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x18u));
+                    const uint32_t m_id = (uint32_t)engine_load_u16(mesh + 0x00u);
+                    eng_call_abi4(cpu, (uintptr_t)fn, cb_obj,
+                                  (uint64_t)(uintptr_t)draw_ctx, (uint64_t)m_id, mat);
+                }
+                if (instance_count != 1u) {
+                    const uint32_t c108 = engine_load_u32(draw_ctx + 0x108u);
+                    if (c108 != 0u) {
+                        if (c108 != 1u) continue;
+                        if (*(const uint8_t *)(uintptr_t)(base + ENG_DRAW_MODEL_BATCH_BYTE_OFFSET) == 0u)
+                            continue;
+                    }
+                }
+                if (g_has_draw_mesh) {
+                    draw_mesh_core(cpu, model, draw_ctx, mesh, mat_p, inst, 1u);
+                } else {
+                    eng_call_abi6(cpu, base + ENG_DRAW_MESH_OFFSET,
+                                  (uint64_t)(uintptr_t)model, (uint64_t)(uintptr_t)draw_ctx,
+                                  (uint64_t)(uintptr_t)mesh, mat,
+                                  (uint64_t)(uintptr_t)inst, 1u);
+                }
+            }
+        }
+
+        if (instance_count >= 2u && engine_load_u32(draw_ctx + 0x108u) != 0u &&
+            *(const uint8_t *)(uintptr_t)(base + ENG_DRAW_MODEL_BATCH_BYTE_OFFSET) == 0u) {
+            const uint8_t *inst0 = (const uint8_t *)(uintptr_t)engine_load_u64(instances);
+            if (g_has_draw_mesh) {
+                draw_mesh_core(cpu, model, draw_ctx, mesh, mat_p, inst0, instance_count);
+            } else {
+                eng_call_abi6(cpu, base + ENG_DRAW_MESH_OFFSET,
+                              (uint64_t)(uintptr_t)model, (uint64_t)(uintptr_t)draw_ctx,
+                              (uint64_t)(uintptr_t)mesh, mat,
+                              (uint64_t)(uintptr_t)inst0, (uint64_t)instance_count);
+            }
+        }
+        saved_flag8 = engine_load_u32(draw_ctx + 0x108u);
+    }
+
+    engine_store_u32(draw_ctx + 0x18u, orig_lod);
+    draw_model_close_mat(cpu, draw_ctx, cur_mat);
+}
+
+static ABI void native_draw_model(void *model_p, void *mat_resolver_p, void *draw_ctx_p,
+                                  uint32_t instance_count, const void *instances_p,
+                                  uint8_t skip_pre_cb) {
+    atomic_fetch_add_explicit(&g_draw_model_calls, 1u, memory_order_relaxed);
+    draw_model_core(NULL, (uint8_t *)model_p, (uint8_t *)mat_resolver_p,
+                    (uint8_t *)draw_ctx_p, instance_count,
+                    (const uint8_t *)instances_p, skip_pre_cb);
+}
+
+static void native_draw_model_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_draw_model_calls, 1u, memory_order_relaxed);
+    draw_model_core(cpu,
+                    (uint8_t *)(uintptr_t)r->r[7],
+                    (uint8_t *)(uintptr_t)r->r[6],
+                    (uint8_t *)(uintptr_t)r->r[2],
+                    (uint32_t)r->r[1],
+                    (const uint8_t *)(uintptr_t)r->r[8],
+                    (uint8_t)r->r[9]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static inline void mat_leaf_e4b0a0(BbCpu *cpu, uint64_t tbl_ptr, uint32_t slot,
+                                   uint32_t sub, uint8_t val) {
+    if (g_has_mat_leaf_e4b0a0) {
+        const uint64_t p = engine_load_u64((const uint8_t *)(uintptr_t)(tbl_ptr + 8u));
+        if (p != 0u) {
+            const uint32_t idx = (uint32_t)(sub + slot * 4u);
+            engine_store_u32((uint8_t *)(uintptr_t)(p + (uint64_t)idx * 4u), (uint32_t)val);
+        }
+    } else {
+        eng_call_abi4(cpu, g_engine_image_base + ENG_MAT_LEAF_E4B0A0_OFFSET,
+                      tbl_ptr, (uint64_t)slot, (uint64_t)sub, (uint64_t)val);
+    }
+}
+
+static inline uint64_t mat_leaf_229cab0(BbCpu *cpu, uint64_t mgr, uint8_t sel, uint8_t mode) {
+    if (g_has_mat_leaf_229cab0) {
+        if (mode != 0u) {
+            return engine_load_u64(
+                (const uint8_t *)(uintptr_t)(mgr + (sel != 0u ? 0x65a0u : 0x6598u)));
+        }
+        const uint64_t g = engine_load_u64(
+            (const uint8_t *)(uintptr_t)(g_engine_image_base + ENG_MAT_DS_GLOBAL_OFFSET));
+        const uint64_t p = engine_load_u64((const uint8_t *)(uintptr_t)(g + 0x250u));
+        return engine_load_u64(
+            (const uint8_t *)(uintptr_t)(p + (sel != 0u ? 0x1d8u : 0x1d0u)));
+    }
+    return eng_call_abi3(cpu, g_engine_image_base + ENG_MAT_LEAF_229CAB0_OFFSET,
+                         mgr, (uint64_t)sel, (uint64_t)mode);
+}
+
+static uint8_t mat_apply_core(BbCpu *cpu, uint8_t *self, const uint8_t *param_override,
+                              uint32_t submesh_id, uint8_t *draw_ctx) {
+    const uint64_t base = g_engine_image_base;
+    const uint64_t self_vt0 = engine_load_u64(self);
+    const uint64_t self_fn38 = engine_load_u64((const uint8_t *)(uintptr_t)(self_vt0 + 0x38u));
+    const uint64_t p_obj = eng_call_abi1(cpu, (uintptr_t)self_fn38, (uint64_t)(uintptr_t)self);
+    const uint32_t param_8c = p_obj
+        ? engine_load_u32((const uint8_t *)(uintptr_t)(p_obj + 0x8cu))
+        : 0u;
+
+    const int8_t b2b1 = (int8_t)draw_ctx[0x2b1u];
+    uint8_t dil;
+    if (b2b1 != 0 && (b2b1 != -1 || draw_ctx[0x2b0u] != 0u)) {
+        dil = 0u;
+    } else {
+        const float f2fc = engine_load_f32(draw_ctx + 0x2fcu);
+        dil = (f2fc < 1.0f) ? 1u : 0u;
+    }
+
+    const uint8_t has_p8c = (param_8c != 0u) ? 1u : 0u;
+    const uint8_t g_byte = (*(const uint8_t *)(uintptr_t)(base + ENG_MAT_GLOBAL_BYTE_OFFSET) == 0u)
+        ? 1u : 0u;
+    const uint32_t tech_base = engine_load_u32(draw_ctx + 0x1cu);
+    const uint32_t ctx_1d8 = engine_load_u32(draw_ctx + 0x1d8u);
+    const uint8_t is_246 = (tech_base == 2u || tech_base == 4u || tech_base == 6u) ? 1u : 0u;
+    const uint8_t r1b = (uint8_t)((dil != 0u ? 1u : 0u) | has_p8c);
+    const uint8_t r2b = (uint8_t)(g_byte | has_p8c);
+    uint32_t new_dil = (r2b == 0u) ? (uint32_t)dil : 1u;
+    if ((ctx_1d8 & 0x8000u) != 0u) new_dil = 0u;
+    const uint8_t cond_inc = (uint8_t)(r1b & is_246);
+    if (cond_inc != 0u) new_dil = 0u;
+    const uint32_t tech_id = tech_base + (uint32_t)cond_inc;
+    engine_store_u32(draw_ctx + 0x100u, tech_id);
+
+    const uint32_t ctx_20 = engine_load_u32(draw_ctx + 0x20u);
+    const uint32_t ctx_178 = engine_load_u32(draw_ctx + 0x178u);
+    uint32_t r14_val = (ctx_178 & 0x100u) >> 8;
+    const uint8_t in_9_16 = (tech_id > 9u && tech_id < 16u && (ctx_1d8 & 0x4000u) != 0u) ? 1u : 0u;
+    const uint32_t r12_val = in_9_16 ? 2u : new_dil;
+    if (ctx_20 != 0u && (ctx_178 & 0x100u) != 0u && (ctx_178 & 0x200u) == 0u) {
+        r14_val = 0u;
+    }
+    const uint32_t flag64 = ctx_178 & 0x40u;
+    const uint32_t not_flag64 = (flag64 == 0u) ? 1u : 0u;
+
+    uint64_t prog[6] = {0, 0, 0, 0, 0, 0};
+    {
+        const uint64_t sb = engine_load_u64(self + 0x80u);
+        const uint64_t sb_vt = engine_load_u64((const uint8_t *)(uintptr_t)sb);
+        const uint64_t sb_fn = engine_load_u64((const uint8_t *)(uintptr_t)(sb_vt + 0x18u));
+        const uint64_t gpr[6] = {
+            (uint64_t)(uintptr_t)prog,
+            sb,
+            (uint64_t)submesh_id,
+            (uint64_t)tech_id,
+            (uint64_t)ctx_20,
+            (uint64_t)(uintptr_t)self,
+        };
+        const uint64_t st_args[3] = {
+            (uint64_t)r12_val,
+            (uint64_t)not_flag64,
+            (uint64_t)(r14_val != 0u ? 1u : 0u),
+        };
+        bbcpu_call_abi_ext(cpu, (uintptr_t)sb_fn, 6, gpr, 3, st_args, NULL);
+    }
+    if ((prog[0] == 0u || prog[1] == 0u) && r14_val != 0u) {
+        uint64_t prog2[6] = {0, 0, 0, 0, 0, 0};
+        const uint64_t sb2 = engine_load_u64(self + 0x80u);
+        const uint64_t sb2_vt = engine_load_u64((const uint8_t *)(uintptr_t)sb2);
+        const uint64_t sb2_fn = engine_load_u64((const uint8_t *)(uintptr_t)(sb2_vt + 0x18u));
+        const uint32_t tech_id2 = engine_load_u32(draw_ctx + 0x100u);
+        const uint64_t gpr2[6] = {
+            (uint64_t)(uintptr_t)prog2,
+            sb2,
+            (uint64_t)submesh_id,
+            (uint64_t)tech_id2,
+            (uint64_t)ctx_20,
+            (uint64_t)(uintptr_t)self,
+        };
+        const uint64_t st_args2[3] = {
+            (uint64_t)r12_val,
+            (uint64_t)not_flag64,
+            0ull,
+        };
+        bbcpu_call_abi_ext(cpu, (uintptr_t)sb2_fn, 6, gpr2, 3, st_args2, NULL);
+        memcpy(prog, prog2, sizeof(prog));
+        r14_val = 0u;
+    }
+    if (prog[0] == 0u || prog[1] == 0u) return 0u;
+
+    engine_store_u32(draw_ctx + 0x100u, (uint32_t)prog[5]);
+    engine_store_u32(draw_ctx + 0x104u, (uint32_t)(prog[5] >> 32));
+    engine_store_u32(draw_ctx + 0x108u, r14_val & 1u);
+    {
+        const uint64_t g0 = engine_load_u64(draw_ctx + 0x08u);
+        const uint64_t gx = engine_load_u64((const uint8_t *)(uintptr_t)g0);
+        eng_call_abi2(cpu, base + ENG_MAT_BIND_PROG_OFFSET, (uint64_t)(uintptr_t)prog, gx);
+    }
+
+    uint64_t scope_ctx[2] = {0, 0};
+    uint8_t *gx_ctx = (uint8_t *)(uintptr_t)engine_load_u64(draw_ctx + 0xf8u);
+    if (engine_load_u64(self + 0x88u) != 0u) {
+        const uint64_t ctx_1c0 = engine_load_u64(draw_ctx + 0x1c0u);
+        const uint64_t name_ptr = (engine_load_u64(self + 0x58u) >= 8u)
+            ? engine_load_u64(self + 0x40u)
+            : (uint64_t)(uintptr_t)(self + 0x40u);
+        if (g_has_mat_leaf_21c5860) {
+            scope_ctx[0] = ctx_1c0
+                ? engine_load_u64((const uint8_t *)(uintptr_t)(ctx_1c0 + 8u))
+                : 0ull;
+            scope_ctx[1] = name_ptr;
+        } else {
+            eng_call_abi3(cpu, base + ENG_MAT_LEAF_21C5860_OFFSET,
+                          (uint64_t)(uintptr_t)scope_ctx, ctx_1c0, name_ptr);
+        }
+        engine_store_u64(draw_ctx + 0x1e0u, (uint64_t)(uintptr_t)scope_ctx);
+
+        const uint64_t cb_entry = engine_load_u64(self + 0x88u);
+        const uint64_t dc_vt = engine_load_u64(draw_ctx);
+        const uint64_t dc_fn50 = engine_load_u64((const uint8_t *)(uintptr_t)(dc_vt + 0x50u));
+        const uint64_t mat_param_a = eng_call_abi1(cpu, (uintptr_t)dc_fn50,
+                                                   (uint64_t)(uintptr_t)draw_ctx);
+        eng_call_abi3(cpu, base + ENG_MAT_PARAM_BEGIN_OFFSET,
+                      cb_entry, (uint64_t)(uintptr_t)gx_ctx, mat_param_a);
+
+        const uint64_t g0 = engine_load_u64(draw_ctx + 0x08u);
+        uint64_t tbl_ptr = 0u;
+        if (engine_load_u64(self + 0x98u) != 0u) {
+            const uint64_t gx = engine_load_u64((const uint8_t *)(uintptr_t)g0);
+            const uint32_t idx = engine_load_u32((const uint8_t *)(uintptr_t)(gx + 0x20a0u));
+            tbl_ptr = (uint64_t)idx * 0x28u + engine_load_u64(self + 0xa0u);
+        }
+        if (tbl_ptr == 0u) {
+            const uint64_t mgr = engine_load_u64(
+                (const uint8_t *)(uintptr_t)(base + ENG_MAT_MGR_PTR_OFFSET));
+            const uint64_t g6070 = engine_load_u64((const uint8_t *)(uintptr_t)(mgr + 0x6070u));
+            uint64_t cb_slot = engine_load_u64((const uint8_t *)(uintptr_t)(g6070 + 0x258u));
+            uint8_t *gx = (uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)g0);
+            engine_store_u64(gx + 0x978u, cb_slot);
+            uint32_t lo = engine_load_u32(gx + 0x9d8u);
+            if (lo >= 2u) lo = 2u;
+            engine_store_u32(gx + 0x9d8u, lo);
+            uint32_t hi = engine_load_u32(gx + 0x9dcu);
+            if (hi <= 3u) hi = 3u;
+            engine_store_u32(gx + 0x9dcu, hi);
+            uint8_t *ctx = (uint8_t *)(uintptr_t)engine_load_u64(gx + 0x08u);
+            if (g_has_set_pixel_cb) {
+                set_const_bufs_core(ctx, 2u, 1u, &cb_slot, 0x1978u, 0x100000ull);
+            } else {
+                eng_call_abi5(cpu, base + ENG_SET_PIXEL_CB_OFFSET,
+                              (uint64_t)(uintptr_t)ctx,
+                              (uint64_t)(uintptr_t)(ctx + 0xb730u),
+                              2u, 1u, (uint64_t)(uintptr_t)&cb_slot);
+            }
+            engine_store_u64(ctx + 0xd538u, cb_slot);
+        } else {
+            const uint64_t ctx_188 = engine_load_u64(draw_ctx + 0x188u);
+            if (ctx_188 != 0u) {
+                const uint64_t dc_vt2 = engine_load_u64(draw_ctx);
+                const uint64_t dc_fn50_2 = engine_load_u64(
+                    (const uint8_t *)(uintptr_t)(dc_vt2 + 0x50u));
+                const uint64_t a0 = eng_call_abi1(cpu, (uintptr_t)dc_fn50_2,
+                                                  (uint64_t)(uintptr_t)draw_ctx);
+                const uint64_t np = (engine_load_u64(self + 0x58u) >= 8u)
+                    ? engine_load_u64(self + 0x40u)
+                    : (uint64_t)(uintptr_t)(self + 0x40u);
+                const uint64_t a5 = engine_load_u64(self + 0x88u);
+                eng_call_abi6(cpu, base + ENG_MAT_PARAM_BY_NAME_OFFSET,
+                              ctx_188, tbl_ptr, (uint64_t)(uintptr_t)param_override,
+                              a0, np, a5);
+            }
+            const uint64_t np = (engine_load_u64(self + 0x58u) >= 8u)
+                ? engine_load_u64(self + 0x40u)
+                : (uint64_t)(uintptr_t)(self + 0x40u);
+            const uint64_t a2 = engine_load_u64(draw_ctx + 0x1c0u);
+            eng_call_abi4(cpu, base + ENG_MAT_PARAM_INST_OFFSET,
+                          (uint64_t)(uintptr_t)(self + 0xe0u), tbl_ptr, a2, np);
+            if (self[0x1du] != 0u) {
+                const uint32_t c170 = engine_load_u32(draw_ctx + 0x170u);
+                uint8_t flag = 0u;
+                if (((c170 >> 8) & 1u) != 0u) {
+                    flag = (((c170 >> 8) & 4u) == 0u) ? 1u : 0u;
+                }
+                mat_leaf_e4b0a0(cpu, tbl_ptr, 8u, 0u, flag);
+            }
+            const uint64_t svt = engine_load_u64(self);
+            const uint64_t sfn38 = engine_load_u64((const uint8_t *)(uintptr_t)(svt + 0x38u));
+            const uint64_t p_obj2 = eng_call_abi1(cpu, (uintptr_t)sfn38,
+                                                  (uint64_t)(uintptr_t)self);
+            if (p_obj2 != 0u) {
+                const uint8_t hx = g_has_mat_has_x
+                    ? mat_has_x_core(cpu, (const uint8_t *)(uintptr_t)p_obj2)
+                    : (uint8_t)eng_call_abi1(cpu, base + ENG_MAT_HAS_X_OFFSET, p_obj2);
+                mat_leaf_e4b0a0(cpu, tbl_ptr, 0u, 0u, (uint8_t)(hx ^ 1u));
+            }
+            const uint64_t g0_cur = engine_load_u64(draw_ctx + 0x08u);
+            const uint64_t gx_cur = engine_load_u64((const uint8_t *)(uintptr_t)g0_cur);
+            eng_call_abi5(cpu, base + ENG_MAT_TEX_BIND_OFFSET,
+                          tbl_ptr, gx_cur, 2u, 2u, 2u);
+        }
+        const uint64_t g0_end = engine_load_u64(draw_ctx + 0x08u);
+        const uint64_t gx_end = engine_load_u64((const uint8_t *)(uintptr_t)g0_end);
+        eng_call_abi3(cpu, base + ENG_MAT_TAIL_OFFSET,
+                      (uint64_t)(uintptr_t)(self + 0xe0u), gx_end,
+                      (uint64_t)(uintptr_t)draw_ctx);
+    }
+
+    const uint64_t mgr = engine_load_u64(
+        (const uint8_t *)(uintptr_t)(base + ENG_MAT_MGR_PTR_OFFSET));
+    if ((self[0x18u] & 0x8du) != 0u && (engine_load_u32(draw_ctx + 0x1d8u) & 0x20400u) == 0u) {
+        const uint64_t ds = mat_leaf_229cab0(cpu, mgr, self[0x1cu], 1u);
+        engine_store_u64(gx_ctx + 0x20u, ds);
+        const uint8_t f30 = (uint8_t)(gx_ctx[0x30u] | 2u);
+        uint8_t f28 = 0u;
+        if ((draw_ctx[0x178u] & 4u) != 0u) {
+            const uint64_t cb_e = engine_load_u64(self + 0x88u);
+            f28 = (((const uint8_t *)(uintptr_t)cb_e)[0x90u] == 0u) ? 1u : 0u;
+        }
+        if (engine_load_u32(draw_ctx + 0x1cu) == 15u) f28 |= 8u;
+        if (self[0x29u] != 0u) f28 |= 4u;
+        else if (self[0x25u] != 0u) f28 |= 2u;
+        gx_ctx[0x28u] = f28;
+        gx_ctx[0x30u] = f30;
+    } else {
+        uint8_t sel = 1u;
+        if (draw_ctx[0x174u] != 0u) {
+            const uint64_t cb_e = engine_load_u64(self + 0x88u);
+            sel = (((const uint8_t *)(uintptr_t)cb_e)[0x91u] != 0u) ? 1u : 0u;
+        }
+        const uint64_t ds = mat_leaf_229cab0(cpu, mgr, sel, 0u);
+        engine_store_u64(gx_ctx + 0x20u, ds);
+        gx_ctx[0x30u] |= 2u;
+    }
+
+    uint32_t cat = 1u;
+    uint64_t cb_e = engine_load_u64(self + 0x88u);
+    if (cb_e != 0u) {
+        if (self[0xe0u] != 0u) {
+            cat = 8u;
+        } else {
+            const uint8_t hx = g_has_mat_has_x
+                ? mat_has_x_core(cpu, (const uint8_t *)(uintptr_t)cb_e)
+                : (uint8_t)eng_call_abi1(cpu, base + ENG_MAT_HAS_X_OFFSET, cb_e);
+            if (hx != 0u) {
+                cat = 2u;
+            } else {
+                cb_e = engine_load_u64(self + 0x88u);
+                const uint8_t f148 = g_has_mat_leaf_21c4250
+                    ? ((const uint8_t *)(uintptr_t)cb_e)[0x148u]
+                    : (uint8_t)eng_call_abi1(cpu, base + ENG_MAT_LEAF_21C4250_OFFSET, cb_e);
+                if (f148 != 0u) {
+                    cat = 0x40u;
+                } else {
+                    cb_e = engine_load_u64(self + 0x88u);
+                    if (((const uint8_t *)(uintptr_t)cb_e)[0xa7u] != 0u) {
+                        cat = 0x80u;
+                    } else if (engine_load_u32((const uint8_t *)(uintptr_t)(cb_e + 0x8cu)) != 0u) {
+                        cat = 4u;
+                    } else {
+                        cat = 1u;
+                    }
+                }
+            }
+        }
+    }
+    if (engine_load_u32(self + 0x18u) != cat) {
+        engine_store_u32(self + 0x18u, cat);
+        if (g_has_mat_leaf_edf990) {
+            const uint64_t listener = engine_load_u64(self + 0x78u);
+            if (listener != 0u) {
+                const uint64_t l_vt = engine_load_u64((const uint8_t *)(uintptr_t)listener);
+                const uint64_t l_fn = engine_load_u64((const uint8_t *)(uintptr_t)(l_vt + 0x10u));
+                eng_call_abi1(cpu, (uintptr_t)l_fn, listener);
+            }
+        } else {
+            eng_call_abi1(cpu, base + ENG_MAT_LEAF_EDF990_OFFSET, (uint64_t)(uintptr_t)self);
+        }
+    }
+    return 1u;
+}
+
+static ABI uint8_t native_mat_apply(void *self_p, void *param_override_p,
+                                    uint32_t submesh_id, void *draw_ctx_p) {
+    atomic_fetch_add_explicit(&g_mat_apply_calls, 1u, memory_order_relaxed);
+    return mat_apply_core(NULL, (uint8_t *)self_p, (const uint8_t *)param_override_p,
+                          submesh_id, (uint8_t *)draw_ctx_p);
+}
+
+static void native_mat_apply_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_mat_apply_calls, 1u, memory_order_relaxed);
+    r->r[0] = (uint64_t)mat_apply_core(cpu,
+                                       (uint8_t *)(uintptr_t)r->r[7],
+                                       (const uint8_t *)(uintptr_t)r->r[6],
+                                       (uint32_t)r->r[2],
+                                       (uint8_t *)(uintptr_t)r->r[1]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static int draw_mesh_allowed(void) {
+    const char *rb = getenv("BB_RENDER_BOUNDARY");
+    if (rb && (strcmp(rb, "mesh") == 0 || strcmp(rb, "observe") == 0)) return 0;
+    const char *dc = getenv("BB_DRAW_CENSUS");
+    if (dc && dc[0] != '\0' && strcmp(dc, "0") != 0) return 0;
+    return 1;
+}
+
 /* The wide length fingerprint includes its five relative jump targets. */
 static const struct {
     uint32_t offset, size;
@@ -5254,6 +7414,17 @@ static const struct {
     {0x12e82f0, 233, 0x3ea864f3ca13facbull, (const void *)native_collect_ids, native_collect_ids_rc},
     {0x12ec380, 280, 0xddf5f83bf8a81bcull, (const void *)native_eval_events, native_eval_events_rc},
     {0x191a440, 244, 0x81a45743104f8dcdull, (const void *)native_find_chr, native_find_chr_rc},
+    {0x20e59f0, 2232, 0x3b5a537cef5d55a6ull, (const void *)native_vsnwprintf, native_vsnwprintf_rc},
+    {0x219fcf0, 7286, 0x49d192a6574510e5ull, (const void *)native_gx_commit_pending_state, native_gx_commit_pending_state_rc},
+    {0x401f0, 412, 0xecd361180759cd8aull, (const void *)native_sf_read_bits, native_sf_read_bits_rc},
+    {0x3ec10, 196, 0x30cad830a8512461ull, (const void *)native_sf_read_uint, native_sf_read_uint_rc},
+    {0x221eaa0, 732, 0x734612a96d449969ull, (const void *)native_hash2_1c8, native_hash2_1c8_rc},
+    {0x2236c40, 732, 0x4283810a1b0ec9e2ull, (const void *)native_hash2_128, native_hash2_128_rc},
+    {0x219e740, 255, 0xf51ea0a4cdd61630ull, (const void *)native_gx_gamma_lut, native_gx_gamma_lut_rc},
+    {0x23ee1e0, 335, 0x9e6cf326ed392a7full, (const void *)native_sf_gc_release, native_sf_gc_release_rc},
+    {ENG_DRAW_MODEL_OFFSET, ENG_DRAW_MODEL_SIZE, ENG_DRAW_MODEL_FNV1A, (const void *)native_draw_model, native_draw_model_rc},
+    {ENG_MAT_APPLY_OFFSET, ENG_MAT_APPLY_SIZE, ENG_MAT_APPLY_FNV1A, (const void *)native_mat_apply, native_mat_apply_rc},
+    {ENG_DRAW_MESH_OFFSET, ENG_DRAW_MESH_SIZE, ENG_DRAW_MESH_FNV1A, (const void *)native_draw_mesh, native_draw_mesh_rc},
 };
 enum { ENG_EXTRA_COUNT = sizeof(engine_extra) / sizeof(engine_extra[0]) };
 
@@ -5418,6 +7589,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                        ENG_SET_PIXEL_CB_SIZE, ENG_SET_PIXEL_CB_FNV1A,
                                        (const void *)native_set_pixel_cb,
                                        native_set_pixel_cb_rc);
+    g_has_set_pixel_cb = spc;
     const int sdc = engine_install_one(image_base, ENG_SET_DOMAIN_CB_OFFSET,
                                        ENG_SET_DOMAIN_CB_SIZE, ENG_SET_DOMAIN_CB_FNV1A,
                                        (const void *)native_set_domain_cb,
@@ -5496,6 +7668,7 @@ void runtime_engine_native_load(uint64_t image_base) {
     const int mhx = engine_install_one(image_base, ENG_MAT_HAS_X_OFFSET, ENG_MAT_HAS_X_SIZE,
                                        ENG_MAT_HAS_X_FNV1A,
                                        (const void *)native_mat_has_x, native_mat_has_x_rc);
+    g_has_mat_has_x = mhx;
     const int men = engine_install_one(image_base, ENG_MAT_END_OFFSET, ENG_MAT_END_SIZE,
                                        ENG_MAT_END_FNV1A,
                                        (const void *)native_mat_end, native_mat_end_rc);
@@ -5543,6 +7716,23 @@ void runtime_engine_native_load(uint64_t image_base) {
                                        (const void *)native_mb_to_wide_len,
                                        native_mb_to_wide_len_rc);
 
+    g_has_mat_leaf_21c5860 = engine_verify_hash(
+        image_base, ENG_MAT_LEAF_21C5860_OFFSET, ENG_MAT_LEAF_21C5860_SIZE,
+        ENG_MAT_LEAF_21C5860_FNV1A);
+    g_has_mat_leaf_e4b0a0 = engine_verify_hash(
+        image_base, ENG_MAT_LEAF_E4B0A0_OFFSET, ENG_MAT_LEAF_E4B0A0_SIZE,
+        ENG_MAT_LEAF_E4B0A0_FNV1A);
+    g_has_mat_leaf_21c4250 = engine_verify_hash(
+        image_base, ENG_MAT_LEAF_21C4250_OFFSET, ENG_MAT_LEAF_21C4250_SIZE,
+        ENG_MAT_LEAF_21C4250_FNV1A);
+    g_has_mat_leaf_229cab0 = engine_verify_hash(
+        image_base, ENG_MAT_LEAF_229CAB0_OFFSET, ENG_MAT_LEAF_229CAB0_SIZE,
+        ENG_MAT_LEAF_229CAB0_FNV1A);
+    g_has_mat_leaf_edf990 = engine_verify_hash(
+        image_base, ENG_MAT_LEAF_EDF990_OFFSET, ENG_MAT_LEAF_EDF990_SIZE,
+        ENG_MAT_LEAF_EDF990_FNV1A);
+    g_has_draw_mesh = 0;
+
     int extra = 0;
     for (int i = 0; i < ENG_EXTRA_COUNT; ++i) {
         if (engine_extra[i].offset == 0x12e82f0 &&
@@ -5551,11 +7741,17 @@ void runtime_engine_native_load(uint64_t image_base) {
             printf("Engine native: unexpected ID getter, left collector to the game\n");
             continue;
         }
+        if (engine_extra[i].offset == ENG_DRAW_MESH_OFFSET && !draw_mesh_allowed()) {
+            printf("Engine native: drawMesh (0x21d0640) skipped due to render boundary/census env\n");
+            continue;
+        }
         if (engine_install_one(image_base, engine_extra[i].offset, engine_extra[i].size,
-                               engine_extra[i].hash, engine_extra[i].native_fn, engine_extra[i].rc_fn))
+                               engine_extra[i].hash, engine_extra[i].native_fn, engine_extra[i].rc_fn)) {
             ++extra;
-        else
+            if (engine_extra[i].offset == ENG_DRAW_MESH_OFFSET) g_has_draw_mesh = 1;
+        } else {
             printf("Engine native: unexpected code at 0x%x, left to the game\n", engine_extra[i].offset);
+        }
     }
 
     if (!uc) printf("Engine native: unexpected uploadConstants (0x26adb90), left to the game\n");
@@ -5704,6 +7900,9 @@ void runtime_engine_native_report(void) {
     const uint64_t v88 = atomic_load_explicit(&g_vec88_find_calls, memory_order_relaxed);
     const uint64_t vsw = atomic_load_explicit(&g_vsnprintf_wide_calls, memory_order_relaxed);
     const uint64_t mwl = atomic_load_explicit(&g_mb_to_wide_len_calls, memory_order_relaxed);
+    const uint64_t dm = atomic_load_explicit(&g_draw_model_calls, memory_order_relaxed);
+    const uint64_t ma = atomic_load_explicit(&g_mat_apply_calls, memory_order_relaxed);
+    const uint64_t dmesh = atomic_load_explicit(&g_draw_mesh_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
            "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
@@ -5714,7 +7913,8 @@ void runtime_engine_native_report(void) {
            "dlHeap=%llu/%llu/%llu, sort16=%llu, mutexInit=%llu, ret0=%llu, nop=%llu, "
            "commitVB=%llu, lightMutex=%llu/%llu, matHasX=%llu, matEnd=%llu, heapOfPtr=%llu, "
            "resMapFind=%llu, bindStage=%llu, zeroClear=%llu, applyClear=%llu, "
-           "listFlag=%llu, vec88Find=%llu, vsnprintfW=%llu, mbWideLen=%llu\n",
+           "listFlag=%llu, vec88Find=%llu, vsnprintfW=%llu, mbWideLen=%llu, "
+           "drawModel=%llu, matApply=%llu, drawMesh=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
            (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
@@ -5730,7 +7930,8 @@ void runtime_engine_native_report(void) {
            (unsigned long long)men, (unsigned long long)hop, (unsigned long long)rmf,
            (unsigned long long)bgs, (unsigned long long)zcl, (unsigned long long)acc,
            (unsigned long long)lfq, (unsigned long long)v88, (unsigned long long)vsw,
-           (unsigned long long)mwl);
+           (unsigned long long)mwl, (unsigned long long)dm, (unsigned long long)ma,
+           (unsigned long long)dmesh);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -5759,6 +7960,18 @@ void runtime_engine_native_set_test_sync_flags(int has_mutex_is_init, int has_re
     g_has_nop_leaf = has_nop;
     g_has_heap_mgr_fast = has_heap_mgr_fast;
     g_has_fmt_bytes = has_fmt_bytes;
+}
+
+void runtime_engine_native_set_test_render_flags(int has_set_pixel_cb, int has_mat_has_x,
+                                                 int has_draw_mesh, int leaf_mask) {
+    g_has_set_pixel_cb = has_set_pixel_cb;
+    g_has_mat_has_x = has_mat_has_x;
+    g_has_draw_mesh = has_draw_mesh;
+    g_has_mat_leaf_21c5860 = (leaf_mask >> 0) & 1;
+    g_has_mat_leaf_e4b0a0 = (leaf_mask >> 1) & 1;
+    g_has_mat_leaf_21c4250 = (leaf_mask >> 2) & 1;
+    g_has_mat_leaf_229cab0 = (leaf_mask >> 3) & 1;
+    g_has_mat_leaf_edf990 = (leaf_mask >> 4) & 1;
 }
 
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,

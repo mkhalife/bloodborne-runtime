@@ -114,6 +114,7 @@ enum : uint64_t {
     OFF_LIMITER = 0x0d81a40u,
     OFF_RESAMPLE_LINEAR = 0x0dc6700u,
     OFF_FREESLOT = 0x0d22a30u,
+    OFF_FLANGE = 0x0d8ad50u,
 
     SIZE_DC54A0 = 0x0b7u,
     SIZE_DC5560 = 0x0a8u,
@@ -134,6 +135,7 @@ enum : uint64_t {
     SIZE_LIMITER = 0x640u,
     SIZE_RESAMPLE_LINEAR = 0xd7cu,
     SIZE_FREESLOT = 0x041u,
+    SIZE_FLANGE = 0x4ecu,
 };
 
 constexpr float kMixEps = 1.9999999494757503e-5f;
@@ -233,13 +235,13 @@ struct HookTable {
 HookTable load_test_hooks() {
     HookTable t;
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
-    const void *nfn[20] = {};
-    BbNativeRc rfn[20] = {};
-    uint64_t offs[20] = {};
-    size_t szs[20] = {};
+    const void *nfn[21] = {};
+    BbNativeRc rfn[21] = {};
+    uint64_t offs[21] = {};
+    size_t szs[21] = {};
     int count = 0;
-    runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 20, &count);
-    assert(count == 19);
+    runtime_fmod_native_get_test_hooks(nfn, rfn, offs, szs, 21, &count);
+    assert(count == 20);
     for (int i = 0; i < count; ++i) {
         t.native[offs[i]] = nfn[i];
         t.rc[offs[i]] = rfn[i];
@@ -1194,6 +1196,7 @@ void test_eboot_hashes() {
         {OFF_LIMITER, SIZE_LIMITER},
         {OFF_RESAMPLE_LINEAR, SIZE_RESAMPLE_LINEAR},
         {OFF_FREESLOT, SIZE_FREESLOT},
+        {OFF_FLANGE, SIZE_FLANGE},
         {0xe11940, 0x319}, {0xe2b5c0, 0x2e4},
     };
     for (const auto &p : with_rc) {
@@ -1214,16 +1217,18 @@ void test_eboot_hashes() {
     image[0xe11c58] ^= 1;
     image[0xe2b8a3] ^= 1;
     image[OFF_DC5AF0] ^= 0xffu;
+    image[OFF_FLANGE + 4] ^= 0xffu;
     g_hooks.clear();
     runtime_fmod_native_load(base);
     assert(!g_hooks.count(base + 0xe11940) && !g_hooks.count(base + 0xe2b5c0));
     assert(g_hooks.find(base + OFF_DC5AF0) == g_hooks.end());
+    assert(g_hooks.find(base + OFF_FLANGE) == g_hooks.end());
     assert(g_hooks.find(base + OFF_MIX_MATRIX) != g_hooks.end());
 
 #ifdef BB_FMOD_NATIVE_TEST_EXPORTS
     runtime_fmod_native_set_denorm_ptr(nullptr);
 #endif
-    std::printf("PASS: eboot.elf FNV-1a verification (20/20 installed, mismatch rejected)\n");
+    std::printf("PASS: eboot.elf FNV-1a verification (21/21 installed, mismatch rejected)\n");
 }
 
 void test_resamplers_s16(const HookTable &hooks, std::mt19937 &rng) {
@@ -1728,6 +1733,180 @@ void test_limiter(const HookTable &hooks, std::mt19937 &rng) {
     std::printf("PASS: Limiter DSP (0xd81a40: 1/2/6/4/8ch, partial/zero mask, NULL, 0-ULP)\n");
 }
 
+void test_flange(const HookTable &hooks, std::mt19937 &rng) {
+    using Fn = int32_t (*)(void *, const float *, float *, uint32_t, int32_t, int32_t);
+    auto abi = reinterpret_cast<Fn>(const_cast<void *>(hooks.native.at(OFF_FLANGE)));
+    auto rc = hooks.rc.at(OFF_FLANGE);
+    auto call_fl_rc = [&](void *self, const float *in, float *out,
+                          uint32_t len, int32_t in_ch, int32_t out_ch) -> int32_t {
+        uint64_t stk[2] = {0x0d8ad5000042ull, 0};
+        BbCpu cpu{};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(self);
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(in);
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(out);
+        cpu.regs.r[1] = len;
+        cpu.regs.r[8] = static_cast<uint64_t>(static_cast<uint32_t>(in_ch));
+        cpu.regs.r[9] = static_cast<uint64_t>(static_cast<uint32_t>(out_ch));
+        rc(&cpu);
+        assert(cpu.regs.rip == 0x0d8ad5000042ull);
+        return static_cast<int32_t>(cpu.regs.r[0]);
+    };
+    auto ref_flange = [](uint8_t *s, const float *in, float *out,
+                         uint32_t len, int32_t in_ch, int32_t out_ch) -> int32_t {
+        if (!in) return 0;
+        uint32_t buf_len = read_u32(s + 0x208);
+        uint16_t mask = read_u16(s + 0x48);
+        uint32_t chm = (1u << (static_cast<uint32_t>(in_ch) & 31u)) - 1u;
+        if ((mask & chm) == 0u) {
+            std::memcpy(out, in, static_cast<size_t>(in_ch) * len * 4u);
+            return 0;
+        }
+        float ld = read_f32(s + 0x1d8), d = read_f32(s + 0x1dc);
+        float lr = read_f32(s + 0x1e0), dr = read_f32(s + 0x1e4);
+        float lw = read_f32(s + 0x1e8), w = read_f32(s + 0x1ec);
+        float lrt = read_f32(s + 0x1f0), rt = read_f32(s + 0x1f4);
+        auto oneq = [](float a, float b) { return !std::isnan(a) && !std::isnan(b) && a != b; };
+        bool dneq = oneq(ld, d);
+        if (dneq || oneq(lr, dr) || oneq(lw, w) || oneq(lrt, rt)) {
+            write_f32(s + 0x1d8, d);
+            write_f32(s + 0x1e0, dr);
+            write_f32(s + 0x1e8, w);
+            write_f32(s + 0x1f0, rt);
+            int32_t sr = static_cast<int32_t>(read_u32(s + 0x224));
+            if (dneq) {
+                float ds = (((d * 40.0f) * static_cast<float>(sr)) * d) * 0.0005000000237487257f;
+                write_f32(s + 0x21c, (ds >= 4.0f) ? ds : 4.0f);
+            }
+            write_f32(s + 0x218, rt / static_cast<float>(sr));
+        }
+        auto cvtt = [](float v) -> int32_t {
+            if (!(v >= -2147483648.0f && v < 2147483648.0f)) return static_cast<int32_t>(0x80000000u);
+            return static_cast<int32_t>(v);
+        };
+        float fbl = static_cast<float>(buf_len);
+        while (len > 0) {
+            uint32_t pos = read_u32(s + 0x210);
+            uint32_t chunk = (pos + len <= buf_len) ? len : (buf_len - pos);
+            int16_t *ring = reinterpret_cast<int16_t *>(*reinterpret_cast<uint64_t *>(s + 0x200));
+            for (uint32_t i = 0; i < chunk * static_cast<uint32_t>(in_ch); ++i) {
+                ring[pos * in_ch + i] = static_cast<int16_t>(cvtt(in[i] * 16384.0f));
+            }
+            for (uint32_t f = 0; f < chunk; ++f) {
+                float td = read_f32(s + 0x21c), cd = read_f32(s + 0x220);
+                if (td - 0.015625f > cd) cd += 0.015625f;
+                else if (cd > td + 0.015625f) cd -= 0.015625f;
+                else cd = td;
+                write_f32(s + 0x220, cd);
+                int32_t ri = cvtt(32768.0f * read_f32(s + 0x214));
+                uint32_t idx = (ri < 0 ? (0u - static_cast<uint32_t>(ri)) : static_cast<uint32_t>(ri)) & 0x7fffu;
+                float lfo = 0.0f;
+                switch (idx >> 13) {
+                case 0: lfo = read_f32(s + 0x228 + idx * 4); break;
+                case 1: lfo = bits_f32(f32_bits(read_f32(s + 0x228 + (0x3fffu - idx) * 4)) ^ 0x80000000u); break;
+                case 2: lfo = bits_f32(f32_bits(read_f32(s + 0x228 + (idx - 0x4000u) * 4)) ^ 0x80000000u); break;
+                case 3: lfo = read_f32(s + 0x228 + (idx ^ 0x7fffu) * 4); break;
+                }
+                float mod = (((1.0f + lfo) * 0.5f) * cd) - cd;
+                float d0 = (static_cast<float>(pos) + mod) + static_cast<float>(f);
+                if (!(d0 >= 0.0f)) d0 += fbl;
+                else if (d0 >= fbl) d0 -= fbl;
+                float d1 = 1.0f + d0;
+                if (!(d1 >= 0.0f)) d1 += fbl;
+                else if (d1 >= fbl) d1 -= fbl;
+                int32_t i0 = cvtt(d0), i1 = cvtt(d1);
+                float frac = d0 - static_cast<float>(i0), invf = 1.0f - frac;
+                float dg = read_f32(s + 0x1e0), wg = read_f32(s + 0x1e8);
+                for (int32_t c = 0; c < in_ch; ++c) {
+                    float x = in[f * in_ch + c];
+                    if (((mask >> c) & 1u) == 0u) {
+                        out[f * in_ch + c] = x;
+                    } else {
+                        float s0 = (static_cast<float>(ring[i0 * in_ch + c]) * 6.103515625e-5f) * invf;
+                        float s1 = (static_cast<float>(ring[i1 * in_ch + c]) * 6.103515625e-5f) * frac;
+                        out[f * in_ch + c] = (x * dg) + (wg * (s0 + s1));
+                    }
+                }
+                float np = read_f32(s + 0x214) + read_f32(s + 0x218);
+                if (np > 1.0f) np -= 1.0f;
+                write_f32(s + 0x214, np);
+            }
+            pos += chunk;
+            if (pos >= buf_len) pos = 0;
+            write_u32(s + 0x210, pos);
+            in += chunk * in_ch;
+            out += chunk * out_ch;
+            len -= chunk;
+        }
+        return 0;
+    };
+
+    const size_t state_size = 0x228u + 8192u * 4u;
+    auto build_state = [&](int32_t in_ch, uint16_t mask, uint32_t buf_len, uint32_t init_pos,
+                           float init_phase, float last_depth, float depth, float cur_depth,
+                           std::vector<int16_t> &ring) {
+        std::vector<uint8_t> s(state_size, 0);
+        ring.assign(static_cast<size_t>(buf_len) * in_ch, 0);
+        for (size_t i = 0; i < ring.size(); ++i) ring[i] = static_cast<int16_t>((i * 113) % 16384 - 8192);
+        write_u16(s.data() + 0x48, mask);
+        write_f32(s.data() + 0x1d8, last_depth);
+        write_f32(s.data() + 0x1dc, depth);
+        write_f32(s.data() + 0x1e0, 0.5f);
+        write_f32(s.data() + 0x1e4, 0.6f);
+        write_f32(s.data() + 0x1e8, 0.4f);
+        write_f32(s.data() + 0x1ec, 0.7f);
+        write_f32(s.data() + 0x1f0, 0.1f);
+        write_f32(s.data() + 0x1f4, 240.0f);
+        write_u64(s.data() + 0x200, reinterpret_cast<uint64_t>(ring.data()));
+        write_u32(s.data() + 0x208, buf_len);
+        write_u32(s.data() + 0x210, init_pos);
+        write_f32(s.data() + 0x214, init_phase);
+        write_f32(s.data() + 0x218, 0.02f);
+        write_f32(s.data() + 0x21c, 8.0f);
+        write_f32(s.data() + 0x220, cur_depth);
+        write_u32(s.data() + 0x224, 48000u);
+        for (uint32_t i = 0; i < 8192u; ++i) {
+            float v = std::cos((static_cast<float>(i) / 8192.0f) * 1.5707963f);
+            write_f32(s.data() + 0x228 + i * 4, v);
+        }
+        return s;
+    };
+
+    const struct { int32_t ch; uint16_t mask; uint32_t buflen, pos, len; float ph, ld, d, cd; } cases[] = {
+        {1, 0x0001, 64, 50, 40, 0.05f, 0.05f, 0.05f, 7.99f},   // Q0, wrap-around, snap
+        {2, 0x0003, 64, 10, 48, 0.20f, 0.01f, 0.05f, 12.0f},   // Q0->Q1, depth change, slew down
+        {2, 0x0002, 64, 30, 64, 0.45f, 0.05f, 0.001f, 2.0f},   // partial mask, Q1->Q2, clamp 4.0f, slew up
+        {6, 0x003f, 64, 60, 20, 0.70f, 0.05f, 0.05f, 8.0f},    // 6ch, Q2->Q3, wrap at chunk start
+        {2, 0x0000, 64, 0,  16, 0.10f, 0.05f, 0.05f, 8.0f},    // zero mask bypass
+    };
+    for (const auto &tc : cases) {
+        std::vector<float> in(tc.len * tc.ch);
+        rand_floats(rng, in, -1.5f, 1.5f);
+        std::vector<int16_t> rr, ra, rc_ring;
+        auto sr = build_state(tc.ch, tc.mask, tc.buflen, tc.pos, tc.ph, tc.ld, tc.d, tc.cd, rr);
+        auto sa = build_state(tc.ch, tc.mask, tc.buflen, tc.pos, tc.ph, tc.ld, tc.d, tc.cd, ra);
+        auto sc = build_state(tc.ch, tc.mask, tc.buflen, tc.pos, tc.ph, tc.ld, tc.d, tc.cd, rc_ring);
+        std::vector<float> out_r(tc.len * tc.ch), out_a(tc.len * tc.ch), out_c(tc.len * tc.ch);
+        assert(ref_flange(sr.data(), in.data(), out_r.data(), tc.len, tc.ch, tc.ch) == 0);
+        assert(abi(sa.data(), in.data(), out_a.data(), tc.len, tc.ch, tc.ch) == 0);
+        assert(call_fl_rc(sc.data(), in.data(), out_c.data(), tc.len, tc.ch, tc.ch) == 0);
+        assert_buf_exact(out_a, out_r, "flange_abi");
+        assert_buf_exact(out_c, out_r, "flange_rc");
+        assert_i16_exact(ra, rr, "flange_ring_abi");
+        assert_i16_exact(rc_ring, rr, "flange_ring_rc");
+        assert(read_u32(sa.data() + 0x210) == read_u32(sr.data() + 0x210));
+        assert(read_u32(sc.data() + 0x210) == read_u32(sr.data() + 0x210));
+        assert(f32_bits(read_f32(sa.data() + 0x214)) == f32_bits(read_f32(sr.data() + 0x214)));
+        assert(f32_bits(read_f32(sc.data() + 0x214)) == f32_bits(read_f32(sr.data() + 0x214)));
+        assert(f32_bits(read_f32(sa.data() + 0x220)) == f32_bits(read_f32(sr.data() + 0x220)));
+        assert(f32_bits(read_f32(sc.data() + 0x220)) == f32_bits(read_f32(sr.data() + 0x220)));
+    }
+    // NULL input no-op
+    std::vector<uint8_t> s0(state_size, 0);
+    assert(abi(s0.data(), nullptr, nullptr, 16, 2, 2) == 0);
+    std::printf("PASS: DSPFlange (0xd8ad50: Q0-Q3 LUT, wrap, slew, partial/zero mask, NULL, 0-ULP)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1746,6 +1925,7 @@ int main() {
     test_freeslot(hooks);
     test_resamplers_full(hooks, rng);
     test_limiter(hooks, rng);
+    test_flange(hooks, rng);
     test_eboot_hashes();
     std::printf("ALL FMOD NATIVE TESTS PASSED\n");
     return 0;

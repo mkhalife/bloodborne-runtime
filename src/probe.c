@@ -689,9 +689,13 @@ int main(int argc, char **argv) {
     runtime_gnm_native_load(bb_image_base);
     runtime_fmod_native_load(bb_image_base);
     runtime_havok_native_load(bb_image_base);
+    runtime_havok_solver_native_load(bb_image_base);
+    runtime_havok_contact_native_load(bb_image_base);
+    runtime_havok_generic_native_load(bb_image_base);
     runtime_skel_native_load(bb_image_base);
     runtime_zlib_native_load(bb_image_base);
     runtime_engine_native_load(bb_image_base);
+    runtime_lua_native_load(bb_image_base);
     if (!cpu_only) {
         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;

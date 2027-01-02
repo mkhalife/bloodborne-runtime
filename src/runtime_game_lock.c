@@ -24,7 +24,7 @@ enum {
 #define WAITER (1ull << 40)
 
 static pthread_once_t spins_once = PTHREAD_ONCE_INIT;
-static int lock_spins = 128;
+static int lock_spins = 64;
 static void init_lock_spins(void) {
     const char *value = getenv("BB_GAME_LOCK_SPINS");
     if (!value || !*value) return;
@@ -48,15 +48,31 @@ static uint64_t self_id(void) {
 static ABI int32_t game_lock(uint64_t mutex) {
     uint64_t *word = (uint64_t *)(uintptr_t)(mutex + 0x18);
     const uint64_t self = self_id();
+    /* Optimistic uncontended fast path: single casal(0 -> self) on entry. */
+    uint64_t w = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n(word, &w, self, 0,
+                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1)) {
+        return 0;
+    }
     for (int spin = 0;; ++spin) {
-        uint64_t w = __atomic_load_n(word, __ATOMIC_ACQUIRE);
         const uint64_t owner = w & OWNER;
         if (!owner || owner == self) {
-            if (__atomic_compare_exchange_n(word, &w, (w & ~OWNER) | self, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            if (__atomic_compare_exchange_n(word, &w, (w & ~OWNER) | self, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
                 return 0;
-        } else if (spin < lock_spins) {
+            continue;
+        }
+        if (spin < lock_spins) {
+#if defined(__APPLE__) && defined(__aarch64__)
+            __asm__ volatile("isb" ::: "memory");
+#else
             __builtin_arm_yield();
-        } else if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+#endif
+            w = __atomic_load_n(word, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             /* Woken by unlock, which hands the mutex over (owner all ones). */
             if (runtime_sema_wait_host((uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10), 1, NULL))
                 fprintf(stderr, "Game lock: semaphore wait failed\n");

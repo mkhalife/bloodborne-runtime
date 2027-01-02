@@ -384,7 +384,9 @@ bool HookPacerMode() {
 
 namespace {
 void CpuRelax() {
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
+    __asm__ volatile("isb" ::: "memory");
+#elif defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__)
     __asm__ volatile("pause" ::: "memory");
@@ -428,7 +430,11 @@ void PS4_SYSV_ABI PacerWait(u64 pacer, float remaining_sec, float target_sec) {
     const int64_t start_us = *reinterpret_cast<const int64_t*>(pacer + 0x20);
     const int64_t wait_us = ComputePacerWaitUs(wall_us, start_us, remaining_sec, target_sec);
     static const int64_t spin_ns = [] {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        constexpr int64_t kDefaultSpinUs = 200;
+#else
         constexpr int64_t kDefaultSpinUs = 500;
+#endif
         const char* env = std::getenv("BB_PACER_SPIN_US");
         const int64_t us = (!env || !*env) ? kDefaultSpinUs
                                            : std::clamp<int64_t>(std::strtoll(env, nullptr, 10), 0, 5000);

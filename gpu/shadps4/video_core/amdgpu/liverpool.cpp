@@ -9,6 +9,9 @@
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <array>
 #include <optional>
 #include <utility>
@@ -163,7 +166,19 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 return 200ll;
             }());
-            const bool work = submit_cv.wait_for(lk, idle_wait, [this] {
+            static const auto busy_idle_wait = std::chrono::microseconds([] {
+                if (const char* env = std::getenv("BB_HONEST_BUSY_IDLE_US")) {
+                    const long long us = std::strtoll(env, nullptr, 10);
+                    return us > 0 ? us : 0ll;
+                }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+                return 800ll;
+#else
+                return 200ll;
+#endif
+            }());
+            const auto wait_for_us = rasterizer->IsGpuBusy() ? busy_idle_wait : idle_wait;
+            const bool work = submit_cv.wait_for(lk, wait_for_us, [this] {
                 return num_commands || num_submits || submit_done ||
                        (!frame_ends.empty() && frame_ends.front().first <= decoded_total);
             });
@@ -265,6 +280,9 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
+                if (VideoCore::UnifiedGuestMemory()) {
+                    VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+                }
                 BbTimeline::Note(BbTimeline::DecodeEnd, curr_qid, decoded_total + 1);
 
                 bool frame_end = false;
@@ -742,6 +760,9 @@ void RunGpuClockCopy(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const u64 value = GetGpuClock64();
     if (!rasterizer.WriteDataOnGpu(target, &value, sizeof(value))) {
         std::memcpy(reinterpret_cast<void*>(target), &value, sizeof(value));
+        if (VideoCore::UnifiedGuestMemory()) {
+            VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+        }
     }
 }
 
@@ -2476,6 +2497,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         YIELD_GFX();
                     }
                     mem_semaphore->Decrement();
+                    if (VideoCore::UnifiedGuestMemory()) {
+                        VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+                    }
                 }
                 break;
             }
@@ -2490,6 +2514,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
                 while (!rewind->Valid()) {
                     YIELD_GFX();
+                }
+                if (VideoCore::UnifiedGuestMemory()) {
+                    VideoCore::BufferCache::BumpUnifiedStreamEpoch();
                 }
                 break;
             }
@@ -2510,6 +2537,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         ++g_dcb_stats.wait_outcome[0];
                     }
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                    if (VideoCore::UnifiedGuestMemory()) {
+                        VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+                    }
                     break;
                 }
                 // bbport: a fence handed to the draw recording thread counts as written: that
@@ -2521,6 +2551,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                wait_reg_mem->TestValue(value)) {
                     if (dcb_stats) {
                         ++g_dcb_stats.wait_outcome[1];
+                    }
+                    if (VideoCore::UnifiedGuestMemory()) {
+                        VideoCore::BufferCache::BumpUnifiedStreamEpoch();
                     }
                     break;
                 }
@@ -2539,6 +2572,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->Flush();
                     }
                     YIELD_GFX();
+                }
+                if (VideoCore::UnifiedGuestMemory()) {
+                    VideoCore::BufferCache::BumpUnifiedStreamEpoch();
                 }
                 if (dcb_stats) {
                     ++g_dcb_stats.wait_outcome[met ? 2 : 3];
@@ -2833,6 +2869,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             while (!rewind->Valid()) {
                 YIELD_ASC(vqid);
             }
+            if (VideoCore::UnifiedGuestMemory()) {
+                VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+            }
             break;
         }
         case PM4ItOpcode::SetShReg: {
@@ -2961,6 +3000,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     YIELD_ASC(vqid);
                 }
                 mem_semaphore->Decrement();
+                if (VideoCore::UnifiedGuestMemory()) {
+                    VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+                }
             }
             break;
         }
@@ -2974,6 +3016,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     rasterizer->Flush();
                 }
                 YIELD_ASC(vqid);
+            }
+            if (VideoCore::UnifiedGuestMemory()) {
+                VideoCore::BufferCache::BumpUnifiedStreamEpoch();
             }
             break;
         }
@@ -3004,13 +3049,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const u32 pipe_id = queue.pipe_id;
                 const bool writes = release.data_sel.Value() != DataSelect::None;
                 rasterizer->SignalAfterGpu(
-                    [release, pipe_id] {
+                    [release, pipe_id, writes] {
                         release.SignalFence(
                             [pipe_id] {
                                 Platform::IrqC::Instance()->Signal(
                                     static_cast<Platform::InterruptId>(pipe_id));
                             },
                             [](VAddr, u16, u16) {});
+                        if (writes && VideoCore::UnifiedGuestMemory()) {
+                            VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+                        }
                     },
                     writes ? release.Address<VAddr>() : 0, release.DataQWord());
                 break;
@@ -3039,6 +3087,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 [this](VAddr dst, u16 gds_index, u16 num_dwords) {
                     rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
                 });
+            if (VideoCore::UnifiedGuestMemory() &&
+                release_mem->data_sel.Value() != DataSelect::None) {
+                VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+            }
             break;
         }
         case PM4ItOpcode::EventWrite: {

@@ -19,6 +19,13 @@
 // Provided by runtime/src/platform.{h,c}; always returns 0 on macOS.
 extern "C" int bb_app_is_backgrounded(void);
 
+namespace BbMetalResidency {
+void Flush();
+}
+namespace MetalFrame {
+void FlushResidency(id<MTLCommandBuffer> cmd = nil);
+}
+
 namespace BbTexLayer {
 
 namespace {
@@ -153,6 +160,8 @@ bool SubmitUpload(id<MTLCommandQueue> queue, std::shared_ptr<PendingUpload> payl
         }
         return false;
     }
+    BbMetalResidency::Flush();
+    MetalFrame::FlushResidency(cmd);
     [cmd commit];
     return true;
 }

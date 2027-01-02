@@ -203,6 +203,8 @@ public:
     /// Whether signals wait for work not submitted yet (the GPU command thread submits it when
     /// it runs out of work, or the guest could wait for them forever).
     bool HasUnsubmittedSignals();
+    /// Whether submitted GPU work is still in flight.
+    [[nodiscard]] bool IsGpuBusy() noexcept;
     /// Flushes queued GPU signals when the honest-label interval has elapsed or a flush is owed.
     void SubmitForSignalsNow();
     /// bbport BB_GUEST_IN_PLACE (draw recording thread): `data` written into the game's memory by the
@@ -314,9 +316,16 @@ private:
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;
+        bool native_ui_coords = false;
         bool operator==(const BeginSignature&) const = default;
     };
     BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline) const;
+    void InvalidateBeginMemo() noexcept {
+        begin_memo.valid = false;
+        direct_state_valid = false;
+        pending_direct_dirty = 0xffffffffu;
+        last_emitted_index.valid = false;
+    }
     struct BeginMemo {
         bool valid = false;
         u64 pass_epoch = ~0ull;

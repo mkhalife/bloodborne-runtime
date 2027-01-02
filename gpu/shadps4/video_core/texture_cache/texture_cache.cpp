@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,6 +40,7 @@ namespace VideoCore {
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
+static constexpr u64 kInvalidLruId = ~u64{0};
 
 namespace {
 void ClearEngineImmutable(Image& image) {
@@ -1492,11 +1499,14 @@ void TextureCache::RegisterImage(ImageId image_id) {
     }
     ++registry_generation;
     BumpImageStateEpoch();
-    total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
-    BbStats::live_image_bytes.fetch_add(Common::AlignUp(image.info.guest_size, 1024),
-                                        std::memory_order_relaxed);
+    const u64 aligned_size = Common::AlignUp(image.info.guest_size, 1024);
+    total_used_memory += aligned_size;
+    if (!image.engine_native) {
+        non_native_image_bytes += aligned_size;
+    }
+    BbStats::live_image_bytes.fetch_add(aligned_size, std::memory_order_relaxed);
     BbStats::live_images.fetch_add(1, std::memory_order_relaxed);
-    image.lru_id = lru_cache.Insert(image_id, gc_tick);
+    image.lru_id = image.engine_native ? kInvalidLruId : lru_cache.Insert(image_id, gc_tick);
     image.lru_touched_tick = gc_tick;
     ForEachPage(image.info.guest_address, image.info.guest_size,
                 [this, image_id](u64 page) { page_table[page].push_back(image_id); });
@@ -1517,10 +1527,17 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     }
     ++registry_generation;
     BumpImageStateEpoch();
-    lru_cache.Free(image.lru_id);
-    total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
-    BbStats::live_image_bytes.fetch_sub(Common::AlignUp(image.info.guest_size, 1024),
-                                        std::memory_order_relaxed);
+    if (!image.engine_native && image.lru_id != kInvalidLruId) {
+        lru_cache.Free(image.lru_id);
+        image.lru_id = kInvalidLruId;
+    }
+    const u64 aligned_size = Common::AlignUp(image.info.guest_size, 1024);
+    total_used_memory = total_used_memory > aligned_size ? total_used_memory - aligned_size : 0;
+    if (!image.engine_native) {
+        non_native_image_bytes =
+            non_native_image_bytes > aligned_size ? non_native_image_bytes - aligned_size : 0;
+    }
+    BbStats::live_image_bytes.fetch_sub(aligned_size, std::memory_order_relaxed);
     BbStats::live_images.fetch_sub(1, std::memory_order_relaxed);
     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
         const auto page_it = page_table.find(page);
@@ -1722,11 +1739,24 @@ void TextureCache::GarbageCollectImages() {
         }
         BbStats::coarse_second.store(u32(second), std::memory_order_relaxed);
         gc_tick_at_second[second % gc_tick_at_second.size()] = gc_tick;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        ios_avail_bytes = os_proc_available_memory();
+#endif
     }
     if (BbToggle::Disabled(BbToggle::TextureCollector)) {
         return;
     }
-    if (total_used_memory < trigger_gc_memory) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    const bool os_pressure_eligible = non_native_image_bytes > (256ULL << 20);
+    const bool os_trigger = os_pressure_eligible && ios_avail_bytes < (2560ULL << 20);
+    const bool os_pressure = os_pressure_eligible && ios_avail_bytes < (1536ULL << 20);
+    const bool os_critical = os_pressure_eligible && ios_avail_bytes < (768ULL << 20);
+#else
+    constexpr bool os_trigger = false;
+    constexpr bool os_pressure = false;
+    constexpr bool os_critical = false;
+#endif
+    if (total_used_memory < trigger_gc_memory && !os_trigger) {
         return;
     }
     static const u64 idle_seconds = [] {
@@ -1757,8 +1787,8 @@ void TextureCache::GarbageCollectImages() {
 
     // emergency: over the critical mark after evicting what was unused for a second.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
-        pressured = total_used_memory >= pressure_gc_memory;
-        aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
+        pressured = total_used_memory >= pressure_gc_memory || os_pressure;
+        aggresive = allow_aggressive && (total_used_memory >= critical_gc_memory || os_critical);
         const u64 ticks_to_destroy = std::min<u64>(aggresive ? 160 : pressured ? 80 : 16, gc_tick);
         below_tick = gc_tick - ticks_to_destroy;
         if (!pressured && !aggresive) {
@@ -1771,13 +1801,15 @@ void TextureCache::GarbageCollectImages() {
         visited = 0;
     };
     const auto clean_up = [&](ImageId image_id) {
-        if (num_deletions == 0 || ++visited > 256) {
+        if (num_deletions == 0) {
             return true;
         }
         auto& image = slot_images[image_id];
         if (image.engine_native) {
-            lru_cache.Touch(image.lru_id, gc_tick);
             return false;
+        }
+        if (++visited > 256) {
+            return true;
         }
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
@@ -1831,12 +1863,12 @@ void TextureCache::GarbageCollectImages() {
     configure(false);
     lru_cache.ForEachItemBelow(below_tick, clean_up);
 
-    if (total_used_memory >= critical_gc_memory) {
+    if (total_used_memory >= critical_gc_memory || os_critical) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
         lru_cache.ForEachItemBelow(below_tick, clean_up);
     }
-    if (total_used_memory >= critical_gc_memory) {
+    if (total_used_memory >= critical_gc_memory || os_critical) {
         // Still over it: what was used a moment ago goes too (out of memory otherwise).
         configure(true, true);
         lru_cache.ForEachItemBelow(below_tick, clean_up);
@@ -1990,6 +2022,7 @@ void TextureCache::DrainEngineReleasedImages() {
     batch.reserve(pop_limit);
     BbTexLayer::DrainPendingReleases(batch, pop_limit);
     const u64 seen_tick = device.CurrentTick();
+    BbTexLayer::SetCurrentGpuTick(seen_tick);
     for (const auto& rel : batch) {
         if (rel.gpu_addr == 0 || rel.size == 0) {
             continue;
@@ -1998,6 +2031,7 @@ void TextureCache::DrainEngineReleasedImages() {
             .gpu_addr = rel.gpu_addr,
             .gen = rel.gen,
             .seen_tick = seen_tick,
+            .enqueue_tick = rel.enqueue_tick,
             .size = rel.size,
             .immutable = rel.immutable,
         };
@@ -2045,7 +2079,33 @@ void TextureCache::DrainEngineReleasedImages() {
                 if (image.engine_native) {
                     return;
                 }
-                if (rel.gen == 0 || image.engine_tex_gen != rel.gen) {
+                if (rel.gen == 0) {
+                    // Pure RTV/DSV release (no SRV was created): never FreeImage here (avoids ABA
+                    // free of a reused RTV at the same address). Only untrack when the image is
+                    // strictly older than enqueue_tick and no longer in flight; GC handles freeing.
+                    if (rel.enqueue_tick == 0 || image.engine_tex_gen != 0 ||
+                        image.info.guest_address != rel.gpu_addr ||
+                        image.info.guest_size != rel.size) {
+                        return;
+                    }
+                    const auto cur =
+                        BbTexLayer::LookupCovering(image.info.guest_address, image.info.guest_size);
+                    if (cur.found || image.tick_accessed_last >= rel.enqueue_tick ||
+                        image.gpu_write_tick >= rel.enqueue_tick) {
+                        return;
+                    }
+                    const bool in_flight = image.tick_accessed_last > completed ||
+                                           image.gpu_write_tick > completed ||
+                                           image.binding.is_target != 0 ||
+                                           image.binding.is_bound != 0;
+                    if (in_flight) {
+                        still_in_flight = true;
+                        return;
+                    }
+                    UntrackImage(id);
+                    return;
+                }
+                if (image.engine_tex_gen != rel.gen) {
                     return;
                 }
                 const auto cur =
@@ -2123,7 +2183,9 @@ void TextureCache::TouchImage(const Image& image) {
         return;
     }
     image.lru_touched_tick = gc_tick;
-    lru_cache.Touch(image.lru_id, gc_tick);
+    if (!image.engine_native && image.lru_id != kInvalidLruId) {
+        lru_cache.Touch(image.lru_id, gc_tick);
+    }
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {

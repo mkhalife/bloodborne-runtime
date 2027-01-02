@@ -119,6 +119,10 @@ void bbcpu_set_native_rc(uint64_t guest, BbNativeRc fn) {
 void bbcpu_note_native_call(void) {
     ++note_native_calls;
 }
+void bbcpu_note_native_call_cpu(BbCpu *cpu) {
+    (void)cpu;
+    ++note_native_calls;
+}
 
 void bbcpu_recomp_exclude(uint64_t guest, size_t size) {
     for (int i = 0; i < reg_count; ++i) {

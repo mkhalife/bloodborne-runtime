@@ -18,6 +18,9 @@
 namespace BbMetalResidency {
 void Flush();
 }
+namespace MetalFrame {
+void FlushResidency(id<MTLCommandBuffer> cmd = nil);
+}
 
 namespace Metal {
 
@@ -134,6 +137,24 @@ Device::Device(void* mtl_device, void* mtl_queue) : impl{std::make_unique<Impl>(
 Device::~Device() {
     Finish();
     counters->stop_watchdog.store(true, std::memory_order_release);
+    std::scoped_lock commit_lock{residency_commit_mutex};
+    std::scoped_lock lock{residency_mutex};
+    for (const auto& [ptr, is_add] : pending_residency_ops) {
+        (void)is_add;
+        id released = (__bridge_transfer id)ptr;
+        (void)released;
+    }
+    pending_residency_ops.clear();
+    for (void* ptr : retired_residency_buffers) {
+        id released = (__bridge_transfer id)ptr;
+        (void)released;
+    }
+    retired_residency_buffers.clear();
+    for (void* ptr : pending_gpu_retired) {
+        id released = (__bridge_transfer id)ptr;
+        (void)released;
+    }
+    pending_gpu_retired.clear();
 }
 
 u64 Device::AllocatedSize() const {
@@ -170,6 +191,22 @@ void Device::Finish() {
 void Device::CommitUntracked(void* command_buffer) {
     TrackGpuTime(command_buffer);
     BbMetalResidency::Flush();
+    FlushResidency();
+    MetalFrame::FlushResidency((__bridge id<MTLCommandBuffer>)command_buffer);
+    std::vector<void*> gpu_retired;
+    {
+        std::scoped_lock lock{residency_mutex};
+        gpu_retired.swap(pending_gpu_retired);
+    }
+    if (!gpu_retired.empty()) {
+        id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+            for (void* p : gpu_retired) {
+                id released = (__bridge_transfer id)p;
+                (void)released;
+            }
+        }];
+    }
     [(__bridge id<MTLCommandBuffer>)command_buffer commit];
 }
 
@@ -205,22 +242,64 @@ void Device::TrackGpuTime(void* command_buffer) {
 }
 
 void Device::MakeResident(void* buffer) {
-    std::scoped_lock lock{residency_mutex};
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)buffer;
-    [impl->residency addAllocation:b];
-    [impl->residency commit];
+    if (!b) {
+        return;
+    }
+    std::scoped_lock lock{residency_mutex};
+    pending_residency_ops.emplace_back((__bridge_retained void*)b, true);
+    residency_dirty.store(true, std::memory_order_release);
     if (resident.emplace(buffer, b.length).second) {
         resident_bytes += b.length;
     }
 }
 
 void Device::Evict(void* buffer) {
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buffer;
+    if (!b) {
+        return;
+    }
     std::scoped_lock lock{residency_mutex};
-    [impl->residency removeAllocation:(__bridge id<MTLBuffer>)buffer];
-    [impl->residency commit];
+    pending_residency_ops.emplace_back((__bridge_retained void*)b, false);
+    retired_residency_buffers.push_back((__bridge_retained void*)b);
+    residency_dirty.store(true, std::memory_order_release);
     if (const auto it = resident.find(buffer); it != resident.end()) {
         resident_bytes -= it->second;
         resident.erase(it);
+    }
+}
+
+void Device::FlushResidency() {
+    if (!residency_dirty.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock commit_lock{residency_commit_mutex};
+    std::vector<std::pair<void*, bool>> ops;
+    std::vector<void*> retired;
+    {
+        std::scoped_lock lock{residency_mutex};
+        if (pending_residency_ops.empty()) {
+            residency_dirty.store(false, std::memory_order_release);
+            return;
+        }
+        ops.swap(pending_residency_ops);
+        retired.swap(retired_residency_buffers);
+        residency_dirty.store(false, std::memory_order_release);
+    }
+    @autoreleasepool {
+        for (const auto& [ptr, is_add] : ops) {
+            id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ptr;
+            if (is_add) {
+                [impl->residency addAllocation:b];
+            } else {
+                [impl->residency removeAllocation:b];
+            }
+        }
+        [impl->residency commit];
+    }
+    if (!retired.empty()) {
+        std::scoped_lock lock{residency_mutex};
+        pending_gpu_retired.insert(pending_gpu_retired.end(), retired.begin(), retired.end());
     }
 }
 
@@ -263,6 +342,21 @@ u64 Device::Commit(void* command_buffer) {
         shared->gpu_tick.notify_all();
     }];
     BbMetalResidency::Flush();
+    FlushResidency();
+    MetalFrame::FlushResidency(cmd);
+    std::vector<void*> gpu_retired;
+    {
+        std::scoped_lock lock{residency_mutex};
+        gpu_retired.swap(pending_gpu_retired);
+    }
+    if (!gpu_retired.empty()) {
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+            for (void* p : gpu_retired) {
+                id released = (__bridge_transfer id)p;
+                (void)released;
+            }
+        }];
+    }
     [cmd commit];
     return tick;
 }

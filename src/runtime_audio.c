@@ -14,7 +14,9 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifndef BB_AUDIO_TEST_MOCK
 #include <SDL3/SDL.h>
+#endif
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -55,9 +57,34 @@ static int initialized, sdl_ready=-1;
 static size_t buffers_out, ports_opened;
 static _Atomic int audio_bg_muted = 0;
 
-/* Silence/pause SDL audio output when backgrounded while keeping guest FMOD pacing intact. */
+/* Pause SDL audio output and block paced FMOD output threads when backgrounded (0% CPU). */
+static int audio_bg_throttle_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *env = getenv("BB_AUDIO_BG_MODE");
+        mode = (env && !strcmp(env, "throttle")) ? 1 : 0;
+    }
+    return mode;
+}
+
 void runtime_audio_set_background(int muted) {
     atomic_store_explicit(&audio_bg_muted, muted ? 1 : 0, memory_order_release);
+}
+
+static void pause_all_streams_for_bg(void) {
+    pthread_mutex_lock(&table_lock);
+    for (int i = 0; i < PORTS; ++i) {
+        if (!ports[i].used) continue;
+        pthread_mutex_lock(&ports[i].lock);
+        if (ports[i].used && !ports[i].bg_paused) {
+            if (ports[i].stream) {
+                SDL_PauseAudioStreamDevice(ports[i].stream);
+            }
+            ports[i].bg_paused = 1;
+        }
+        pthread_mutex_unlock(&ports[i].lock);
+    }
+    pthread_mutex_unlock(&table_lock);
 }
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
@@ -184,30 +211,63 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     if (data) {
         const int muted = atomic_load_explicit(&audio_bg_muted, memory_order_acquire);
         if (muted) {
-            if (p->stream && !p->bg_paused) {
-                SDL_PauseAudioStreamDevice(p->stream);
+            if (!p->bg_paused) {
+                if (p->stream) {
+                    SDL_PauseAudioStreamDevice(p->stream);
+                }
                 p->bg_paused = 1;
             }
-            if (pace) {
-                uint64_t now=now_ns();
-                if (!p->next_deadline_ns || now>p->next_deadline_ns+8*period) p->next_deadline_ns=now;
-                else sleep_until(p->next_deadline_ns);
-                p->next_deadline_ns+=period;
-            }
+            p->next_deadline_ns = 0;
+            p->adjust_ns = 0;
+            p->window_min = 0;
+            p->window_count = 0;
             ++buffers_out;
-            p->last_output_us=now_ns()/1000;
+            p->last_output_us = now_ns() / 1000;
             pthread_mutex_unlock(&p->lock);
+            if (pace) {
+                /* Pause all open ports (including BGM) and release every lock before waiting. */
+                pause_all_streams_for_bg();
+                if (audio_bg_throttle_mode()) {
+                    sleep_until(now_ns() + 100000000ULL);
+                } else {
+                    bb_app_wait_foreground();
+                }
+                pthread_mutex_lock(&table_lock);
+                Port *check = port_of(handle, &error);
+                if (!check) {
+                    pthread_mutex_unlock(&table_lock);
+                    return ERR_NOT_OPENED;
+                }
+                pthread_mutex_lock(&check->lock);
+                check->last_output_us = now_ns() / 1000;
+                pthread_mutex_unlock(&check->lock);
+                pthread_mutex_unlock(&table_lock);
+            }
             return (int32_t)samples;
         }
-        if (p->stream && p->bg_paused) {
-            SDL_ClearAudioStream(p->stream);
-            SDL_ResumeAudioStreamDevice(p->stream);
+        if (p->bg_paused) {
+            if (p->stream) {
+                static const unsigned char silence[2048 * 8 * 4];
+                SDL_ClearAudioStream(p->stream);
+                size_t prefill = 2 * bytes;
+                while (prefill > 0) {
+                    const size_t chunk = prefill < sizeof(silence) ? prefill : sizeof(silence);
+                    SDL_PutAudioStreamData(p->stream, silence, (int)chunk);
+                    prefill -= chunk;
+                }
+                SDL_ResumeAudioStreamDevice(p->stream);
+            }
             p->bg_paused = 0;
+            p->next_deadline_ns = 0;
+            p->adjust_ns = 0;
+            p->window_min = 0;
+            p->window_count = 0;
             p->stat_start_ns = 0;
             p->stat_last_ns = 0;
             p->stat_max_gap_ns = 0;
             p->stat_starved = 0;
             p->stat_buffers = 0;
+            p->stat_min_queued = 1 << 30;
         }
         /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
         unsigned char converted[2048*8*4];

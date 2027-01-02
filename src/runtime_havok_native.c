@@ -30,12 +30,19 @@
  *   0x24c7fe0 (0x047 B,   71 B): hk::PointerMap::find (Fibonacci linear-probe hash)
  *   0x0448e80 (0x162 B,  354 B): hk::Quaternion::setAxisAngle (exact minimax polynomial, NEON)
  *   0x06c49b0 (0x059 B,   89 B): hkaPose::resetToPose (bulk hkQsTransform copy + bone flags)
+ *   0x2a37760 (0x1be B,  446 B): hk1AxisSweep quantized-AABB pre-filter (calls axis_sweep_*_core)
+ *   0x043c300 (0x063 B,   99 B): hkVector4::setRotatedInverseDir (NEON leaf)
+ *   0x06c4aa0 (0x1ec B,  492 B): hkaPose::calculateBoneModelSpace (NEON leaf)
+ *   0x06c5570 (0x3a7 B,  935 B): hkaPose::accessBoneModelSpace (inlines 0x43c300 & 0x6c4aa0)
+ *   0x11c92e0 (0x31b B,  795 B): Havok narrowphase contact loop (NEON + optional listener vcall)
  *
- * All thirty are self-contained functions (zero game callbacks; TtMesh Mesh Deform inlines
- * its local frame-buffer allocation and triangle-frame builders, and sampleRotation reuses
- * quat_unpack40_core) dominated by tight SSE vector math across bb:GameMain and HavokWorker
- * threads. Replacing them with native NEON C removes recompiled flag/dispatch overhead and
- * registers both bbcpu_set_native and bbcpu_set_native_rc + bbcpu_recomp_exclude.
+ * All thirty-five are self-contained functions (zero game callbacks except optional listeners in
+ * 0x11c92e0; TtMesh Mesh Deform inlines its local frame-buffer allocation and triangle-frame
+ * builders, sampleRotation reuses quat_unpack40_core, axisSweepPrefilter calls axis_sweep_*_core
+ * directly, and accessBoneModelSpace inlines 0x43c300 and 0x6c4aa0) dominated by tight SSE vector
+ * math across bb:GameMain and HavokWorker threads. Replacing them with native NEON C removes
+ * recompiled flag/dispatch overhead and registers both bbcpu_set_native and bbcpu_set_native_rc +
+ * bbcpu_recomp_exclude.
  *
  * Floating-point semantics match bbcpu exactly:
  *   - vdpps(..., 0x7f): ((x*x + y*y) + (z*z + 0.0f)) broadcast to all 4 lanes.
@@ -185,6 +192,21 @@ enum {
     POSE_RESET_TO_POSE_OFFSET = 0x06c49b0u,
     POSE_RESET_TO_POSE_SIZE = 0x059u, /* 89 bytes */
 
+    AXIS_SWEEP_PREFILTER_OFFSET = 0x2a37760u,
+    AXIS_SWEEP_PREFILTER_SIZE = 0x1beu, /* 446 bytes */
+
+    VEC_ROT_INV_DIR_OFFSET = 0x043c300u,
+    VEC_ROT_INV_DIR_SIZE = 0x063u, /* 99 bytes */
+
+    POSE_CALC_MODEL_OFFSET = 0x06c4aa0u,
+    POSE_CALC_MODEL_SIZE = 0x1ecu, /* 492 bytes */
+
+    POSE_ACCESS_MODEL_OFFSET = 0x06c5570u,
+    POSE_ACCESS_MODEL_SIZE = 0x3a7u, /* 935 bytes */
+
+    NARROWPHASE_LOOP_OFFSET = 0x11c92e0u,
+    NARROWPHASE_LOOP_SIZE = 0x31bu, /* 795 bytes */
+
     /* Byte offsets inside BbCpu (bbcpu/src/cpu/cpu_internal.h). Kept local so src/ does not
      * require Zydis headers. */
     BBCPU_OFF_V0_F0 = 0x90u,
@@ -236,6 +258,11 @@ static const uint64_t AXIS_SWEEP_TWO_FNV1A = 0x88afab97af34421aull;
 static const uint64_t POINTER_MAP_FIND_FNV1A = 0xc7a57151f3d08329ull;
 static const uint64_t QUAT_SET_AXIS_ANGLE_FNV1A = 0x4c5e6a7cfa9a8d5dull;
 static const uint64_t POSE_RESET_TO_POSE_FNV1A = 0xef21abe431a9fd3cull;
+static const uint64_t AXIS_SWEEP_PREFILTER_FNV1A = 0xea46911691b79664ull;
+static const uint64_t VEC_ROT_INV_DIR_FNV1A = 0x8a263c23776aee9aull;
+static const uint64_t POSE_CALC_MODEL_FNV1A = 0x0641f0446c668f63ull;
+static const uint64_t POSE_ACCESS_MODEL_FNV1A = 0x3a4accd54f0ae44cull;
+static const uint64_t NARROWPHASE_LOOP_FNV1A = 0x08a845106c44907bull;
 
 static uint64_t g_image_base = 0;
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
@@ -3207,6 +3234,554 @@ static void native_pose_reset_to_pose_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+/* 0x2a37760: hk1AxisSweep quantized-AABB pre-filter.
+ * Linearly filters two 16-bit quantized AABB arrays against the intersection of box_a and box_b
+ * using signed vpmaxsw/vpminsw bounds and unsigned 16-bit borrow tests, then invokes the native
+ * axis_sweep_two_core / axis_sweep_self_core directly without a guest-ABI bounce.
+ * Unaligned 4-byte loads at +0x02 and +0x0a go through load_u32 (memcpy) to avoid ARM64 UB. */
+static uint64_t axis_sweep_prefilter_core(const uint8_t *list_a, const uint8_t *list_b,
+                                          const uint8_t *box_a, const uint8_t *box_b,
+                                          uint8_t *pairs_out, int32_t max_pairs) {
+    uint32_t overflow = 0u;
+    if (box_a == box_b) {
+        const int32_t count = load_i32(list_a);
+        return axis_sweep_self_core(list_a + 0x10u, count, pairs_out, max_pairs, &overflow);
+    }
+
+    int16_t a_s[8], b_s[8];
+    memcpy(a_s, box_a, sizeof(a_s));
+    memcpy(b_s, box_b, sizeof(b_s));
+
+    const uint16_t lo_x = (uint16_t)(a_s[0] > b_s[0] ? a_s[0] : b_s[0]);
+    const uint16_t lo_y = (uint16_t)(a_s[1] > b_s[1] ? a_s[1] : b_s[1]);
+    const uint16_t lo_z = (uint16_t)(a_s[2] > b_s[2] ? a_s[2] : b_s[2]);
+    const uint32_t lo_yz = (uint32_t)lo_y | ((uint32_t)lo_z << 16);
+
+    const uint16_t hi_x = (uint16_t)(a_s[4] < b_s[4] ? a_s[4] : b_s[4]);
+    const uint16_t hi_y = (uint16_t)(a_s[5] < b_s[5] ? a_s[5] : b_s[5]);
+    const uint16_t hi_z = (uint16_t)(a_s[6] < b_s[6] ? a_s[6] : b_s[6]);
+    const uint32_t hi_yz = (uint32_t)hi_y | ((uint32_t)hi_z << 16);
+
+    _Alignas(16) uint8_t stack_a[64u * 16u];
+    _Alignas(16) uint8_t stack_b[64u * 16u];
+    uint8_t *buf_a = stack_a;
+    uint8_t *buf_b = stack_b;
+    size_t cap_a = 64u, cap_b = 64u;
+    size_t count_a = 0u, count_b = 0u;
+
+    const uint16_t b0_min_x = load_u16(list_b + 0x10u);
+    if (b0_min_x == 0xffffu) return 0u;
+    const uint8_t *pa = list_a + 0x10u;
+    while (load_u16(pa + 0x08u) < b0_min_x && load_u16(pa + 0x00u) != 0xffffu) {
+        pa += 0x10u;
+    }
+    while (load_u16(pa + 0x00u) <= hi_x) {
+        const uint32_t m = (load_u32(pa + 0x0au) - lo_yz) | (hi_yz - load_u32(pa + 0x02u));
+        if ((m & 0x80008000u) == 0u) {
+            if (count_a + 2u >= cap_a) {
+                const size_t new_cap = cap_a * 2u;
+                uint8_t *nb = (uint8_t *)malloc(new_cap * 16u);
+                if (!nb) break;
+                memcpy(nb, buf_a, count_a * 16u);
+                if (buf_a != stack_a) free(buf_a);
+                buf_a = nb;
+                cap_a = new_cap;
+            }
+            memcpy(buf_a + count_a * 16u, pa, 16u);
+            ++count_a;
+        }
+        pa += 0x10u;
+    }
+    memset(buf_a + count_a * 16u, 0, 32u);
+    store_u16(buf_a + count_a * 16u + 0x00u, 0xffffu);
+    store_u16(buf_a + count_a * 16u + 0x08u, 0x0000u);
+    store_u16(buf_a + count_a * 16u + 0x10u, 0xffffu);
+
+    const uint8_t *pb = list_b + 0x10u;
+    while (load_u16(pb + 0x08u) < lo_x && load_u16(pb + 0x00u) != 0xffffu) {
+        pb += 0x10u;
+    }
+    while (load_u16(pb + 0x00u) <= hi_x) {
+        const uint32_t m = (load_u32(pb + 0x0au) - lo_yz) | (hi_yz - load_u32(pb + 0x02u));
+        if ((m & 0x80008000u) == 0u) {
+            if (count_b + 2u >= cap_b) {
+                const size_t new_cap = cap_b * 2u;
+                uint8_t *nb = (uint8_t *)malloc(new_cap * 16u);
+                if (!nb) break;
+                memcpy(nb, buf_b, count_b * 16u);
+                if (buf_b != stack_b) free(buf_b);
+                buf_b = nb;
+                cap_b = new_cap;
+            }
+            memcpy(buf_b + count_b * 16u, pb, 16u);
+            ++count_b;
+        }
+        pb += 0x10u;
+    }
+    memset(buf_b + count_b * 16u, 0, 32u);
+    store_u16(buf_b + count_b * 16u + 0x00u, 0xffffu);
+    store_u16(buf_b + count_b * 16u + 0x10u, 0xffffu);
+
+    uint64_t ret = 0u;
+    if (count_a > 0u && count_b > 0u) {
+        ret = axis_sweep_two_core(buf_a, (int32_t)count_a, buf_b, (int32_t)count_b,
+                                  pairs_out, max_pairs, &overflow);
+    }
+    if (buf_a != stack_a) free(buf_a);
+    if (buf_b != stack_b) free(buf_b);
+    return ret;
+}
+
+static ABI uint64_t native_axis_sweep_prefilter(const void *list_a, const void *list_b,
+                                                const void *box_a, const void *box_b,
+                                                void *pairs_out, int32_t max_pairs) {
+    return axis_sweep_prefilter_core((const uint8_t *)list_a, (const uint8_t *)list_b,
+                                     (const uint8_t *)box_a, (const uint8_t *)box_b,
+                                     (uint8_t *)pairs_out, max_pairs);
+}
+
+static void native_axis_sweep_prefilter_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = axis_sweep_prefilter_core((const uint8_t *)(uintptr_t)regs->r[7],
+                                           (const uint8_t *)(uintptr_t)regs->r[6],
+                                           (const uint8_t *)(uintptr_t)regs->r[2],
+                                           (const uint8_t *)(uintptr_t)regs->r[1],
+                                           (uint8_t *)(uintptr_t)regs->r[8],
+                                           (int32_t)regs->r[9]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+typedef float HkVec4 __attribute__((vector_size(16)));
+
+static inline HkVec4 hk_vec4_load(const uint8_t *p) {
+    HkVec4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void hk_vec4_store(uint8_t *p, HkVec4 v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline HkVec4 hk_vec4_dot3_bcast(HkVec4 a, HkVec4 b) {
+    const HkVec4 p = a * b;
+    const float sum = (p[0] + p[1]) + (p[2] + 0.0f);
+    return (HkVec4){sum, sum, sum, sum};
+}
+
+static inline HkVec4 hk_vec4_cross_yzxw(HkVec4 e1, HkVec4 e2) {
+    const HkVec4 e1_yzxw = __builtin_shufflevector(e1, e1, 1, 2, 0, 3);
+    const HkVec4 e2_yzxw = __builtin_shufflevector(e2, e2, 1, 2, 0, 3);
+    const HkVec4 a = (e1 * e2_yzxw) - (e1_yzxw * e2);
+    return __builtin_shufflevector(a, a, 1, 2, 0, 3);
+}
+
+/* 0x043c300: hkVector4::setRotatedInverseDir(out, q, v).
+ * Computes 2 * ((q.w^2 - 0.5) * v + dot3(q, v) * q + q.w * (v x q)). */
+static inline HkVec4 hk_rot_inv_dir_vec(HkVec4 q, HkVec4 v) {
+    const HkVec4 qw = __builtin_shufflevector(q, q, 3, 3, 3, 3);
+    const HkVec4 q2 = q * q;
+    const HkVec4 qw2 = __builtin_shufflevector(q2, q2, 3, 3, 3, 3);
+    const HkVec4 half = {0.5f, 0.5f, 0.5f, 0.5f};
+    HkVec4 t = (qw2 - half) * v;
+    const HkVec4 d = hk_vec4_dot3_bcast(q, v);
+    t = t + (d * q);
+    const HkVec4 c = hk_vec4_cross_yzxw(v, q);
+    t = t + (c * qw);
+    return t + t;
+}
+
+/* Rotate vector v by quaternion q: 2 * ((q.w^2 - 0.5) * v + dot3(q, v) * q + q.w * (q x v)). */
+static inline HkVec4 hk_rot_dir_vec(HkVec4 q, HkVec4 v) {
+    const HkVec4 qw = __builtin_shufflevector(q, q, 3, 3, 3, 3);
+    const HkVec4 q2 = q * q;
+    const HkVec4 qw2 = __builtin_shufflevector(q2, q2, 3, 3, 3, 3);
+    const HkVec4 half = {0.5f, 0.5f, 0.5f, 0.5f};
+    HkVec4 t = (qw2 - half) * v;
+    const HkVec4 d = hk_vec4_dot3_bcast(q, v);
+    t = t + (d * q);
+    const HkVec4 c = hk_vec4_cross_yzxw(q, v);
+    t = t + (c * qw);
+    return t + t;
+}
+
+/* Quaternion multiply p * c matching exact SSE op order in 0x6c4aa0 / 0x6c5570. */
+static inline HkVec4 hk_quat_mul_vec(HkVec4 p, HkVec4 c) {
+    const HkVec4 pw = __builtin_shufflevector(p, p, 3, 3, 3, 3);
+    const HkVec4 cw = __builtin_shufflevector(c, c, 3, 3, 3, 3);
+    const HkVec4 cross = hk_vec4_cross_yzxw(p, c);
+    const HkVec4 xyz = ((pw * c) + cross) + (cw * p);
+    const HkVec4 pc = p * c;
+    const HkVec4 pc_w = __builtin_shufflevector(pc, pc, 3, 3, 3, 3);
+    const HkVec4 d = hk_vec4_dot3_bcast(p, c);
+    const HkVec4 w = pc_w - d;
+    return (HkVec4){xyz[0], xyz[1], xyz[2], w[3]};
+}
+
+static ABI void native_vec_rot_inv_dir(void *out, const void *q, const void *v) {
+    hk_vec4_store((uint8_t *)out,
+                  hk_rot_inv_dir_vec(hk_vec4_load((const uint8_t *)q),
+                                     hk_vec4_load((const uint8_t *)v)));
+}
+
+static void native_vec_rot_inv_dir_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    hk_vec4_store((uint8_t *)(uintptr_t)regs->r[7],
+                  hk_rot_inv_dir_vec(hk_vec4_load((const uint8_t *)(uintptr_t)regs->r[6]),
+                                     hk_vec4_load((const uint8_t *)(uintptr_t)regs->r[2])));
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x06c4aa0: hkaPose::calculateBoneModelSpace. */
+static uint8_t *pose_calc_model_core(uint8_t *pose, int32_t bone_idx) {
+    uint32_t *bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+    uint32_t cur_flags = bone_flags[bone_idx];
+    if ((cur_flags & 2u) == 0u) {
+        return (uint8_t *)(uintptr_t)load_u64(pose + 0x18u) + (size_t)(int64_t)bone_idx * 48u;
+    }
+
+    int32_t cur = bone_idx;
+    for (;;) {
+        const uint8_t *skel = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+        const int16_t *parents = (const int16_t *)(uintptr_t)load_u64(skel + 0x18u);
+        const int32_t parent = parents[cur];
+        if (parent == -1) {
+            const uint8_t *local_pose = (const uint8_t *)(uintptr_t)load_u64(pose + 0x08u);
+            uint8_t *model_pose = (uint8_t *)(uintptr_t)load_u64(pose + 0x18u);
+            const size_t off = (size_t)(int64_t)cur * 48u;
+            memcpy(model_pose + off, local_pose + off, 48u);
+            bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+            bone_flags[cur] &= ~2u;
+            break;
+        }
+        bone_flags[cur] = cur_flags | 8u;
+        cur = parent;
+        bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+        cur_flags = bone_flags[cur];
+        if ((cur_flags & 2u) == 0u) {
+            break;
+        }
+    }
+
+    if (cur < bone_idx) {
+        for (int32_t d = cur; d < bone_idx; ++d) {
+            const int32_t child = d + 1;
+            bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+            if ((bone_flags[child] & 8u) == 0u) continue;
+
+            const uint8_t *skel = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+            const uint8_t *local_pose = (const uint8_t *)(uintptr_t)load_u64(pose + 0x08u);
+            const int16_t *parents = (const int16_t *)(uintptr_t)load_u64(skel + 0x18u);
+            uint8_t *model_pose = (uint8_t *)(uintptr_t)load_u64(pose + 0x18u);
+            const int32_t parent = parents[child];
+            const uint8_t *pm = model_pose + (size_t)(int64_t)parent * 48u;
+            const uint8_t *cl = local_pose + (size_t)(int64_t)child * 48u;
+            uint8_t *cm = model_pose + (size_t)(int64_t)child * 48u;
+
+            const HkVec4 pm_p = hk_vec4_load(pm + 0x00u);
+            const HkVec4 pm_q = hk_vec4_load(pm + 0x10u);
+            const HkVec4 pm_s = hk_vec4_load(pm + 0x20u);
+            const HkVec4 cl_p = hk_vec4_load(cl + 0x00u);
+            const HkVec4 cl_q = hk_vec4_load(cl + 0x10u);
+            const HkVec4 cl_s = hk_vec4_load(cl + 0x20u);
+
+            hk_vec4_store(cm + 0x00u, pm_p + hk_rot_dir_vec(pm_q, cl_p));
+            hk_vec4_store(cm + 0x10u, hk_quat_mul_vec(pm_q, cl_q));
+            hk_vec4_store(cm + 0x20u, pm_s * cl_s);
+
+            bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+            bone_flags[child] &= ~0xau;
+        }
+    }
+
+    return (uint8_t *)(uintptr_t)load_u64(pose + 0x18u) + (size_t)(int64_t)bone_idx * 48u;
+}
+
+static ABI void *native_pose_calc_model(void *pose, int32_t bone_idx) {
+    return pose_calc_model_core((uint8_t *)pose, bone_idx);
+}
+
+static void native_pose_calc_model_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uintptr_t)pose_calc_model_core((uint8_t *)(uintptr_t)regs->r[7],
+                                                 (int32_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x06c5570: hkaPose::accessBoneModelSpace(pose, bone_idx, mode).
+ * Inlines both 0x043c300 (hk_rot_inv_dir_vec) and 0x06c4aa0 (pose_calc_model_core). */
+static uint8_t *pose_access_model_core(uint8_t *pose, int32_t bone_idx, int32_t mode) {
+    const uint8_t *skel = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+    const int32_t num_bones = load_i32(skel + 0x30u);
+
+    if (mode != 0) {
+        uint32_t *bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+        bone_flags[bone_idx] |= 4u;
+        if (bone_idx + 1 < num_bones) {
+            for (int32_t i = bone_idx + 1; i < num_bones; ++i) {
+                const uint8_t *sk = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+                const int16_t *parents = (const int16_t *)(uintptr_t)load_u64(sk + 0x18u);
+                const int32_t parent = parents[i];
+                if (parent == -1) continue;
+
+                bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+                const uint32_t pflags = bone_flags[parent];
+                if ((pflags & 4u) == 0u) continue;
+
+                uint32_t cflags = bone_flags[i];
+                if ((cflags & 1u) != 0u) {
+                    const uint8_t *pm = ((pflags & 2u) != 0u)
+                        ? pose_calc_model_core(pose, parent)
+                        : ((const uint8_t *)(uintptr_t)load_u64(pose + 0x18u) +
+                           (size_t)(int64_t)parent * 48u);
+                    const uint8_t *model_pose = (const uint8_t *)(uintptr_t)load_u64(pose + 0x18u);
+                    uint8_t *local_pose = (uint8_t *)(uintptr_t)load_u64(pose + 0x08u);
+                    const size_t coff = (size_t)(int64_t)i * 48u;
+
+                    const HkVec4 pm_p = hk_vec4_load(pm + 0x00u);
+                    const HkVec4 pm_q = hk_vec4_load(pm + 0x10u);
+                    const HkVec4 pm_s = hk_vec4_load(pm + 0x20u);
+
+                    const HkVec4 neg_all = {-0.0f, -0.0f, -0.0f, -0.0f};
+                    const HkVec4 inv_p_pos = (HkVec4)((uint32_t __attribute__((vector_size(16))))hk_rot_inv_dir_vec(pm_q, pm_p) ^
+                                                      (uint32_t __attribute__((vector_size(16))))neg_all);
+                    const uint32_t __attribute__((vector_size(16))) q_mask = {
+                        0x80000000u, 0x80000000u, 0x80000000u, 0x00000000u};
+                    const HkVec4 inv_q = (HkVec4)((uint32_t __attribute__((vector_size(16))))pm_q ^ q_mask);
+                    const HkVec4 inv_s = {sse_rcp_nr(pm_s[0]), sse_rcp_nr(pm_s[1]),
+                                          sse_rcp_nr(pm_s[2]), 0.0f};
+
+                    const HkVec4 cm_p = hk_vec4_load(model_pose + coff + 0x00u);
+                    const HkVec4 cm_q = hk_vec4_load(model_pose + coff + 0x10u);
+                    const HkVec4 cm_s = hk_vec4_load(model_pose + coff + 0x20u);
+
+                    hk_vec4_store(local_pose + coff + 0x00u, inv_p_pos + hk_rot_dir_vec(inv_q, cm_p));
+                    hk_vec4_store(local_pose + coff + 0x10u, hk_quat_mul_vec(inv_q, cm_q));
+                    hk_vec4_store(local_pose + coff + 0x20u, cm_s * inv_s);
+
+                    bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+                    bone_flags[i] &= ~1u;
+                    cflags = bone_flags[i];
+                }
+                bone_flags[i] = cflags | 4u;
+                pose[0x38u] = 0u;
+            }
+            bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+            for (int32_t i = bone_idx + 1; i < num_bones; ++i) {
+                const uint32_t f = bone_flags[i];
+                if ((f & 4u) != 0u) {
+                    bone_flags[i] = (f & ~6u) | 2u;
+                }
+            }
+        }
+    } else if (bone_idx + 1 < num_bones) {
+        for (int32_t i = bone_idx + 1; i < num_bones; ++i) {
+            const uint8_t *sk = (const uint8_t *)(uintptr_t)load_u64(pose + 0x00u);
+            const int16_t *parents = (const int16_t *)(uintptr_t)load_u64(sk + 0x18u);
+            if ((int32_t)parents[i] == bone_idx) {
+                uint32_t *bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+                if ((bone_flags[i] & 2u) != 0u) {
+                    pose_calc_model_core(pose, i);
+                    bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+                }
+                bone_flags[i] = 1u;
+                pose[0x39u] = 0u;
+            }
+        }
+    }
+
+    uint32_t *bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+    if ((bone_flags[bone_idx] & 2u) != 0u) {
+        pose_calc_model_core(pose, bone_idx);
+        bone_flags = (uint32_t *)(uintptr_t)load_u64(pose + 0x28u);
+    }
+    bone_flags[bone_idx] = 1u;
+    pose[0x39u] = 0u;
+    return (uint8_t *)(uintptr_t)load_u64(pose + 0x18u) + (size_t)(int64_t)bone_idx * 48u;
+}
+
+static ABI void *native_pose_access_model(void *pose, int32_t bone_idx, int32_t mode) {
+    return pose_access_model_core((uint8_t *)pose, bone_idx, mode);
+}
+
+static void native_pose_access_model_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uintptr_t)pose_access_model_core((uint8_t *)(uintptr_t)regs->r[7],
+                                                    (int32_t)regs->r[6],
+                                                    (int32_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* 0x11c92e0: Havok narrowphase contact loop with optional virtual listener callback.
+ * Matches exact SSE operation order (vdpps 0x7f, vrsqrtps with/without NR, NaN scrub,
+ * vminps, vblendvps, and unaligned +0x0c 3-float loads/stores). */
+static inline HkVec4 hk_load_xyz_zero_w(const uint8_t *p) {
+    return (HkVec4){load_f32(p + 0x00u), load_f32(p + 0x04u), load_f32(p + 0x08u), 0.0f};
+}
+
+static inline void hk_store_xyz(uint8_t *p, HkVec4 v) {
+    const float x = v[0], y = v[1], z = v[2];
+    memcpy(p + 0x00u, &x, 4u);
+    memcpy(p + 0x04u, &y, 4u);
+    memcpy(p + 0x08u, &z, 4u);
+}
+
+static inline HkVec4 hk_scrub_nan(HkVec4 v) {
+    return (HkVec4){isnan(v[0]) ? 0.0f : v[0], isnan(v[1]) ? 0.0f : v[1],
+                    isnan(v[2]) ? 0.0f : v[2], isnan(v[3]) ? 0.0f : v[3]};
+}
+
+static inline HkVec4 hk_vec4_vmin(HkVec4 a, HkVec4 b) {
+    return (HkVec4){(a[0] < b[0]) ? a[0] : b[0], (a[1] < b[1]) ? a[1] : b[1],
+                    (a[2] < b[2]) ? a[2] : b[2], (a[3] < b[3]) ? a[3] : b[3]};
+}
+
+static inline HkVec4 hk_vec4_bcast(float x) {
+    return (HkVec4){x, x, x, x};
+}
+
+static inline float hk_safe_rsqrt_nr(float d) {
+    if (d <= 0.0f) return 0.0f;
+    const float r = 1.0f / sqrtf(d);
+    return (0.5f * r) * (3.0f - (d * (r * r)));
+}
+
+static inline HkVec4 hk_clamp_len_nr(HkVec4 v, float max_len) {
+    const HkVec4 clean = hk_scrub_nan(v);
+    const float dot = hk_vec4_dot3_bcast(clean, clean)[0];
+    const float inv = hk_safe_rsqrt_nr(dot);
+    const float cur_len = inv * dot;
+    if (max_len < cur_len) {
+        return clean * hk_vec4_bcast(inv * max_len);
+    }
+    return clean;
+}
+
+static void narrowphase_loop_core(BbCpu *cpu, uint8_t *ctx, uint8_t *out_arr,
+                                  uint8_t *in_arr, int32_t count,
+                                  const uint8_t *params, const uint8_t *materials) {
+    if (count <= 0) return;
+
+    const HkVec4 p_40 = hk_vec4_load(params + 0x40u);
+    const HkVec4 p_d0 = hk_vec4_load(params + 0xd0u);
+    const HkVec4 p_f0 = hk_vec4_load(params + 0xf0u);
+
+    for (int32_t i = 0; i < count; ++i) {
+        const HkVec4 d0 = hk_vec4_load(out_arr + 0x00u);
+        const HkVec4 d1 = hk_load_xyz_zero_w(out_arr + 0x0cu);
+        const HkVec4 b0 = hk_vec4_load(in_arr + 0x00u);
+        const HkVec4 b1 = hk_load_xyz_zero_w(in_arr + 0x0cu);
+
+        const HkVec4 diff0 = d0 - b0;
+        HkVec4 diff1 = d1 - b1;
+        const size_t mat_off = (size_t)load_u16(in_arr + 0x1cu) << 6;
+        const uint8_t *mat = materials + mat_off;
+
+        const float dot0 = hk_vec4_dot3_bcast(diff0, diff0)[0];
+        const float inv0 = sse_safe_rsqrt(dot0);
+        const float len0 = inv0 * dot0;
+        const HkVec4 dir0 = diff0 * hk_vec4_bcast(inv0);
+
+        const HkVec4 scale24 = hk_vec4_bcast(load_f32(mat + 0x24u)) * p_40;
+        const HkVec4 vlen0 = hk_vec4_bcast(len0);
+        const HkVec4 clamped = hk_vec4_vmin(scale24, vlen0);
+        const HkVec4 scaled_dir0 = (vlen0 - clamped) * dir0;
+
+        const float thr20 = load_f32(mat + 0x20u);
+        HkVec4 r0 = (thr20 < len0) ? diff0 : scaled_dir0;
+
+        const float lim10 = load_f32(mat + 0x10u);
+        if (dot0 > (lim10 * lim10)) {
+            r0 = hk_clamp_len_nr(r0, lim10);
+        }
+
+        const float lim14 = load_f32(mat + 0x14u);
+        const float b_lim = hk_bits_f32((uint32_t)load_u16(in_arr + 0x1eu) << 16);
+        const float max_lim1 = (lim14 < b_lim) ? lim14 : b_lim;
+        const float dot1 = hk_vec4_dot3_bcast(diff1, diff1)[0];
+        if (dot1 > (max_lim1 * max_lim1)) {
+            diff1 = hk_clamp_len_nr(diff1, max_lim1);
+        }
+
+        const HkVec4 new_b0 = b0 + (p_f0 * r0);
+        const HkVec4 new_b1 = b1 + (p_f0 * diff1);
+        hk_vec4_store(in_arr + 0x00u, new_b0);
+        hk_store_xyz(in_arr + 0x0cu, new_b1);
+
+        _Alignas(16) uint8_t local_vec[16];
+        hk_vec4_store(local_vec, p_d0 * hk_vec4_bcast(load_f32(mat + 0x08u)));
+
+        if (ctx != NULL) {
+            const uint8_t *obj = (const uint8_t *)(uintptr_t)load_u64(ctx + 0x30u);
+            const uint32_t mat_mask = load_u32(mat + 0x04u);
+            if ((mat_mask & load_u32(obj + 0x440u)) != 0u) {
+                const int32_t num_listeners = load_i32(obj + 0x444u);
+                const uint8_t *entry = obj + 0x450u;
+                for (int32_t k = 0; k < num_listeners; ++k) {
+                    if ((mat_mask & load_u32(entry - 0x08u)) != 0u) {
+                        const uint64_t listener = load_u64(entry);
+                        const uint64_t vtable = load_u64((const uint8_t *)(uintptr_t)listener);
+                        const uint64_t fn = load_u64((const uint8_t *)(uintptr_t)(vtable + 0x60u));
+                        const uint32_t elem_id = load_u32(in_arr + 0x18u);
+                        const uint64_t args[4] = {
+                            listener,
+                            (uintptr_t)ctx,
+                            (uint64_t)elem_id,
+                            (uintptr_t)local_vec,
+                        };
+                        if (cpu != NULL) {
+                            bbcpu_call_abi_cpu(cpu, fn, 4, args);
+                        } else {
+                            bbcpu_call_abi(fn, 4, args);
+                        }
+                    }
+                    entry += 0x10u;
+                }
+            }
+        }
+
+        const HkVec4 lv = hk_vec4_load(local_vec);
+        const HkVec4 out0 = (r0 + new_b0) + lv;
+        const HkVec4 out1 = diff1 + new_b1;
+        const HkVec4 packed0 = {out0[0], out0[1], out0[2], out1[0]};
+        hk_vec4_store(out_arr + 0x00u, packed0);
+        const float out1_y = out1[1], out1_z = out1[2];
+        memcpy(out_arr + 0x10u, &out1_y, 4u);
+        memcpy(out_arr + 0x14u, &out1_z, 4u);
+
+        out_arr += 0x20u;
+        in_arr += 0x20u;
+    }
+}
+
+static ABI void native_narrowphase_loop(void *ctx, uint64_t unused_rsi, void *out_arr,
+                                        void *in_arr, int32_t count, const void *params,
+                                        const void *materials) {
+    (void)unused_rsi;
+    narrowphase_loop_core(NULL, (uint8_t *)ctx, (uint8_t *)out_arr, (uint8_t *)in_arr,
+                          count, (const uint8_t *)params, (const uint8_t *)materials);
+}
+
+static void native_narrowphase_loop_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    /* Read 7th stack argument BEFORE popping return address. */
+    const uint8_t *materials = (const uint8_t *)(uintptr_t)load_u64(
+        (const uint8_t *)(uintptr_t)(regs->r[4] + 8u));
+    narrowphase_loop_core(cpu,
+                          (uint8_t *)(uintptr_t)regs->r[7],
+                          (uint8_t *)(uintptr_t)regs->r[2],
+                          (uint8_t *)(uintptr_t)regs->r[1],
+                          (int32_t)regs->r[8],
+                          (const uint8_t *)(uintptr_t)regs->r[9],
+                          materials);
+    regs->rip = pop_ret_rc(regs);
+}
+
 typedef float ClothVec __attribute__((vector_size(16)));
 
 static inline ClothVec cloth_cross(ClothVec a, ClothVec b) {
@@ -3578,6 +4153,27 @@ void runtime_havok_native_load(uint64_t image_base) {
                                 POSE_RESET_TO_POSE_FNV1A, POSE_RESET_TO_POSE_FNV1A,
                                 (const void *)native_pose_reset_to_pose,
                                 native_pose_reset_to_pose_rc);
+    const int asp = install_one(image_base, AXIS_SWEEP_PREFILTER_OFFSET,
+                                AXIS_SWEEP_PREFILTER_SIZE,
+                                AXIS_SWEEP_PREFILTER_FNV1A, AXIS_SWEEP_PREFILTER_FNV1A,
+                                (const void *)native_axis_sweep_prefilter,
+                                native_axis_sweep_prefilter_rc);
+    const int vri = install_one(image_base, VEC_ROT_INV_DIR_OFFSET, VEC_ROT_INV_DIR_SIZE,
+                                VEC_ROT_INV_DIR_FNV1A, VEC_ROT_INV_DIR_FNV1A,
+                                (const void *)native_vec_rot_inv_dir,
+                                native_vec_rot_inv_dir_rc);
+    const int pcm = install_one(image_base, POSE_CALC_MODEL_OFFSET, POSE_CALC_MODEL_SIZE,
+                                POSE_CALC_MODEL_FNV1A, POSE_CALC_MODEL_FNV1A,
+                                (const void *)native_pose_calc_model,
+                                native_pose_calc_model_rc);
+    const int pam = install_one(image_base, POSE_ACCESS_MODEL_OFFSET, POSE_ACCESS_MODEL_SIZE,
+                                POSE_ACCESS_MODEL_FNV1A, POSE_ACCESS_MODEL_FNV1A,
+                                (const void *)native_pose_access_model,
+                                native_pose_access_model_rc);
+    const int npl = install_one(image_base, NARROWPHASE_LOOP_OFFSET, NARROWPHASE_LOOP_SIZE,
+                                NARROWPHASE_LOOP_FNV1A, NARROWPHASE_LOOP_FNV1A,
+                                (const void *)native_narrowphase_loop,
+                                native_narrowphase_loop_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -3608,20 +4204,28 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!pmf) printf("Havok native: unexpected pointerMapFind (0x24c7fe0), left to the game\n");
     if (!qaa) printf("Havok native: unexpected quatSetAxisAngle (0x448e80), left to the game\n");
     if (!rtp) printf("Havok native: unexpected poseResetToPose (0x6c49b0), left to the game\n");
+    if (!asp) printf("Havok native: unexpected axisSweepPrefilter (0x2a37760), left to the game\n");
+    if (!vri) printf("Havok native: unexpected vecRotInvDir (0x43c300), left to the game\n");
+    if (!pcm) printf("Havok native: unexpected poseCalcModel (0x6c4aa0), left to the game\n");
+    if (!pam) printf("Havok native: unexpected poseAccessModel (0x6c5570), left to the game\n");
+    if (!npl) printf("Havok native: unexpected narrowphaseLoop (0x11c92e0), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
                       rq + m3 + m4 + oc + ic + ti + ssl + mc + sm +
-                      am + amm + ass + ast + pmf + qaa + rtp + cap + pose + intern;
+                      am + amm + ass + ast + pmf + qaa + rtp + asp + vri + pcm + pam + npl +
+                      cap + pose + intern;
     if (total > 0) {
-        printf("Havok native: %d of 33 kernels enabled "
+        printf("Havok native: %d of 38 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
                "rotFromQuat=%d, mat3Mul=%d, mat4SetX=%d, outConv=%d, inConv=%d, triImp=%d, "
                "stretchLinks=%d, memClear16=%d, strMapGet=%d, aabbMid=%d, aabbMinMax=%d, "
-               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d, capsule=%d, partition=%d, intern=%d)\n",
+               "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d, "
+               "sapFilter=%d, rotInvDir=%d, poseCalc=%d, poseAccess=%d, narrow=%d, "
+               "capsule=%d, partition=%d, intern=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
                rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa, rtp,
-               cap, pose, intern);
+               asp, vri, pcm, pam, npl, cap, pose, intern);
     }
 }
 
@@ -3691,6 +4295,16 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
          (const void *)native_quat_set_axis_angle, native_quat_set_axis_angle_rc},
         {POSE_RESET_TO_POSE_OFFSET, POSE_RESET_TO_POSE_SIZE,
          (const void *)native_pose_reset_to_pose, native_pose_reset_to_pose_rc},
+        {AXIS_SWEEP_PREFILTER_OFFSET, AXIS_SWEEP_PREFILTER_SIZE,
+         (const void *)native_axis_sweep_prefilter, native_axis_sweep_prefilter_rc},
+        {VEC_ROT_INV_DIR_OFFSET, VEC_ROT_INV_DIR_SIZE,
+         (const void *)native_vec_rot_inv_dir, native_vec_rot_inv_dir_rc},
+        {POSE_CALC_MODEL_OFFSET, POSE_CALC_MODEL_SIZE,
+         (const void *)native_pose_calc_model, native_pose_calc_model_rc},
+        {POSE_ACCESS_MODEL_OFFSET, POSE_ACCESS_MODEL_SIZE,
+         (const void *)native_pose_access_model, native_pose_access_model_rc},
+        {NARROWPHASE_LOOP_OFFSET, NARROWPHASE_LOOP_SIZE,
+         (const void *)native_narrowphase_loop, native_narrowphase_loop_rc},
         {0x746d20, 0x67b, (const void *)native_capsule, native_capsule_rc},
         {0x95d800, 0x56f, (const void *)native_partition_pose, native_partition_pose_rc},
         {0xa433a0, 0x193, (const void *)native_intern, native_intern_rc},

@@ -17,6 +17,9 @@
 namespace BbMetalResidency {
 void Flush();
 }
+namespace MetalFrame {
+void FlushResidency(id<MTLCommandBuffer> cmd = nil);
+}
 
 namespace BbMetalFx {
 
@@ -490,10 +493,12 @@ bool Scaler::Encode(const Frame& frame, std::string& error) {
             }];
             m.last = cmd;
             BbMetalResidency::Flush();
+            MetalFrame::FlushResidency(cmd);
             [cmd commit];
             return true;
         }
         BbMetalResidency::Flush();
+        MetalFrame::FlushResidency(cmd);
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted) {

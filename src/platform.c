@@ -356,6 +356,14 @@ void bb_shared_memory_zero(int fd, unsigned char *view, uint64_t offset, uint64_
      * never turns released/zeroed pages into dirty resident RAM. */
     struct fpunchhole hole={.fp_flags=0,.reserved=0,.fp_offset=(off_t)offset,.fp_length=(off_t)size};
     if (!fcntl(fd,F_PUNCHHOLE,&hole)) return;
+    {
+        static atomic_uint punch_fail_count = 0;
+        const unsigned n = atomic_fetch_add_explicit(&punch_fail_count, 1, memory_order_relaxed);
+        if (n < 4 || (n & 63u) == 0) {
+            fprintf(stderr, "Runtime: F_PUNCHHOLE failed (errno=%d, off=%llu, len=%llu, #%u); falling back to zero fill\n",
+                    errno, (unsigned long long)offset, (unsigned long long)size, n + 1);
+        }
+    }
     if (view) { memset(view+offset,0,size); return; }
     static const unsigned char zeros[65536];
     for (uint64_t done=0;done<size;) {

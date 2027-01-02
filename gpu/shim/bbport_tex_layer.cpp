@@ -464,7 +464,9 @@ void __attribute__((sysv_abi)) OnDevTexDestroy(u64 /*tag*/, const Core::GuestReg
     }
     auto* dev_tex = reinterpret_cast<u8*>(r->rdi);
     u64 gpu_addr = 0;
+    u32 byte_size = 0;
     std::memcpy(&gpu_addr, dev_tex + 0x20, sizeof(gpu_addr));
+    std::memcpy(&byte_size, dev_tex + 0x2c, sizeof(byte_size));
     const bool is_sentinel = (g_mode == Mode::Native && BbTexLayerCore::IsSentinelAddr(gpu_addr));
     if (is_sentinel) {
         // Zero dev_tex+0x20 so both ~DeviceTexture destructors skip alloc_b->vtable[0x70].
@@ -476,6 +478,10 @@ void __attribute__((sysv_abi)) OnDevTexDestroy(u64 /*tag*/, const Core::GuestReg
     if (is_sentinel && !removed) {
         // No SRV was ever created for this sentinel texture, so no GPU draw could sample it.
         ReleaseNativeTexture(gpu_addr);
+    } else if (record_release && !removed && !is_sentinel && gpu_addr != 0 && byte_size != 0) {
+        // Pure RTV/DSV texture with no SRV: enqueue gen == 0 raw address release so
+        // DrainEngineReleasedImages can safely untrack/free it once GPU work completes.
+        g_registry.EnqueueRawRelease(gpu_addr, byte_size);
     }
 }
 
@@ -648,6 +654,10 @@ std::size_t DrainPendingReleases(std::vector<BbTexLayerCore::PendingRelease>& ou
         return 0;
     }
     return g_registry.DrainPendingReleases(out, max_count);
+}
+
+void SetCurrentGpuTick(std::uint64_t tick) {
+    g_registry.SetCurrentGpuTick(tick);
 }
 
 void NoteImageRegistered(bool matched, bool immutable, u64 guest_bytes) {

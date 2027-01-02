@@ -371,6 +371,42 @@ if (BUILD_TESTING)
         target_link_libraries(havok-native-test PRIVATE m)
         list(APPEND BB_TESTS havok-native-test)
 
+        add_executable(havok-solver-native-test EXCLUDE_FROM_ALL
+            tests/test_havok_solver_native.cpp src/runtime_havok_solver_native.c)
+        target_compile_definitions(havok-solver-native-test PRIVATE
+            BB_HAVE_BBCPU BB_HAVOK_SOLVER_NATIVE_TEST_EXPORTS)
+        target_compile_options(havok-solver-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(havok-solver-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(havok-solver-native-test PRIVATE m)
+        list(APPEND BB_TESTS havok-solver-native-test)
+
+        add_executable(havok-contact-native-test EXCLUDE_FROM_ALL
+            tests/test_havok_contact_native.cpp src/runtime_havok_contact_native.c)
+        target_compile_definitions(havok-contact-native-test PRIVATE
+            BB_HAVE_BBCPU BB_HAVOK_NATIVE_TEST_EXPORTS)
+        target_compile_options(havok-contact-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(havok-contact-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(havok-contact-native-test PRIVATE m)
+        list(APPEND BB_TESTS havok-contact-native-test)
+
+        add_executable(havok-generic-native-test EXCLUDE_FROM_ALL
+            tests/test_havok_generic_native.cpp src/runtime_havok_generic_native.c)
+        target_compile_definitions(havok-generic-native-test PRIVATE
+            BB_HAVE_BBCPU BB_HAVOK_GENERIC_NATIVE_TEST_EXPORTS)
+        target_compile_options(havok-generic-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(havok-generic-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(havok-generic-native-test PRIVATE m)
+        list(APPEND BB_TESTS havok-generic-native-test)
+
         add_executable(fmod-native-test EXCLUDE_FROM_ALL
             tests/test_fmod_native.cpp src/runtime_fmod_native.c)
         target_compile_definitions(fmod-native-test PRIVATE
@@ -413,7 +449,35 @@ if (BUILD_TESTING)
             -std=c11 -O2 ${BB_WARNINGS})
         target_include_directories(crc64-native-test PRIVATE src bbcpu/src)
         list(APPEND BB_TESTS crc64-native-test)
+
+        add_executable(lua-native-test EXCLUDE_FROM_ALL
+            tests/test_lua_native.cpp src/runtime_lua_native.c)
+        target_compile_definitions(lua-native-test PRIVATE BB_HAVE_BBCPU)
+        target_compile_options(lua-native-test PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-std=c11;-Wno-gnu-label-as-value>
+            $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+            ${BB_WARNINGS})
+        target_include_directories(lua-native-test PRIVATE src bbcpu/src)
+        target_link_libraries(lua-native-test PRIVATE m)
+        list(APPEND BB_TESTS lua-native-test)
     endif()
+    add_executable(sema-single-waiter-test EXCLUDE_FROM_ALL
+        tests/test_sema_single_waiter.c src/runtime_sema.c)
+    target_compile_options(sema-single-waiter-test PRIVATE -std=c11 -O2 -pthread ${BB_WARNINGS})
+    target_include_directories(sema-single-waiter-test PRIVATE src)
+    list(APPEND BB_TESTS sema-single-waiter-test)
+
+    add_executable(pool-eviction-policy-test EXCLUDE_FROM_ALL
+        tests/test_pool_eviction_policy.cpp)
+    target_compile_options(pool-eviction-policy-test PRIVATE -std=c++20 -O2 ${BB_WARNINGS})
+    target_include_directories(pool-eviction-policy-test PRIVATE gpu/shadps4)
+    list(APPEND BB_TESTS pool-eviction-policy-test)
+
+    add_executable(audio-bg-pause-test EXCLUDE_FROM_ALL
+        tests/test_audio_bg_pause.c)
+    target_compile_options(audio-bg-pause-test PRIVATE -std=c11 -O2 -pthread -Wno-unused-function)
+    target_include_directories(audio-bg-pause-test PRIVATE src)
+    list(APPEND BB_TESTS audio-bg-pause-test)
     if (APPLE AND BB_ARCH STREQUAL "arm64")
         add_executable(native-rc-test EXCLUDE_FROM_ALL tests/test_native_rc.c)
         target_compile_options(native-rc-test PRIVATE -std=gnu11 ${BB_WARNINGS})

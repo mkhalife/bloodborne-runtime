@@ -392,6 +392,11 @@ bool Rasterizer::HasUnsubmittedSignals() {
     return !gpu_signals.empty() && gpu_signals.back().tick >= device.CurrentTick();
 }
 
+bool Rasterizer::IsGpuBusy() noexcept {
+    const u64 tick = device.CurrentTick();
+    return tick > 0 && !device.IsComplete(tick - 1);
+}
+
 bool Rasterizer::WriteGuestMemory(VAddr address, const void* data, u32 size) {
     if (!VideoCore::GuestInPlace() || size == 0 || (address | size) % 4 != 0) {
         return false;
@@ -566,7 +571,12 @@ void Rasterizer::SubmitForSignalsNow() {
     PublishSignals(); // the end of a guest submission
     static const auto interval = std::chrono::microseconds([] {
         const char* env = std::getenv("BB_HONEST_FLUSH_US");
-        const long long us = env ? std::strtoll(env, nullptr, 10) : 2000ll;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        constexpr long long kDefaultFlushUs = 4000ll;
+#else
+        constexpr long long kDefaultFlushUs = 2000ll;
+#endif
+        const long long us = env ? std::strtoll(env, nullptr, 10) : kDefaultFlushUs;
         return us > 0 ? us : 0ll;
     }());
     if (!HasUnsubmittedSignals()) {
@@ -2077,6 +2087,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
+        InvalidateBeginMemo();
         return;
     }
     const auto& state = BeginRendering(pipeline);
@@ -2092,6 +2103,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (rect_triangles) {
         rect_vertices = ExpandRects(pipeline, is_indexed, index_offset);
         if (rect_vertices == 0) {
+            InvalidateBeginMemo();
             ResetBindings(false);
             return;
         }
@@ -2345,6 +2357,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
     if (!BindResources(pipeline)) {
+        if (recorder.InPass()) {
+            recorder.EndPass();
+        }
+        InvalidateBeginMemo();
         return;
     }
     const auto& state = BeginRendering(pipeline);
@@ -2495,6 +2511,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         hle = ExecuteShaderHLE(cs, Regs(), cs_program, *this);
     }
     if (hle) {
+        if (recorder.InPass()) {
+            recorder.EndPass();
+        }
+        InvalidateBeginMemo();
         texture_cache.BumpImageStateEpoch();
         return;
     }
@@ -2507,6 +2527,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool bound = BindResources(pipeline);
     buffer_cache.force_writes_in_place = false;
     if (!bound) {
+        if (recorder.InPass()) {
+            recorder.EndPass();
+        }
+        InvalidateBeginMemo();
         return;
     }
 
@@ -2574,6 +2598,10 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const u32 offset = 0;
 
     if (!BindResources(pipeline)) {
+        if (recorder.InPass()) {
+            recorder.EndPass();
+        }
+        InvalidateBeginMemo();
         return;
     }
 
@@ -3742,6 +3770,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
             const VAddr address = desc.GetSharp(info).base_address;
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                 // Assume all slices were updates
+                InvalidateBeginMemo();
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
                 return true;
             }
@@ -3939,7 +3968,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     BB_SECTION(BindBuffers);
     static const bool g_unified_cb_memo = [] {
         const char* env = std::getenv("BB_UNIFIED_CB_MEMO");
-        return env && env[0] == '1';
+        if (env && *env) {
+            return env[0] != '0';
+        }
+        return VideoCore::UnifiedGuestMemory();
     }();
     const u64 alignment = device.GetCapabilities().storage_min_alignment;
     const Shader::StageSharpCache* sharp_cache =
@@ -4344,7 +4376,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     if (!sharps_ok) {
                         mru.valid = false;
                         mru.has_samplers = false;
-                        break;
+                        continue;
                     }
                     if (direct_tex_mru_next[stage_idx] == u8(w)) {
                         direct_tex_mru_next[stage_idx] = u8((w + 1u) & (DirectTexMruWays - 1u));
@@ -4932,6 +4964,13 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
+    if (upscaler->Enabled()) {
+        const auto& viewport = regs.viewports[0];
+        sig.native_ui_coords =
+            UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2) ||
+            (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
+             !regs.viewport_control.yscale_enable);
+    }
     return sig;
 }
 
@@ -5209,10 +5248,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) 
         }
         ++begin_memo_misses;
     }
-    begin_memo.valid = false;
-    direct_state_valid = false;
-    pending_direct_dirty = 0xffffffffu;
-    last_emitted_index.valid = false;
+    InvalidateBeginMemo();
     scratch_render_state = BeginRenderingFull(pipeline);
     if (memo_on && !attachment_feedback_loop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
@@ -5675,7 +5711,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
-        texture_cache.ClearMeta(address);
+        if (texture_cache.ClearMeta(address)) {
+            InvalidateBeginMemo();
+        }
         // bbport BB_GUEST_IN_PLACE: memory the GPU uses in place is filled by the GPU in stream order
         // (a fill on the CPU now would land before earlier draws read the old data). Elsewhere
         // (VRAM copies, unbound memory: shader code, descriptors this thread reads) on the CPU in
@@ -5699,6 +5737,10 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             if (!VideoCore::WriteTracking()) {
                 NoteAssetWrite(address, num_bytes);
             }
+            if (VideoCore::UnifiedGuestMemory() && num_bytes != 0) {
+                VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+            }
+            InvalidateBeginMemo();
             return;
         }
     }
@@ -5751,6 +5793,10 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             if (!VideoCore::WriteTracking()) {
                 NoteAssetWrite(dst, num_bytes);
             }
+            if (VideoCore::UnifiedGuestMemory() && num_bytes != 0) {
+                VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+            }
+            InvalidateBeginMemo();
             return;
         }
     }
@@ -5838,6 +5884,9 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
 void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
     BbStats::cpu_write_notes.fetch_add(1, std::memory_order_relaxed);
     BbStats::cpu_write_note_bytes.fetch_add(size, std::memory_order_relaxed);
+    if (VideoCore::UnifiedGuestMemory() && size != 0) {
+        VideoCore::BufferCache::BumpUnifiedStreamEpoch();
+    }
     if (IsMapped(addr, size)) {
         InvalidateAfterWrite(addr, size);
         buffer_cache.NoteCpuWriteRange(addr, size);

@@ -294,6 +294,7 @@ public:
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             it.value().clear_mask = u32(-1);
+            BumpImageStateEpoch();
             return true;
         }
         return false;
@@ -442,6 +443,8 @@ private:
     tsl::robin_map<u64, Sampler> samplers;
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
+    u64 non_native_image_bytes = 0;
+    u64 ios_avail_bytes = ~u64{0};
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
     /// bbport: gc_tick at each of the last 64 seconds (GarbageCollectImages).
@@ -507,6 +510,7 @@ private:
         u64 gpu_addr = 0;
         u64 gen = 0;
         u64 seen_tick = 0;
+        u64 enqueue_tick = 0;
         u32 size = 0;
         bool immutable = false;
     };

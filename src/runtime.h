@@ -134,6 +134,15 @@ void runtime_gnm_native_load(uint64_t image_base);
 void runtime_fmod_native_load(uint64_t image_base);
 /* Opt-in native Havok Cloth & Math leaf kernels (runtime_havok_native.c, BB_NATIVE_HAVOK=1). */
 void runtime_havok_native_load(uint64_t image_base);
+/* Opt-in native Havok solver & cloth capsule kernels (runtime_havok_solver_native.c, BB_NATIVE_HAVOK=1). */
+void runtime_havok_solver_native_load(uint64_t image_base);
+void runtime_havok_solver_native_report(void);
+/* Opt-in native Havok contact constraint solver (runtime_havok_contact_native.c, BB_NATIVE_HAVOK=1). */
+void runtime_havok_contact_native_load(uint64_t image_base);
+void runtime_havok_contact_native_report(void);
+/* Opt-in native Havok generic constraint solver (runtime_havok_generic_native.c, BB_NATIVE_HAVOK=1). */
+void runtime_havok_generic_native_load(uint64_t image_base);
+void runtime_havok_generic_native_report(void);
 /* Opt-in native FD4::Skeleton bone-matrix kernels (runtime_skel_native.c, BB_NATIVE_SKEL=1). */
 void runtime_skel_native_load(uint64_t image_base);
 /* Native zlib pure-leaf kernels (runtime_zlib_native.c, default enabled, BB_NATIVE_ZLIB=0 opts out). */
@@ -145,6 +154,9 @@ typedef void (*BbEngineCommitVbPreHook)(uint64_t binder, uint64_t context, uint6
 void runtime_engine_native_load(uint64_t image_base);
 void runtime_engine_native_report(void);
 void runtime_engine_native_set_commit_vb_pre_hook(BbEngineCommitVbPreHook fn);
+/* Native HKS 5.1 vm_execute (runtime_lua_native.c, default enabled, BB_LUA_NATIVE=0 opts out). */
+void runtime_lua_native_load(uint64_t image_base);
+void runtime_lua_native_report(void);
 #ifdef __APPLE__
 void runtime_flush_pgo_profiles(void);
 #endif

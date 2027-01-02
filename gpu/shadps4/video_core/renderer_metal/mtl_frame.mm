@@ -87,8 +87,29 @@ std::unordered_map<const void*, u32> address_refcounts;
 std::unordered_map<const void*, u32> declared_refcounts;
 std::shared_ptr<const std::vector<id<MTLResource>>> declared_snapshot;
 id<MTLResidencySet> residency;
+std::mutex residency_mutex;        ///< leaf lock (NEVER acquire registered_mutex/maps_mutex inside)
+std::mutex residency_commit_mutex; ///< serializes FlushResidency commits (outer to residency_mutex)
+std::atomic<bool> residency_dirty{false};
+std::vector<std::pair<id<MTLBuffer>, bool>> pending_residency_ops; ///< (buffer, is_add)
+std::vector<id<MTLBuffer>> retired_residency_buffers;              ///< retained until commit
+std::vector<id<MTLBuffer>> pending_gpu_retired;                    ///< retained until main-queue CB done
 std::atomic<u32> address_generation{0};
 constexpr NSUInteger kDeclaredMinBytes = 16ull << 20;
+
+void EnqueueResidencyOp(id<MTLBuffer> buffer, bool is_add) {
+    if (!buffer) {
+        return;
+    }
+    std::scoped_lock rlock{residency_mutex};
+    if (!residency) {
+        return;
+    }
+    pending_residency_ops.emplace_back(buffer, is_add);
+    if (!is_add) {
+        retired_residency_buffers.push_back(buffer);
+    }
+    residency_dirty.store(true, std::memory_order_release);
+}
 
 void PublishDeclaredSnapshotLocked() {
     declared_snapshot = std::make_shared<const std::vector<id<MTLResource>>>(
@@ -1471,10 +1492,11 @@ void CommitChunk(Owned& o) {
           MetalFrame::TimedRelease("temporary buffers", keep);
         }];
     }
-    BbMetalResidency::Flush();
     if (bb_app_is_backgrounded()) {
         bb_app_wait_foreground();
     }
+    BbMetalResidency::Flush();
+    FlushResidency(o.cmd);
     [o.cmd commit];
     ResetOrderState(o);
     o.cmd = [queue commandBufferWithUnretainedReferences];
@@ -1809,10 +1831,7 @@ void BufferGone(VkBuffer buffer) {
             if (--rc->second == 0) {
                 address_refcounts.erase(rc);
                 if (std::erase(address_buffers, gone)) {
-                    if (residency) {
-                        [residency removeAllocation:gone];
-                        [residency commit];
-                    }
+                    EnqueueResidencyOp(gone, false);
                     snapshot_dirty = true;
                 }
             }
@@ -1852,10 +1871,7 @@ void DeviceAddressTaken(VkBuffer buffer) {
             std::find(address_buffers.begin(), address_buffers.end(), mtl) ==
                 address_buffers.end()) {
             address_buffers.push_back(mtl);
-            if (residency) {
-                [residency addAllocation:mtl];
-                [residency commit];
-            }
+            EnqueueResidencyOp(mtl, true);
             snapshot_dirty = true;
         }
         if (want_declared && ++declared_refcounts[key] == 1 &&
@@ -1912,12 +1928,60 @@ void DeviceAddressTaken(VkBuffer buffer) {
             }
             ++declared_refcounts[key];
         }
-        if (residency) {
-            [residency addAllocation:mtl];
-            [residency commit];
-        }
+        EnqueueResidencyOp(mtl, true);
         PublishDeclaredSnapshotLocked();
         address_generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void FlushResidency(id<MTLCommandBuffer> cmd) {
+    if (residency_dirty.load(std::memory_order_acquire)) {
+        std::scoped_lock commit_lock{residency_commit_mutex};
+        std::vector<std::pair<id<MTLBuffer>, bool>> ops;
+        std::vector<id<MTLBuffer>> retired;
+        id<MTLResidencySet> set = nil;
+        {
+            std::scoped_lock rlock{residency_mutex};
+            set = residency;
+            if (!set || pending_residency_ops.empty()) {
+                residency_dirty.store(false, std::memory_order_release);
+            } else {
+                ops.swap(pending_residency_ops);
+                retired.swap(retired_residency_buffers);
+                residency_dirty.store(false, std::memory_order_release);
+            }
+        }
+        if (set && !ops.empty()) {
+            @autoreleasepool {
+                for (const auto& [buf, is_add] : ops) {
+                    if (is_add) {
+                        [set addAllocation:buf];
+                    } else {
+                        [set removeAllocation:buf];
+                    }
+                }
+                [set commit];
+            }
+        }
+        if (!retired.empty()) {
+            std::scoped_lock rlock{residency_mutex};
+            pending_gpu_retired.insert(pending_gpu_retired.end(), retired.begin(), retired.end());
+        }
+    }
+    if (cmd && queue && cmd.commandQueue == queue) {
+        std::vector<id<MTLBuffer>> gpu_retired;
+        {
+            std::scoped_lock rlock{residency_mutex};
+            if (!pending_gpu_retired.empty()) {
+                gpu_retired.swap(pending_gpu_retired);
+            }
+        }
+        if (!gpu_retired.empty()) {
+            __block std::vector<id<MTLBuffer>> keep_retired = std::move(gpu_retired);
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+              MetalFrame::TimedRelease("retired residency buffers", keep_retired);
+            }];
+        }
     }
 }
 
@@ -3506,6 +3570,51 @@ void UpdateBuffer(Owned& o, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size
     }
     const auto [staging, src_offset] = AllocateUpdateStaging(o, size, data);
     if (!staging) {
+        static std::atomic<u32> fail_logs{0};
+        const u32 n = fail_logs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n & 63u) == 0) {
+            std::fprintf(stderr,
+                         "Metal frame: AllocateUpdateStaging failed for %llu bytes (attempt #%u); "
+                         "flushing pending updates and retrying\n",
+                         static_cast<unsigned long long>(size), n + 1);
+        }
+        FlushPendingUpdates(o);
+        id<MTLBuffer> retry_staging = nil;
+        u64 retry_offset = 0;
+        std::tie(retry_staging, retry_offset) = AllocateUpdateStaging(o, size, data);
+        if (!retry_staging && !o.defer_active) {
+            CommitChunk(o);
+            std::tie(retry_staging, retry_offset) = AllocateUpdateStaging(o, size, data);
+        }
+        if (retry_staging) {
+            const u64 dst_offset = d.offset + offset;
+            o.pending_updates.push_back({retry_staging, d.buffer, retry_offset, dst_offset, size});
+            return;
+        }
+        if (d.buffer.storageMode != MTLStorageModePrivate && d.buffer.contents != nullptr) {
+            if (!o.defer_active) {
+                CommitChunk(o);
+                id<MTLCommandBuffer> wait_cmd = [queue commandBuffer];
+                if (wait_cmd) {
+                    BbMetalResidency::Flush();
+                    FlushResidency(wait_cmd);
+                    [wait_cmd commit];
+                    [wait_cmd waitUntilCompleted];
+                    std::memcpy(static_cast<u8*>(d.buffer.contents) + d.offset + offset, data,
+                                size);
+                    std::fprintf(
+                        stderr,
+                        "Metal frame: UpdateBuffer fell back to direct CPU copy (%llu bytes)\n",
+                        static_cast<unsigned long long>(size));
+                    return;
+                }
+            }
+        }
+        std::fprintf(stderr,
+                     "Metal frame: CRITICAL: dropped UpdateBuffer of %llu bytes under memory "
+                     "pressure (defer_active=%d, storageMode=%u)\n",
+                     static_cast<unsigned long long>(size), int(o.defer_active),
+                     static_cast<unsigned>(d.buffer.storageMode));
         return;
     }
     const u64 dst_offset = d.offset + offset;
@@ -3532,9 +3641,37 @@ void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_
     }
     const u64 dst_off = d.offset + offset;
     if (num_bytes == 8) {
-        const auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(value), &value);
+        auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(value), &value);
         if (!staging) {
-            return;
+            std::fprintf(stderr,
+                         "Metal frame: AllocateUpdateStaging failed for 8-byte WriteLabel; retrying\n");
+            if (!o.defer_active) {
+                CommitChunk(o);
+            }
+            std::tie(staging, src_off) = AllocateUpdateStaging(o, sizeof(value), &value);
+            if (!staging) {
+                if (d.buffer.storageMode != MTLStorageModePrivate && d.buffer.contents != nullptr &&
+                    !o.defer_active) {
+                    CommitChunk(o);
+                    id<MTLCommandBuffer> wait_cmd = [queue commandBuffer];
+                    if (wait_cmd) {
+                        BbMetalResidency::Flush();
+                        FlushResidency(wait_cmd);
+                        [wait_cmd commit];
+                        [wait_cmd waitUntilCompleted];
+                        std::memcpy(static_cast<u8*>(d.buffer.contents) + dst_off, &value,
+                                    sizeof(value));
+                        std::fprintf(
+                            stderr,
+                            "Metal frame: 8-byte WriteLabel fell back to direct CPU copy\n");
+                        return;
+                    }
+                }
+                std::fprintf(stderr,
+                             "Metal frame: CRITICAL: dropped 8-byte WriteLabel at +%llu\n",
+                             static_cast<unsigned long long>(dst_off));
+                return;
+            }
         }
         if ((dst_off & 7ull) == 0) {
             // Single aligned 8-byte GPU write (1 staging slice, 1 encoder).
@@ -3563,9 +3700,35 @@ void WriteLabel(Owned& o, VkBuffer dst, VkDeviceSize offset, u64 value, u32 num_
         return;
     }
     const u32 low = u32(value);
-    const auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(low), &low);
+    auto [staging, src_off] = AllocateUpdateStaging(o, sizeof(low), &low);
     if (!staging) {
-        return;
+        std::fprintf(stderr,
+                     "Metal frame: AllocateUpdateStaging failed for 4-byte WriteLabel; retrying\n");
+        if (!o.defer_active) {
+            CommitChunk(o);
+        }
+        std::tie(staging, src_off) = AllocateUpdateStaging(o, sizeof(low), &low);
+        if (!staging) {
+            if (d.buffer.storageMode != MTLStorageModePrivate && d.buffer.contents != nullptr &&
+                !o.defer_active) {
+                CommitChunk(o);
+                id<MTLCommandBuffer> wait_cmd = [queue commandBuffer];
+                if (wait_cmd) {
+                    BbMetalResidency::Flush();
+                    FlushResidency(wait_cmd);
+                    [wait_cmd commit];
+                    [wait_cmd waitUntilCompleted];
+                    std::memcpy(static_cast<u8*>(d.buffer.contents) + dst_off, &low, sizeof(low));
+                    std::fprintf(stderr,
+                                 "Metal frame: 4-byte WriteLabel fell back to direct CPU copy\n");
+                    return;
+                }
+            }
+            std::fprintf(stderr,
+                         "Metal frame: CRITICAL: dropped 4-byte WriteLabel at +%llu\n",
+                         static_cast<unsigned long long>(dst_off));
+            return;
+        }
     }
     const VkBufferCopy region{src_off, 0, sizeof(low)};
     if (!BufferAsCompute(o, staging, 0, d.buffer, dst_off, 1, &region, 0)) {

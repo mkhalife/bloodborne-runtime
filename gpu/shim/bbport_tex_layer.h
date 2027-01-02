@@ -125,6 +125,7 @@ void NoteGpuWriteOnImmutable(const char* kind, std::uint64_t addr, std::uint64_t
 void NotePromptRelease(std::uint64_t guest_bytes, bool immutable = true);
 void NoteWatcherSkipped();
 void NoteStaleGenDetected();
+void SetCurrentGpuTick(std::uint64_t tick);
 
 /// Periodically prints summary stats (at most every 5 s when BB_TEX_LAYER != off).
 void MaybeReport();

@@ -18,8 +18,9 @@
  *   0xd81a40 (0x640 B, 1600 B): Limiter / Envelope DSP (exact SSE op order)
  *   0xdc6700 (0xd7c B, 3452 B): Resampler_Linear (ch 1..5, 7th arg on stack)
  *   0xd22a30 (0x041 B,   65 B): free-slot scan (0xface0ff sentinel)
+ *   0xd8ad50 (0x4ec B, 1260 B): FMOD::DSPFlange::process (int16 circular delay + quarter-wave LUT)
  *
- * All eighteen functions are hash-verified against eboot.elf via FNV-1a (the seventeen mixer/DSP
+ * All nineteen functions are hash-verified against eboot.elf via FNV-1a (the eighteen mixer/DSP
  * functions contain zero fs-relative TLS loads, so raw and post-patch_fs_loads hashes match).
  * FP contraction is disabled (STDC FP_CONTRACT OFF) so mul+add/sub never fuse, preserving exact
  * IEEE-754 operation order and rounding (0 ULP vs guest code).
@@ -93,6 +94,8 @@ enum {
     FMOD_RESAMPLE_LINEAR_SIZE = 0xd7cu, /* 3452 bytes */
     FMOD_FREESLOT_OFFSET = 0x0d22a30u,
     FMOD_FREESLOT_SIZE = 0x041u, /* 65 bytes */
+    FMOD_FLANGE_OFFSET = 0x0d8ad50u,
+    FMOD_FLANGE_SIZE = 0x4ecu, /* 1260 bytes (includes 4-entry quadrant jump table at 0xd8b22c) */
 
     /* Mutable anti-denormal DC bias global used by 0xd921e0 (0x1e3ce508 initial value). */
     FMOD_DENORM_BIAS_OFFSET = 0x511d1a4u,
@@ -121,6 +124,7 @@ static const uint64_t FMOD_RESAMPLE_NOINTERP_FNV1A = 0x2382c03a150d8239ull;
 static const uint64_t FMOD_LIMITER_FNV1A = 0x34944314799b56ccull;
 static const uint64_t FMOD_RESAMPLE_LINEAR_FNV1A = 0x3230826a32364568ull;
 static const uint64_t FMOD_FREESLOT_FNV1A = 0x15ca1af917cfb9c2ull;
+static const uint64_t FMOD_FLANGE_FNV1A = 0x4f994d99dee8889full;
 
 static const float FMOD_RESAMPLE_K_FRAC = 4.656612873077392578125e-10f; /* 0x30000000 = 2^-31 */
 static const float FMOD_RESAMPLE_K_FRAC32 = 2.3283064365386962890625e-10f; /* 0x2f800000 = 2^-32 */
@@ -3181,6 +3185,210 @@ static void native_fmod_limiter_rc(BbCpu *cpu) {
     regs->rip = fmod_pop_ret_rc(regs);
 }
 
+/* ============================================================================
+ * 0xd8ad50: FMOD::DSPFlange::process
+ * ============================================================================ */
+
+static inline uint32_t fmod_flange_f32_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static inline int32_t fmod_flange_cvttss2si(float v) {
+    if (!(v >= -2147483648.0f && v < 2147483648.0f)) return (int32_t)0x80000000u;
+    return (int32_t)v;
+}
+
+static int32_t fmod_flange_core(uint8_t *self, const float *in, float *out,
+                                uint32_t length, int32_t in_ch, int32_t out_ch) {
+    const uint32_t buf_len = fmod_load_u32(self + 0x208u);
+    if (!in) return 0;
+
+    const uint16_t mask = fmod_load_u16(self + 0x48u);
+    const uint32_t chm = (1u << ((uint32_t)in_ch & 31u)) - 1u;
+    if ((mask & chm) == 0u) {
+        const size_t bytes = (size_t)((int64_t)in_ch * (int64_t)(uint64_t)length) * 4u;
+        memcpy(out, in, bytes);
+        return 0;
+    }
+
+    const float last_depth = fmod_load_f32(self + 0x1d8u);
+    const float depth = fmod_load_f32(self + 0x1dcu);
+    const float last_dry = fmod_load_f32(self + 0x1e0u);
+    const float dry = fmod_load_f32(self + 0x1e4u);
+    const float last_wet = fmod_load_f32(self + 0x1e8u);
+    const float wet = fmod_load_f32(self + 0x1ecu);
+    const float last_rate = fmod_load_f32(self + 0x1f0u);
+    const float rate = fmod_load_f32(self + 0x1f4u);
+
+    const int depth_neq = fmod_ordered_neq(last_depth, depth);
+    if (depth_neq || fmod_ordered_neq(last_dry, dry) ||
+        fmod_ordered_neq(last_wet, wet) || fmod_ordered_neq(last_rate, rate)) {
+        fmod_store_f32(self + 0x1d8u, depth);
+        fmod_store_f32(self + 0x1e0u, dry);
+        fmod_store_f32(self + 0x1e8u, wet);
+        fmod_store_f32(self + 0x1f0u, rate);
+        const int32_t sr = fmod_load_i32(self + 0x224u);
+        if (depth_neq) {
+            const float fsr = (float)sr;
+            const float d_samp = (((depth * 40.0f) * fsr) * depth) * 0.0005000000237487257f;
+            fmod_store_f32(self + 0x21cu, d_samp);
+            if (!(d_samp >= 4.0f)) {
+                fmod_store_f32(self + 0x21cu, 4.0f);
+            }
+        }
+        fmod_store_f32(self + 0x218u, rate / (float)sr);
+    }
+
+    if (length == 0u) return 0;
+
+    if (buf_len == 0u) {
+        return 0;
+    }
+
+    const float fbuf_len = (float)buf_len;
+    const float k_to_s16 = 16384.0f;
+    const float k_from_s16 = 6.103515625e-5f; /* 2^-14 */
+    const float k_slew = 0.015625f;           /* 2^-6 */
+    const float k_lut_scale = 32768.0f;
+
+    while (length != 0u) {
+        uint32_t pos = fmod_load_u32(self + 0x210u);
+        if (pos >= buf_len) {
+            pos %= buf_len;
+        }
+        const uint32_t end_pos = pos + length;
+        const uint32_t chunk = (end_pos <= buf_len) ? length : (buf_len - pos);
+        const uint32_t in_samples = chunk * (uint32_t)in_ch;
+
+        if (in_samples != 0u) {
+            int16_t *const ring = (int16_t *)(uintptr_t)fmod_load_u64(self + 0x200u);
+            uint32_t dst_idx = (uint32_t)in_ch * pos;
+            for (uint32_t i = 0u; i < in_samples; ++i) {
+                ring[dst_idx + i] = (int16_t)fmod_flange_cvttss2si(in[i] * k_to_s16);
+            }
+        }
+
+        if (chunk != 0u) {
+            uint32_t base_sample = 0u;
+            for (uint32_t f = 0u; f < chunk; ++f) {
+                const float td = fmod_load_f32(self + 0x21cu);
+                float cd = fmod_load_f32(self + 0x220u);
+                if ((td - k_slew) > cd) {
+                    cd = cd + k_slew;
+                } else if (cd > (td + k_slew)) {
+                    cd = cd - k_slew;
+                } else {
+                    cd = td;
+                }
+                fmod_store_f32(self + 0x220u, cd);
+
+                const float phase = fmod_load_f32(self + 0x214u);
+                const int32_t raw_idx = fmod_flange_cvttss2si(k_lut_scale * phase);
+                const uint32_t abs_idx = (raw_idx < 0)
+                    ? (uint32_t)(0u - (uint32_t)raw_idx)
+                    : (uint32_t)raw_idx;
+                const uint32_t idx = abs_idx & 0x7fffu;
+                float lfo = 0.0f;
+                switch (idx >> 13) {
+                case 0u:
+                    lfo = fmod_load_f32(self + 0x228u + (size_t)idx * 4u);
+                    break;
+                case 1u:
+                    lfo = fmod_bits_f32(
+                        fmod_flange_f32_bits(
+                            fmod_load_f32(self + 0x228u + (size_t)(0x3fffu - idx) * 4u)) ^
+                        0x80000000u);
+                    break;
+                case 2u:
+                    lfo = fmod_bits_f32(
+                        fmod_flange_f32_bits(
+                            fmod_load_f32(self + 0x228u + (size_t)(idx - 0x4000u) * 4u)) ^
+                        0x80000000u);
+                    break;
+                case 3u:
+                    lfo = fmod_load_f32(self + 0x228u + (size_t)(idx ^ 0x7fffu) * 4u);
+                    break;
+                default:
+                    break;
+                }
+
+                const float mod = (((1.0f + lfo) * 0.5f) * cd) - cd;
+                float d0 = ((float)pos + mod) + (float)f;
+                if (!(d0 >= 0.0f)) {
+                    d0 = d0 + fbuf_len;
+                } else if (d0 >= fbuf_len) {
+                    d0 = d0 - fbuf_len;
+                }
+                float d1 = 1.0f + d0;
+                if (!(d1 >= 0.0f)) {
+                    d1 = d1 + fbuf_len;
+                } else if (d1 >= fbuf_len) {
+                    d1 = d1 - fbuf_len;
+                }
+
+                if (in_ch > 0) {
+                    const int32_t i0 = fmod_flange_cvttss2si(d0);
+                    const float frac = d0 - (float)i0;
+                    const float inv_frac = 1.0f - frac;
+                    const int32_t i1 = fmod_flange_cvttss2si(d1);
+                    const uint16_t m = fmod_load_u16(self + 0x48u);
+                    const int16_t *const ring =
+                        (const int16_t *)(uintptr_t)fmod_load_u64(self + 0x200u);
+                    const int16_t *const p0 = ring + ((int64_t)(i0 * in_ch));
+                    const int16_t *const p1 = ring + ((int64_t)(i1 * in_ch));
+                    const float dry_g = fmod_load_f32(self + 0x1e0u);
+                    const float wet_g = fmod_load_f32(self + 0x1e8u);
+                    for (int32_t c = 0; c < in_ch; ++c) {
+                        const uint32_t sidx = base_sample + (uint32_t)c;
+                        const float x = in[sidx];
+                        if (((m >> c) & 1u) == 0u) {
+                            out[sidx] = x;
+                        } else {
+                            const float s0 = ((float)p0[c] * k_from_s16) * inv_frac;
+                            const float s1 = ((float)p1[c] * k_from_s16) * frac;
+                            const float delayed = s0 + s1;
+                            out[sidx] = (x * dry_g) + (wet_g * delayed);
+                        }
+                    }
+                }
+
+                float next_phase = fmod_load_f32(self + 0x214u) + fmod_load_f32(self + 0x218u);
+                if (next_phase > 1.0f) {
+                    next_phase = next_phase - 1.0f;
+                }
+                fmod_store_f32(self + 0x214u, next_phase);
+                base_sample += (uint32_t)in_ch;
+            }
+        }
+
+        pos += chunk;
+        if (pos >= buf_len) pos = 0u;
+        fmod_store_u32(self + 0x210u, pos);
+        in += in_samples;
+        out += chunk * (uint32_t)out_ch;
+        length -= chunk;
+    }
+
+    return 0;
+}
+
+static ABI int32_t native_fmod_flange(void *self_ptr, const float *in, float *out,
+                                      uint32_t length, int32_t in_ch, int32_t out_ch) {
+    return fmod_flange_core((uint8_t *)self_ptr, in, out, length, in_ch, out_ch);
+}
+
+static void native_fmod_flange_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = (uint64_t)(uint32_t)fmod_flange_core(
+        (uint8_t *)(uintptr_t)regs->r[7], (const float *)(uintptr_t)regs->r[6],
+        (float *)(uintptr_t)regs->r[2], (uint32_t)regs->r[1],
+        (int32_t)regs->r[8], (int32_t)regs->r[9]);
+    regs->rip = fmod_pop_ret_rc(regs);
+}
+
 /* VUCOMISS uses opposite operand orders across the overlap windows.
  * Unordered selects the positive endpoint only in the leading window. */
 static inline int16_t pcm_sample(float x, int leading) {
@@ -3410,6 +3618,10 @@ void runtime_fmod_native_load(uint64_t image_base) {
                                FMOD_FREESLOT_SIZE, FMOD_FREESLOT_FNV1A,
                                (const void *)native_fmod_freeslot,
                                native_fmod_freeslot_rc);
+    const int fl = install_one(image_base, FMOD_FLANGE_OFFSET,
+                               FMOD_FLANGE_SIZE, FMOD_FLANGE_FNV1A,
+                               (const void *)native_fmod_flange,
+                               native_fmod_flange_rc);
 
     int rev = 0;
     const uint8_t *rev_code = (const uint8_t *)(uintptr_t)(image_base + FMOD_SFX_REVERB_OFFSET);
@@ -3435,15 +3647,18 @@ void runtime_fmod_native_load(uint64_t image_base) {
     if (!lm) printf("FMOD: unexpected Limiter (0xd81a40) code, left to the game\n");
     if (!rl) printf("FMOD: unexpected ResampleLinear (0xdc6700) code, left to the game\n");
     if (!fs) printf("FMOD: unexpected FreeSlotScan (0xd22a30) code, left to the game\n");
+    if (!fl) printf("FMOD: unexpected DSPFlange (0xd8ad50) code, left to the game\n");
     if (!rev) printf("FMOD: unexpected SFXReverb (0xe106d0) code, left to the game\n");
 
     const int total = g0 + g1 + g2 + g3 + g4 + g5 + g6 + mr + mm + lp + ec + rev + rm + rs +
-                      ni + lm + rl + fs + pcm + curve;
+                      ni + lm + rl + fs + fl + pcm + curve;
     if (total > 0) {
-        printf("FMOD: %d of 20 native kernels enabled "
+        printf("FMOD: %d of 21 native kernels enabled "
                "(dc5=%d/%d/%d/%d/%d/%d/%d, mixRamp=%d, mixMatrix=%d, lowpass=%d, echo=%d, "
-               "reverb=%d, resampM=%d, resampS=%d, noInterp=%d, limiter=%d, linear=%d, freeSlot=%d, pcm=%d, floor=%d)\n",
-               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs, ni, lm, rl, fs, pcm, curve);
+               "reverb=%d, resampM=%d, resampS=%d, noInterp=%d, limiter=%d, linear=%d, "
+               "freeSlot=%d, flange=%d, pcm=%d, floor=%d)\n",
+               total, g0, g1, g2, g3, g4, g5, g6, mr, mm, lp, ec, rev, rm, rs, ni, lm, rl,
+               fs, fl, pcm, curve);
     }
 }
 
@@ -3493,6 +3708,8 @@ void runtime_fmod_native_get_test_hooks(const void **out_native, BbNativeRc *out
          (const void *)native_fmod_resample_linear, native_fmod_resample_linear_rc},
         {FMOD_FREESLOT_OFFSET, FMOD_FREESLOT_SIZE,
          (const void *)native_fmod_freeslot, native_fmod_freeslot_rc},
+        {FMOD_FLANGE_OFFSET, FMOD_FLANGE_SIZE,
+         (const void *)native_fmod_flange, native_fmod_flange_rc},
         {0xe11940, 0x319, (const void *)native_overlap_pcm, native_overlap_pcm_rc},
         {0xe2b5c0, 0x2e4, (const void *)native_floor_curve, native_floor_curve_rc},
     };

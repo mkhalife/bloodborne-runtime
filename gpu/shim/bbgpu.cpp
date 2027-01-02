@@ -327,11 +327,14 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     return 0;
 }
 
+extern "C" void bb_app_wake_foreground(void);
+
 extern "C" void bbgpu_window_loop(void) {
     while (g_window->PollEvents()) {
         SDL_Delay(2);
     }
     LOG_INFO(Frontend, "Window closed by user");
+    bb_app_wake_foreground();
     bbgpu_flush_caches();
 #ifdef __APPLE__
     if (auto* flush_pgo = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "runtime_flush_pgo_profiles"))) {

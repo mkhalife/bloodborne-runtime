@@ -3,6 +3,9 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #endif
 #include <chrono>
 #include <array>
@@ -1005,13 +1008,41 @@ BufferCache::BufferCache(Backend::Device& device_, const Vulkan::Instance& insta
             const char* budget_env = std::getenv("BB_POOL_BUDGET_MB");
             pool_pieces.budget =
                 (budget_env && budget_env[0] ? std::strtoull(budget_env, nullptr, 10) : 2048) << 20;
+            const char* idle_sec_env = std::getenv("BB_POOL_IDLE_SECONDS");
+            const char* idle_floor_env = std::getenv("BB_POOL_IDLE_FLOOR_MB");
+            const char* max_merge_env = std::getenv("BB_POOL_MAX_MERGE_MB");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            const u32 default_idle_sec = 30;
+            const u64 default_idle_floor_mb = 1536;
+#else
+            const u32 default_idle_sec = 0;
+            const u64 default_idle_floor_mb = 0;
+#endif
+            pool_pieces.idle_seconds =
+                idle_sec_env && idle_sec_env[0]
+                    ? u32(std::strtoul(idle_sec_env, nullptr, 10))
+                    : default_idle_sec;
+            pool_pieces.idle_floor =
+                (idle_floor_env && idle_floor_env[0]
+                     ? std::strtoull(idle_floor_env, nullptr, 10)
+                     : default_idle_floor_mb)
+                << 20;
+            pool_pieces.max_merge_bytes =
+                (max_merge_env && max_merge_env[0]
+                     ? std::strtoull(max_merge_env, nullptr, 10)
+                     : 256)
+                << 20;
             BbStats::pool_imported_bytes.store(0, std::memory_order_relaxed);
             BbStats::pool_pieces_active.store(true, std::memory_order_relaxed);
             std::printf("Guest memory: the pool (%llu MiB) imported in %llu MiB pieces as the GPU "
-                        "reaches them, at most %llu MiB kept (BB_POOL_PIECE_MB=0: one import)\n",
+                        "reaches them, at most %llu MiB kept (idle %us floor %llu MiB, max merge "
+                        "%llu MiB; BB_POOL_PIECE_MB=0: one import)\n",
                         static_cast<unsigned long long>(pool_size >> 20),
                         static_cast<unsigned long long>(piece_mb),
-                        static_cast<unsigned long long>(pool_pieces.budget >> 20));
+                        static_cast<unsigned long long>(pool_pieces.budget >> 20),
+                        pool_pieces.idle_seconds,
+                        static_cast<unsigned long long>(pool_pieces.idle_floor >> 20),
+                        static_cast<unsigned long long>(pool_pieces.max_merge_bytes >> 20));
         }
         const char* overlap_env = std::getenv("BB_POOL_OVERLAP_MB");
         const u64 overlap_mb = overlap_env && overlap_env[0]
@@ -1784,7 +1815,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             }
         }
         if (is_written || size > STREAM_THRESHOLD || is_gpu_modified()) {
-            if (const auto range = UnifiedRange(device_addr, size)) {
+            const bool need_coherent = is_written || is_gpu_modified();
+            if (const auto range = UnifiedRange(device_addr, size, need_coherent)) {
                 if (is_written) {
                     NoteWriteTick(device_addr, size);
                 } else {
@@ -1799,7 +1831,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 }
                 return *range;
             }
-            if (size > STREAM_THRESHOLD || is_written) {
+            if (size > STREAM_THRESHOLD || is_written || is_gpu_modified()) {
                 return UnifiedCopy(device_addr, size, is_written);
             }
         }
@@ -2069,13 +2101,42 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
         if (UnifiedOverwriteCheckEnabled()) {
             CheckUnifiedOverwrites(device);
         }
-        if (const auto range = UnifiedRange(device_addr, size)) {
+        const bool gpu_mod = IsRegionGpuModified(device_addr, size);
+        if (const auto range = UnifiedRange(device_addr, size, gpu_mod)) {
             NoteReadTickMemoized(device_addr, size, device.CurrentTick());
             if (UnifiedOverwriteCheckEnabled()) {
                 RecordUnifiedOverwrite(device, device_addr, size, 3);
             }
             return *range;
         }
+        // Straddler across PoolPieces boundary (or outside one mapping): fall back directly to
+        // a staging upload copy instead of merging two 64-128 MiB pool regions.
+        TraceBinding(device_addr, size, false, 9);
+        const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+                                                  device.GetCapabilities().storage_min_alignment);
+        if (!BbToggle::Disabled(BbToggle::DeferredUploads)) {
+            constexpr u64 Chunk = 1_MB;
+            for (u64 offset = 0; offset < staging.size; offset += Chunk) {
+                const BbCopy::Item item{
+                    .run = &RunGuestCopy,
+                    .context = this,
+                    .source = device_addr + offset,
+                    .destination = reinterpret_cast<u64>(staging.mapped + offset),
+                    .size = std::min(Chunk, staging.size - offset),
+                    .extra = reinterpret_cast<u64>(staging.buffer),
+                };
+                if (staging.size < Chunk) {
+                    SmallGuestCopy(item);
+                } else {
+                    BbCopy::Async([item] { item.run(item); });
+                    device.Recorder().NoteHostCopySource(item.source, item.size);
+                }
+            }
+            return {staging.buffer, staging.offset};
+        }
+        memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+        staging.Flush();
+        return {staging.buffer, staging.offset};
     }
     // bbport BB_GUEST_IN_PLACE: texture data is read by the GPU from the game's memory itself:
     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
@@ -2233,7 +2294,7 @@ bool BufferCache::IsUnifiedInPlace(VAddr addr, u64 size) {
         return false;
     }
     ProcessUnifiedUnmaps();
-    return UnifiedRange(addr, size).has_value();
+    return UnifiedRange(addr, size, false).has_value();
 }
 
 void BufferCache::BumpUnifiedStreamEpoch() noexcept {
@@ -3187,6 +3248,9 @@ void BufferCache::ProcessPendingAssets() {
 }
 
 void BufferCache::NoteLateCommandWrite(VAddr addr, const void* data, u64 size) {
+    if (UnifiedGuestMemory() && size != 0) {
+        BumpUnifiedStreamEpoch();
+    }
     if (!GuestInPlace() || WriteTracking() || size == 0) {
         return;
     }
@@ -4418,7 +4482,8 @@ static void NotePoolReach(u64 phys, u64 size) {
     }
 }
 
-std::optional<std::pair<const Buffer*, u64>> BufferCache::UnifiedRange(VAddr addr, u64 size) {
+std::optional<std::pair<const Buffer*, u64>> BufferCache::UnifiedRange(VAddr addr, u64 size,
+                                                                       bool allow_merge) {
     u64 phys = 0;
     uintptr_t end = 0;
     if (size == 0 || !runtime_memory_pool_phys(addr, &phys, &end) || addr + size > end) {
@@ -4431,7 +4496,10 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UnifiedRange(VAddr add
     UnifiedPageTable(addr, size);
     if (pool_pieces.piece) {
         const auto [buffer, start] =
-            PoolPiece(phys / pool_pieces.piece, (phys + size - 1) / pool_pieces.piece);
+            PoolPiece(phys / pool_pieces.piece, (phys + size - 1) / pool_pieces.piece, allow_merge);
+        if (!buffer) {
+            return std::nullopt;
+        }
         return std::pair<const Buffer*, u64>{buffer, phys - start};
     }
     const size_t window = PoolWindow(phys);
@@ -4449,8 +4517,21 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UnifiedRange(VAddr add
     return std::pair<const Buffer*, u64>{buffer, phys - start};
 }
 
-std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last) {
+static u32 PoolCoarseSecond() noexcept {
+    const u32 gc_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (gc_sec > 0) {
+        return gc_sec;
+    }
+    static const auto start = std::chrono::steady_clock::now();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    return static_cast<u32>(elapsed + 1);
+}
+
+std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last, bool allow_merge) {
     auto& p = pool_pieces;
+    const u32 now_sec = PoolCoarseSecond();
     std::scoped_lock lock{p.mutex};
     u64 start = first * p.piece;
     u64 end = std::min((last + 1) * p.piece, p.size);
@@ -4460,19 +4541,39 @@ std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last) {
         const auto prev = std::prev(it);
         if (prev->second.end >= end) {
             prev->second.last_tick = device.CurrentTick();
+            if (now_sec > 0) {
+                prev->second.last_used_sec = now_sec;
+            }
             return {prev->second.buffer.get(), prev->first};
         }
         if (prev->second.end > start) {
             it = prev;
         }
     }
-    // Every region overlapping [start, end) is replaced by one over all of them.
+    // Every region overlapping [start, end) would be replaced by one over all of them.
+    u64 merge_start = start;
+    u64 merge_end = end;
     std::vector<std::map<u64, PoolRegion>::iterator> replaced;
-    for (; it != p.regions.end() && it->first < end; ++it) {
-        start = std::min(start, it->first);
-        end = std::max(end, it->second.end);
-        replaced.push_back(it);
+    for (auto scan = it; scan != p.regions.end() && scan->first < merge_end; ++scan) {
+        merge_start = std::min(merge_start, scan->first);
+        merge_end = std::max(merge_end, scan->second.end);
+        replaced.push_back(scan);
     }
+    const auto action = PoolPolicy::EvaluatePieceAction(false, first, last, allow_merge,
+                                                        merge_end - merge_start,
+                                                        p.max_merge_bytes);
+    if (action == PoolPolicy::PieceAction::FallbackStaging) {
+        return {nullptr, 0};
+    }
+    if (allow_merge && p.max_merge_bytes > 0 && (merge_end - merge_start) > p.max_merge_bytes &&
+        first != last) {
+        LOG_INFO(Render, "PoolPieces: large coherent merge {} MiB (above {} MiB soft cap)",
+                 (merge_end - merge_start) >> 20, p.max_merge_bytes >> 20);
+    }
+    start = merge_start;
+    end = merge_end;
+    const u64 reg_first = start / p.piece;
+    const u64 reg_last = end > start ? (end - 1) / p.piece : reg_first;
     auto buffer = std::make_unique<Buffer>(device, p.base + start, end - start,
                                            "Guest memory region");
     const u64 address = buffer->BufferDeviceAddress();
@@ -4483,11 +4584,18 @@ std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last) {
         p.regions.erase(old);
     }
     const Buffer* result = buffer.get();
-    p.regions.emplace(start, PoolRegion{end, std::move(buffer), device.CurrentTick()});
+    p.regions.emplace(start, PoolRegion{end, std::move(buffer), device.CurrentTick(), now_sec});
+    p.backoff.OnRegionCreated(reg_first, reg_last, now_sec);
     p.imported += (end - start) - replaced_bytes;
     BbStats::pool_imported_bytes.store(p.imported, std::memory_order_relaxed);
     if (!replaced.empty()) {
         ++p.merges;
+        std::printf("Guest memory: merged %zu region(s) into [%llu..%llu) MiB (%llu MiB total, "
+                    "merge #%llu, allow_merge=%d)\n",
+                    replaced.size(), static_cast<unsigned long long>(start >> 20),
+                    static_cast<unsigned long long>(end >> 20),
+                    static_cast<unsigned long long>((end - start) >> 20),
+                    static_cast<unsigned long long>(p.merges), int(allow_merge));
         // Page table entries into the replaced regions point at the new one; the old buffers
         // stay alive until the GPU is past the commands recorded so far (ReleasePoolRegions).
         auto* table = reinterpret_cast<u64*>(bda_pagetable_buffer->mapped_data.data());
@@ -4521,44 +4629,26 @@ std::pair<const Buffer*, u64> BufferCache::PoolPiece(u64 first, u64 last) {
 
 std::pair<const Buffer*, u64> BufferCache::PoolRegionAt(u64 phys) {
     auto& p = pool_pieces;
+    const u32 now_sec = PoolCoarseSecond();
     std::scoped_lock lock{p.mutex};
     const auto it = std::prev(p.regions.upper_bound(phys));
     it->second.last_tick = device.CurrentTick();
+    if (now_sec > 0) {
+        it->second.last_used_sec = now_sec;
+    }
     return {it->second.buffer.get(), it->first};
 }
 
-void BufferCache::EvictPoolRegions() {
+void BufferCache::EvictPoolRegionListLocked(const std::vector<std::pair<u64, u64>>& freed,
+                                            u32 now_sec, bool is_idle) {
     auto& p = pool_pieces;
-    std::scoped_lock lock{p.mutex};
-    // At most once per completed submission: nothing new became free in between.
-    const u64 completed = device.CompletedTick();
-    if (completed == p.evict_checked) {
-        return;
-    }
-    p.evict_checked = completed;
-    // Only regions every submission using them has finished with: in-flight work may still read
-    // their page table entries, which are cleared below.
-    std::vector<std::map<u64, PoolRegion>::iterator> idle;
-    for (auto it = p.regions.begin(); it != p.regions.end(); ++it) {
-        if (it->second.last_tick <= completed) {
-            idle.push_back(it);
-        }
-    }
-    std::sort(idle.begin(), idle.end(),
-              [](const auto& a, const auto& b) { return a->second.last_tick < b->second.last_tick; });
-    const u64 target = p.budget / 10 * 9;
-    std::vector<std::pair<u64, u64>> freed;
-    for (const auto& it : idle) {
-        if (p.imported <= target) {
-            break;
-        }
-        freed.emplace_back(it->first, it->second.end);
-        p.imported -= it->second.end - it->first;
-        p.evicted += it->second.end - it->first;
-        ++p.evictions;
-    }
     if (freed.empty()) {
         return;
+    }
+    for (const auto& [start, end] : freed) {
+        const u64 reg_first = start / p.piece;
+        const u64 reg_last = end > start ? (end - 1) / p.piece : reg_first;
+        p.backoff.OnRegionEvicted(reg_first, reg_last, now_sec);
     }
     BbStats::pool_imported_bytes.store(p.imported, std::memory_order_relaxed);
     // The page table forgets them first: the next binding of that memory makes a region again.
@@ -4583,17 +4673,103 @@ void BufferCache::EvictPoolRegions() {
         bda_pagetable_buffer->Flush(low * sizeof(u64), (high - low + 1) * sizeof(u64));
     }
     for (const auto& [start, end] : freed) {
+        (void)end;
         p.regions.erase(start); // the GPU is done with it: freed now
     }
-    if (p.evicted >= p.evict_reported + (256ull << 20)) {
-        p.evict_reported = p.evicted;
-        std::printf("Guest memory: %llu MiB of regions released over the %llu MiB budget "
-                    "(%llu releases); %llu MiB imported in %zu regions\n",
+    if (is_idle || p.evicted >= p.evict_reported + (256ull << 20)) {
+        if (!is_idle) {
+            p.evict_reported = p.evicted;
+        }
+        std::printf("Guest memory: %llu MiB of regions released (%s, budget %llu MiB, floor %llu "
+                    "MiB, %llu releases); %llu MiB imported in %zu regions\n",
                     static_cast<unsigned long long>(p.evicted >> 20),
+                    is_idle ? "idle" : "budget",
                     static_cast<unsigned long long>(p.budget >> 20),
+                    static_cast<unsigned long long>(p.idle_floor >> 20),
                     static_cast<unsigned long long>(p.evictions),
                     static_cast<unsigned long long>(p.imported >> 20), p.regions.size());
     }
+}
+
+void BufferCache::EvictIdlePoolRegions() {
+    auto& p = pool_pieces;
+    if (p.idle_seconds == 0 || p.imported <= p.idle_floor) {
+        return;
+    }
+    const u32 now_sec = PoolCoarseSecond();
+    if (now_sec == 0 || now_sec == p.idle_scan_sec) {
+        return;
+    }
+    std::scoped_lock lock{p.mutex};
+    if (now_sec == p.idle_scan_sec || p.imported <= p.idle_floor) {
+        return;
+    }
+    p.idle_scan_sec = now_sec;
+    u32 base_idle = p.idle_seconds;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (os_proc_available_memory() < (2560ULL << 20)) {
+        base_idle = std::max<u32>(10, base_idle / 2);
+    }
+#endif
+    const u64 completed = device.CompletedTick();
+    std::vector<PoolPolicy::RegionCandidate> candidates;
+    candidates.reserve(p.regions.size());
+    for (const auto& [start, region] : p.regions) {
+        const u64 reg_first = start / p.piece;
+        const u64 reg_last = region.end > start ? (region.end - 1) / p.piece : reg_first;
+        candidates.push_back({
+            .start = start,
+            .end = region.end,
+            .last_tick = region.last_tick,
+            .last_used_sec = region.last_used_sec,
+            .backoff_shift = p.backoff.MaxShiftForRange(reg_first, reg_last),
+        });
+    }
+    const auto picked = PoolPolicy::SelectIdleEviction(candidates, completed, now_sec, base_idle,
+                                                       p.imported, p.idle_floor, 1);
+    std::vector<std::pair<u64, u64>> freed;
+    for (const size_t idx : picked) {
+        const auto& r = candidates[idx];
+        freed.emplace_back(r.start, r.end);
+        p.imported -= r.end - r.start;
+        p.evicted += r.end - r.start;
+        ++p.evictions;
+    }
+    EvictPoolRegionListLocked(freed, now_sec, true);
+}
+
+void BufferCache::EvictPoolRegions() {
+    auto& p = pool_pieces;
+    std::scoped_lock lock{p.mutex};
+    // At most once per completed submission: nothing new became free in between.
+    const u64 completed = device.CompletedTick();
+    if (completed == p.evict_checked) {
+        return;
+    }
+    p.evict_checked = completed;
+    const u32 now_sec = PoolCoarseSecond();
+    std::vector<PoolPolicy::RegionCandidate> candidates;
+    candidates.reserve(p.regions.size());
+    for (const auto& [start, region] : p.regions) {
+        candidates.push_back({
+            .start = start,
+            .end = region.end,
+            .last_tick = region.last_tick,
+            .last_used_sec = region.last_used_sec,
+            .backoff_shift = 0,
+        });
+    }
+    const auto picked =
+        PoolPolicy::SelectHardEviction(candidates, completed, now_sec, p.imported, p.budget);
+    std::vector<std::pair<u64, u64>> freed;
+    for (const size_t idx : picked) {
+        const auto& r = candidates[idx];
+        freed.emplace_back(r.start, r.end);
+        p.imported -= r.end - r.start;
+        p.evicted += r.end - r.start;
+        ++p.evictions;
+    }
+    EvictPoolRegionListLocked(freed, now_sec, false);
 }
 
 void BufferCache::ReleasePoolRegions() {
@@ -4601,14 +4777,17 @@ void BufferCache::ReleasePoolRegions() {
     if (!p.piece) {
         return;
     }
-    std::scoped_lock lock{p.mutex};
-    std::erase_if(p.retired, [&](const auto& retired) {
-        if (device.CompletedTick() < retired.second) {
-            return false;
-        }
-        p.released += retired.first->SizeBytes();
-        return true;
-    });
+    {
+        std::scoped_lock lock{p.mutex};
+        std::erase_if(p.retired, [&](const auto& retired) {
+            if (device.CompletedTick() < retired.second) {
+                return false;
+            }
+            p.released += retired.first->SizeBytes();
+            return true;
+        });
+    }
+    EvictIdlePoolRegions();
 }
 
 void BufferCache::UnifiedPageTable(VAddr addr, u64 size) {
@@ -4693,6 +4872,10 @@ void BufferCache::ProcessUnifiedUnmaps() {
 }
 
 std::pair<const Buffer*, u64> BufferCache::UnifiedCopy(VAddr addr, u64 size, bool is_written) {
+    if (is_written && size != 0) {
+        BumpUnifiedStreamEpoch();
+        NoteWriteTick(addr, size);
+    }
     static std::atomic<int> reported{0};
     if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
         std::printf("Guest memory: %#llx+%llu is not in one mapping of the pool; a %s copy is bound\n",

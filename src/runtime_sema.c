@@ -10,15 +10,21 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#define SINGLE_REQUEUE 1
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define SEMA_BITS 11
 #define SEMA_SLOTS (1u << SEMA_BITS)
 #define SEMA_MASK (SEMA_SLOTS - 1u)
 #define SEMA_GEN_MAX (1u << (32 - SEMA_BITS))
+#define FAST_SINGLE_WAITER (UINT64_C(1) << 53)
 #define FAST_HAS_WAITERS (UINT64_C(1) << 31)
 #define FAST_COUNT_MASK ((UINT64_C(1) << 31) - 1u)
 #define FAST_GEN_SHIFT 32
-#define FAST_GEN(st) ((uint32_t)((st) >> FAST_GEN_SHIFT))
+#define FAST_GEN_MASK ((UINT64_C(1) << (32 - SEMA_BITS)) - 1u)
+#define FAST_GEN(st) ((uint32_t)(((st) >> FAST_GEN_SHIFT) & FAST_GEN_MASK))
 #define FAST_COUNT(st) ((int32_t)((st) & FAST_COUNT_MASK))
 #define FAST_PACK(gen, waiters, cnt) \
     (((uint64_t)(gen) << FAST_GEN_SHIFT) | ((waiters) ? FAST_HAS_WAITERS : 0u) | ((uint64_t)(uint32_t)(cnt) & FAST_COUNT_MASK))
@@ -34,9 +40,14 @@ typedef struct Waiter {
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
-    /* [52:32] live_gen (0 when empty/deleted/cancelled) | [31] FAST_HAS_WAITERS | [30:0] count */
+    /* [53] FAST_SINGLE_WAITER | [52:32] live_gen (0 when empty/deleted/cancelled) | [31] FAST_HAS_WAITERS | [30:0] count */
     _Alignas(SEMA_CACHE_ALIGN) _Atomic uint64_t fast_state;
     _Atomic int32_t maximum;
+#ifdef __APPLE__
+    dispatch_semaphore_t single_dsem; /* Lazily created once per slot under lock, never freed. */
+    _Atomic uint32_t single_inflight;
+    _Atomic int32_t single_result;
+#endif
     pthread_mutex_t lock;
     uint32_t id, gen, attr;
     int32_t count, initial;
@@ -93,6 +104,19 @@ static void freeze_count_locked(Sema *s) {
     uint64_t cur=atomic_load_explicit(&s->fast_state,memory_order_relaxed);
     for (;;) {
         if (FAST_GEN(cur)!=s->gen || (cur & FAST_HAS_WAITERS)) return;
+#ifdef __APPLE__
+        if (cur & FAST_SINGLE_WAITER) {
+            uint64_t next=(cur & ~FAST_SINGLE_WAITER)|FAST_HAS_WAITERS;
+            if (atomic_compare_exchange_weak_explicit(&s->fast_state,&cur,next,
+                    memory_order_acq_rel,memory_order_relaxed)) {
+                s->count=FAST_COUNT(cur);
+                atomic_store_explicit(&s->single_result,SINGLE_REQUEUE,memory_order_release);
+                dispatch_semaphore_signal(s->single_dsem);
+                return;
+            }
+            continue;
+        }
+#endif
         if (atomic_compare_exchange_weak_explicit(&s->fast_state,&cur,cur|FAST_HAS_WAITERS,
                 memory_order_acq_rel,memory_order_relaxed)) {
             s->count=FAST_COUNT(cur);
@@ -140,7 +164,12 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
         uint32_t idx=(next_hint+step)&SEMA_MASK;
         Sema *s=&slots[idx];
         pthread_mutex_lock(&s->lock);
+#ifdef __APPLE__
+        if (s->id==0 || (s->deleted && s->active==0 &&
+            atomic_load_explicit(&s->single_inflight,memory_order_acquire)==0)) {
+#else
         if (s->id==0 || (s->deleted && s->active==0)) {
+#endif
             uint32_t gen=s->gen+1;
             if (gen==0 || gen>=SEMA_GEN_MAX) gen=1;
             s->gen=gen;
@@ -149,6 +178,10 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
             atomic_store_explicit(&s->maximum,maximum,memory_order_relaxed);
             s->deleted=0; s->waiters_head=NULL;
             s->waiters_tail=&s->waiters_head;
+#ifdef __APPLE__
+            if (!s->single_dsem) s->single_dsem=dispatch_semaphore_create(0);
+            atomic_store_explicit(&s->single_result,0,memory_order_relaxed);
+#endif
             atomic_store_explicit(&s->fast_state,FAST_PACK(gen,0,initial),memory_order_release);
             pthread_mutex_unlock(&s->lock);
             next_hint=(idx+1)&SEMA_MASK;
@@ -183,7 +216,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     if (__builtin_expect(need>0,1)) {
         Sema *fs=&slots[id & SEMA_MASK];
         uint64_t cur=atomic_load_explicit(&fs->fast_state,memory_order_acquire);
-        while (FAST_GEN(cur)==expected_gen && !(cur & FAST_HAS_WAITERS)) {
+        while (FAST_GEN(cur)==expected_gen && !(cur & (FAST_HAS_WAITERS | FAST_SINGLE_WAITER))) {
             int32_t cnt=FAST_COUNT(cur);
             if (cnt<need) break;
             uint64_t next=FAST_PACK(expected_gen,0,cnt-need);
@@ -194,6 +227,98 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
                 return 0;
             }
         }
+        if (!block && FAST_GEN(cur)==expected_gen && !(cur & FAST_HAS_WAITERS) &&
+            FAST_COUNT(cur)<need) {
+            int32_t max_val=atomic_load_explicit(&fs->maximum,memory_order_relaxed);
+            if (need<=max_val) return ERR(16);
+        }
+#ifdef __APPLE__
+        if (block && need==1 && (!timeout || *timeout>0) &&
+            cur==FAST_PACK(expected_gen,0,0) && fs->single_dsem!=NULL) {
+            uint32_t expected_inflight=0;
+            if (atomic_compare_exchange_strong_explicit(&fs->single_inflight,&expected_inflight,1u,
+                    memory_order_acq_rel,memory_order_relaxed)) {
+                uint64_t expect_state=FAST_PACK(expected_gen,0,0);
+                uint64_t parked_state=expect_state | FAST_SINGLE_WAITER;
+                if (atomic_compare_exchange_strong_explicit(&fs->fast_state,&expect_state,parked_state,
+                        memory_order_acq_rel,memory_order_acquire)) {
+                    if (__builtin_expect(trace_sema(),0))
+                        fprintf(stderr,"Runtime: single-waiter wait on semaphore %u\n",id);
+                    if (__builtin_expect(sema_stats_enabled,0))
+                        atomic_fetch_add_explicit(&contended,1,memory_order_relaxed);
+                    const int timing=runtime_wait_timing_enabled();
+                    const uint64_t wait_start=timing ? runtime_wait_clock() : 0;
+                    uint64_t single_deadline=0;
+                    dispatch_time_t dtime=DISPATCH_TIME_FOREVER;
+                    if (timeout) {
+                        uint64_t ns=(uint64_t)*timeout*1000ULL;
+                        single_deadline=now_ns()+ns;
+                        dtime=dispatch_time(DISPATCH_TIME_NOW,(int64_t)ns);
+                    }
+                    long dw=dispatch_semaphore_wait(fs->single_dsem,dtime);
+                    int32_t res;
+                    if (dw!=0) {
+                        uint64_t tcur=atomic_load_explicit(&fs->fast_state,memory_order_acquire);
+                        int cleared_by_us=0;
+                        while ((tcur & FAST_SINGLE_WAITER) && FAST_GEN(tcur)==expected_gen) {
+                            if (atomic_compare_exchange_weak_explicit(&fs->fast_state,&tcur,
+                                    tcur & ~FAST_SINGLE_WAITER,
+                                    memory_order_acq_rel,memory_order_acquire)) {
+                                cleared_by_us=1;
+                                break;
+                            }
+                        }
+                        if (cleared_by_us) {
+                            res=ERR(60);
+                            if (__builtin_expect(sema_stats_enabled,0))
+                                atomic_fetch_add_explicit(&timed_out,1,memory_order_relaxed);
+                        } else {
+                            dispatch_semaphore_wait(fs->single_dsem,DISPATCH_TIME_FOREVER);
+                            res=atomic_load_explicit(&fs->single_result,memory_order_acquire);
+                        }
+                    } else {
+                        res=atomic_load_explicit(&fs->single_result,memory_order_acquire);
+                    }
+                    if (timing) runtime_wait_note(2,runtime_wait_clock()-wait_start);
+                    atomic_store_explicit(&fs->single_inflight,0u,memory_order_release);
+                    if (res==SINGLE_REQUEUE) {
+                        if (timeout) {
+                            uint64_t now=now_ns();
+                            if (now>=single_deadline) {
+                                *timeout=0;
+                                if (__builtin_expect(sema_stats_enabled,0))
+                                    atomic_fetch_add_explicit(&timed_out,1,memory_order_relaxed);
+                                return ERR(60);
+                            }
+                            uint32_t rem=(uint32_t)((single_deadline-now)/1000ULL);
+                            *timeout=rem ? rem : 1u;
+                        }
+                    } else {
+                        if (!res && __builtin_expect(sema_stats_enabled,0))
+                            atomic_fetch_add_explicit(&acquired,1,memory_order_relaxed);
+                        if (timeout) {
+                            uint64_t now=now_ns();
+                            *timeout=res ? 0 : (uint32_t)(now>=single_deadline ? 0 : (single_deadline-now)/1000ULL);
+                        }
+                        return res;
+                    }
+                } else {
+                    atomic_store_explicit(&fs->single_inflight,0u,memory_order_release);
+                    if (FAST_GEN(expect_state)==expected_gen &&
+                        !(expect_state & (FAST_HAS_WAITERS | FAST_SINGLE_WAITER)) &&
+                        FAST_COUNT(expect_state)>=1) {
+                        uint64_t next=FAST_PACK(expected_gen,0,FAST_COUNT(expect_state)-1);
+                        if (atomic_compare_exchange_strong_explicit(&fs->fast_state,&expect_state,next,
+                                memory_order_acquire,memory_order_relaxed)) {
+                            if (__builtin_expect(sema_stats_enabled,0))
+                                atomic_fetch_add_explicit(&acquired,1,memory_order_relaxed);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
     Sema *s=lookup_and_lock(id);
     if (!s) return ERR(3);
@@ -263,6 +388,21 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
         uint64_t cur=atomic_load_explicit(&fs->fast_state,memory_order_acquire);
         int32_t max_val=atomic_load_explicit(&fs->maximum,memory_order_relaxed);
         while (FAST_GEN(cur)==expected_gen && !(cur & FAST_HAS_WAITERS)) {
+#ifdef __APPLE__
+            if (cur & FAST_SINGLE_WAITER) {
+                if (count>max_val) break;
+                uint64_t next=FAST_PACK(expected_gen,0,count-1);
+                if (atomic_compare_exchange_weak_explicit(&fs->fast_state,&cur,next,
+                        memory_order_acq_rel,memory_order_acquire)) {
+                    atomic_store_explicit(&fs->single_result,0,memory_order_release);
+                    dispatch_semaphore_signal(fs->single_dsem);
+                    if (__builtin_expect(sema_stats_enabled,0))
+                        atomic_fetch_add_explicit(&signaled,1,memory_order_relaxed);
+                    return 0;
+                }
+                continue;
+            }
+#endif
             int32_t cnt=FAST_COUNT(cur);
             if (count>max_val-cnt) break;
             uint64_t next=FAST_PACK(expected_gen,0,cnt+count);
@@ -312,8 +452,17 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
     if (count>atomic_load_explicit(&s->maximum,memory_order_relaxed)) result=ERR(22);
     else {
         /* Clear live_gen before waking waiters so concurrent fast-path callers fall back to s->lock. */
-        atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
+        uint64_t prev=atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
         int32_t n=wake_all(s,ERR(85));
+#ifdef __APPLE__
+        if (prev & FAST_SINGLE_WAITER) {
+            atomic_store_explicit(&s->single_result,ERR(85),memory_order_release);
+            dispatch_semaphore_signal(s->single_dsem);
+            ++n;
+        }
+#else
+        (void)prev;
+#endif
         if (waiters) *waiters=n;
         s->count=count<0 ? s->initial : count;
         publish_count_locked(s);
@@ -325,9 +474,17 @@ static ABI int32_t sem_delete(uint32_t id) {
     Sema *s=lookup_and_lock(id);
     if (!s) return ERR(3);
     s->deleted=1;
-    atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
+    uint64_t prev=atomic_exchange_explicit(&s->fast_state,0,memory_order_acq_rel);
     atomic_fetch_add_explicit(&deleted,1,memory_order_relaxed);
     wake_all(s,ERR(13));
+#ifdef __APPLE__
+    if (prev & FAST_SINGLE_WAITER) {
+        atomic_store_explicit(&s->single_result,ERR(13),memory_order_release);
+        dispatch_semaphore_signal(s->single_dsem);
+    }
+#else
+    (void)prev;
+#endif
     pthread_mutex_unlock(&s->lock);
     return 0;
 }

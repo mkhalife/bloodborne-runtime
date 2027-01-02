@@ -163,7 +163,8 @@ struct PsoCache::Impl {
     id<MTLBinaryArchive> archive; ///< the archive loaded at startup (or an empty one); nil: none
     std::mutex archive_mutex;     ///< guards the members up to `stop`
     u64 loaded_archive_bytes{};   ///< size of `archive_path` on disk
-    u64 min_replace{};            ///< minimum descriptors required to replace a warm archive
+    u64 disk_count{};             ///< authoritative pipeline count in the on-disk archive
+    u64 min_replace{};            ///< minimum descriptors required to replace an existing archive
     u64 last_written_count{};     ///< descriptors written by the most recent WriteArchive()
     NSMutableOrderedSet* recorded = [NSMutableOrderedSet orderedSet]; ///< deduplicated descriptors
     u64 recorded_hits{};          ///< unique descriptors served from the loaded archive
@@ -186,9 +187,7 @@ struct PsoCache::Impl {
 };
 
 namespace {
-constexpr u64 kWarmArchiveMinBytes = 1ull << 20;   ///< 1 MiB fallback when no .count sidecar exists
-constexpr u64 kMinReplaceFallbackDescriptors = 64; ///< fallback floor for legacy warm archives
-constexpr u64 kStaleReplaceDescriptors = 64;       ///< descriptors before stale-archive override
+constexpr u64 kMinReplaceFallbackDescriptors = 64; ///< fallback floor when .count is missing
 
 std::filesystem::path CountPath(const std::filesystem::path& archive_path) {
     return std::filesystem::path{archive_path}.concat(".count");
@@ -252,14 +251,10 @@ bool PsoCache::Impl::ShouldDefer() const {
     if (warm_archive_protected && !warm_populated_this_run) {
         return true;
     }
-    if (min_replace == 0 || recorded.count >= min_replace) {
-        return false;
+    if (min_replace > 0 && recorded.count < min_replace) {
+        return true;
     }
-    if (!warm_archive_active && recorded.count >= kStaleReplaceDescriptors &&
-        recorded_hits * 10 < recorded.count) {
-        return false;
-    }
-    return true;
+    return false;
 }
 
 #if TARGET_OS_IOS
@@ -361,14 +356,15 @@ PsoCache::PsoCache(Device& device_, std::filesystem::path cache_dir)
             const auto sz = std::filesystem::file_size(archive_path, size_ec);
             impl->loaded_archive_bytes = size_ec ? 0 : sz;
             const CountInfo prev = ReadCountInfo(count_path);
-            if (prev.count > 0 && prev.warm) {
-                impl->warm_archive_active = true;
+            if (prev.count > 0) {
+                impl->disk_count = prev.count;
                 impl->min_replace = prev.count;
+                impl->warm_archive_active = prev.warm;
             } else {
-                impl->min_replace = prev.count > 0 ? prev.count / 2
-                                  : impl->loaded_archive_bytes >= kWarmArchiveMinBytes
-                                        ? kMinReplaceFallbackDescriptors
-                                        : 0;
+                const u64 fallback =
+                    std::max<u64>(kMinReplaceFallbackDescriptors, impl->loaded_archive_bytes / 16384);
+                impl->disk_count = fallback;
+                impl->min_replace = fallback;
             }
         } else if (!archive && exists) {
             // Another device or OS build, or a damaged file: start over.
@@ -578,6 +574,7 @@ bool PsoCache::FinishWarmArchive(bool complete) {
                 // Persist and enforce the full written floor without stale-archive override across
                 // restarts; retaining `recorded` below keeps warmed descriptors in later play writes.
                 impl->warm_archive_active = true;
+                impl->disk_count = std::max(impl->disk_count, impl->last_written_count);
                 impl->min_replace = std::max(impl->min_replace, impl->last_written_count);
                 ok = complete && no_add_failures;
             } else {
@@ -589,13 +586,14 @@ bool PsoCache::FinishWarmArchive(bool complete) {
             const u64 cur_count = std::max(ReadCountInfo(CountPath(archive_path)).count, recorded_count);
             WriteCount(CountPath(archive_path), cur_count, true);
             impl->warm_archive_active = true;
+            impl->disk_count = std::max(impl->disk_count, cur_count);
             impl->min_replace = std::max(impl->min_replace, cur_count);
             ok = true;
         }
         if (ok) {
             // Keep deduplicated warm descriptors so later play writes in this session preserve
             // every warmed pipeline alongside newly compiled ones (SharedLibrary stays resident).
-            impl->warm_populated_this_run = true;
+            impl->warm_populated_this_run = (recorded_count >= impl->disk_count);
         } else {
             [impl->recorded removeAllObjects];
             impl->recorded_hits = 0;
@@ -616,6 +614,8 @@ void PsoCache::SetWarmArchiveProtected(bool protected_) {
 bool PsoCache::WriteArchive(bool warm_flush) {
     NSOrderedSet* descriptors = nil;
     u64 unwritten = 0;
+    u64 existing_floor = 0;
+    bool enforce_floor = false;
     {
         std::scoped_lock lock{impl->archive_mutex};
         if (!impl->archive || (impl->unwritten == 0 && !warm_flush)) {
@@ -624,7 +624,9 @@ bool PsoCache::WriteArchive(bool warm_flush) {
         if (warm_flush && impl->recorded.count == 0) {
             return true;
         }
-        // Preserve a warm archive across short sessions (e.g. title-screen background flushes);
+        existing_floor = std::max(impl->disk_count, impl->min_replace);
+        enforce_floor = archive_loaded && existing_floor > 0;
+        // Preserve any loaded archive across short sessions (e.g. title-screen background flushes);
         // unwritten stays pending until ShouldDefer() clears.
         if (!warm_flush && impl->ShouldDefer()) {
             if (!impl->shrink_guard_logged) {
@@ -647,6 +649,13 @@ bool PsoCache::WriteArchive(bool warm_flush) {
             }
             return true;
         }
+        if (warm_flush && enforce_floor && impl->recorded.count < impl->disk_count) {
+            LOG_WARNING(Render,
+                        "Metal binary archive: shrink guard blocked warm overwrite ({} < existing {})",
+                        impl->recorded.count, impl->disk_count);
+            impl->last_write = Clock::now();
+            return true;
+        }
         descriptors = [impl->recorded copy];
         unwritten = impl->unwritten;
     }
@@ -655,6 +664,7 @@ bool PsoCache::WriteArchive(bool warm_flush) {
     u64 add_failures = 0;
     u64 written_count = 0;
     u64 new_bytes = 0;
+    bool blocked_by_shrink_guard = false;
     @autoreleasepool {
         NSError* ns_error = nil;
         id<MTLBinaryArchive> fresh =
@@ -690,28 +700,39 @@ bool PsoCache::WriteArchive(bool warm_flush) {
             }
         }
         if (fresh) {
-            std::error_code ec;
-            const std::filesystem::path temp = archive_path.string() + ".tmp";
-            std::filesystem::remove(temp, ec);
-            ns_error = nil;
-            const BOOL ok = [fresh
-                serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:temp.c_str()]]
-                         error:&ns_error];
-            if (ok) {
-                std::error_code rm_ec;
-                std::filesystem::remove(CountPath(archive_path), rm_ec);
-                std::filesystem::rename(temp, archive_path, ec);
-            }
-            if (!ok || ec) {
-                error = ok ? ec.message() : FirstLine(ns_error);
-                std::filesystem::remove(temp, ec);
+            const u64 candidate_count =
+                descriptors.count > add_failures ? (descriptors.count - add_failures) : 0;
+            const u64 live_disk_count =
+                std::max(existing_floor, ReadCountInfo(CountPath(archive_path)).count);
+            if (candidate_count == 0 || (enforce_floor && candidate_count < live_disk_count)) {
+                LOG_WARNING(Render,
+                            "Metal binary archive: shrink guard blocked overwrite ({} < existing "
+                            "{}, {} add failures)",
+                            candidate_count, live_disk_count, add_failures);
+                blocked_by_shrink_guard = true;
             } else {
-                written_count = descriptors.count - add_failures;
-                WriteCount(CountPath(archive_path), written_count,
-                           warm_flush || impl->warm_archive_active);
-                std::error_code size_ec;
-                const auto sz = std::filesystem::file_size(archive_path, size_ec);
-                new_bytes = size_ec ? 0 : sz;
+                std::error_code ec;
+                const std::filesystem::path temp = archive_path.string() + ".tmp";
+                std::filesystem::remove(temp, ec);
+                ns_error = nil;
+                const BOOL ok = [fresh
+                    serializeToURL:[NSURL
+                                       fileURLWithPath:[NSString stringWithUTF8String:temp.c_str()]]
+                             error:&ns_error];
+                if (ok) {
+                    std::filesystem::rename(temp, archive_path, ec);
+                }
+                if (!ok || ec) {
+                    error = ok ? ec.message() : FirstLine(ns_error);
+                    std::filesystem::remove(temp, ec);
+                } else {
+                    written_count = candidate_count;
+                    WriteCount(CountPath(archive_path), written_count,
+                               warm_flush || impl->warm_archive_active);
+                    std::error_code size_ec;
+                    const auto sz = std::filesystem::file_size(archive_path, size_ec);
+                    new_bytes = size_ec ? 0 : sz;
+                }
             }
         }
     }
@@ -722,6 +743,9 @@ bool PsoCache::WriteArchive(bool warm_flush) {
     }
     std::scoped_lock lock{impl->archive_mutex};
     impl->last_write = std::chrono::steady_clock::now(); // failures back off too
+    if (blocked_by_shrink_guard) {
+        return true;
+    }
     if (!error.empty()) {
         ++counters.archive_write_failures;
         if (error != impl->last_error) {
@@ -735,8 +759,8 @@ bool PsoCache::WriteArchive(bool warm_flush) {
     impl->unwritten -= unwritten;
     impl->loaded_archive_bytes = new_bytes;
     impl->last_written_count = written_count;
-    impl->min_replace =
-        (warm_flush || impl->warm_archive_active) ? written_count : written_count / 2;
+    impl->disk_count = written_count;
+    impl->min_replace = written_count;
     impl->shrink_guard_logged = false;
     // One line per write (scheduled by WriterLoop or triggered by Flush): whether the archive
     // serves the session (hits) or pipelines still compile.
