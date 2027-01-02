@@ -77,7 +77,17 @@
  *     and bbcpu_call_abi on ABI path.
  *
  *   0x21692e0 (0x08f B,  143 B): CG::GraphicsContext::setPixelTextures
+ *   0x2168f60 (0x08f B,  143 B): CG::GraphicsContext::setDomainTextures
  *     Branchless 128-bit dirty-mask OR matching exact x86 sar/andn/shl semantics.
+ *
+ *   0x0e557f0 (0x46e B, 1134 B): FD4::MaterialTextures::bindOverride
+ *   0x0e553b0 (0x43e B, 1086 B): FD4::MaterialTextures::bind
+ *     Binds PS/DS textures, optional override lookup, UV transform CB upload, and optional
+ *     fast-path dispatch through verified wrapper getters (0x1d84520, 0x21cd8e0).
+ *
+ *   0x227e230 (0x243 B,  579 B): FD4::SceneNode::collect
+ *     Early-outs, occlusion/frustum checks, serial or parallel child dispatch (0x21b6f10),
+ *     and item collection.
  *
  *   0x2169370 (0x061 B,   97 B): CG::GraphicsContext::setPixelConstantBuffers
  *   0x2168ff0 (0x061 B,   97 B): CG::GraphicsContext::setDomainConstantBuffers
@@ -173,6 +183,9 @@
 #endif
 
 #pragma STDC FP_CONTRACT OFF
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 
 #ifdef BB_HAVE_BBCPU
 enum {
@@ -306,6 +319,23 @@ enum {
 
     ENG_SET_PIXEL_TEX_OFFSET = 0x21692e0u,
     ENG_SET_PIXEL_TEX_SIZE = 0x08fu, /* 143 bytes */
+    ENG_SET_DOMAIN_TEX_OFFSET = 0x2168f60u,
+    ENG_SET_DOMAIN_TEX_SIZE = 0x08fu, /* 143 bytes */
+    ENG_MAT_TEX_APPLY_OV_OFFSET = 0x0e557f0u,
+    ENG_MAT_TEX_APPLY_OV_SIZE = 0x46eu, /* 1134 bytes */
+    ENG_MAT_TEX_APPLY_OFFSET = 0x0e553b0u,
+    ENG_MAT_TEX_APPLY_SIZE = 0x43eu, /* 1086 bytes */
+    ENG_SCENE_NODE_COLLECT_OFFSET = 0x227e230u,
+    ENG_SCENE_NODE_COLLECT_SIZE = 0x243u, /* 579 bytes */
+    ENG_SCENE_NODE_JOB_VT_OFFSET = 0x5360ea0u,
+    ENG_SCENE_NODE_PAR_DISPATCH_OFFSET = 0x21b6f10u,
+    ENG_SCENE_NODE_G1_OFFSET = 0x513ad18u,
+    ENG_SCENE_NODE_G2_OFFSET = 0x513ad1bu,
+    ENG_SCENE_NODE_G3_OFFSET = 0x5540dd3u,
+    ENG_WRAP_GETTER_A_OFFSET = 0x1d84520u,
+    ENG_WRAP_GETTER_A_SIZE = 0x012u, /* 18 bytes */
+    ENG_WRAP_GETTER_B_OFFSET = 0x21cd8e0u,
+    ENG_WRAP_GETTER_B_SIZE = 0x010u, /* 16 bytes */
     ENG_SET_PIXEL_CB_OFFSET = 0x2169370u,
     ENG_SET_PIXEL_CB_SIZE = 0x061u, /* 97 bytes */
     ENG_SET_DOMAIN_CB_OFFSET = 0x2168ff0u,
@@ -490,6 +520,12 @@ static const uint64_t ENG_FD4_RESNAME_EQUALS_FNV1A = 0x1e922d78b9c1df0aull;
 static const uint64_t ENG_EVENT_FLAG_GET_FNV1A = 0xe630623fa919a0acull;
 static const uint64_t ENG_HASHSET13_SCAN_FNV1A = 0xa34f43fd994f3849ull;
 static const uint64_t ENG_SET_PIXEL_TEX_FNV1A = 0xa0147d11727a5a94ull;
+static const uint64_t ENG_SET_DOMAIN_TEX_FNV1A = 0xf96200fa2345fda2ull;
+static const uint64_t ENG_MAT_TEX_APPLY_OV_FNV1A = 0xb8c74aa5531a1b25ull;
+static const uint64_t ENG_MAT_TEX_APPLY_FNV1A = 0x74ed050f7f39defcull;
+static const uint64_t ENG_SCENE_NODE_COLLECT_FNV1A = 0x92b6e0b2c868a2ecull;
+static const uint64_t ENG_WRAP_GETTER_A_FNV1A = 0x564517c84ebbfdaaull;
+static const uint64_t ENG_WRAP_GETTER_B_FNV1A = 0x22d1da48f4ea4db7ull;
 static const uint64_t ENG_SET_PIXEL_CB_FNV1A = 0x2fc36f204ae99e0bull;
 static const uint64_t ENG_SET_DOMAIN_CB_FNV1A = 0x2a04bfca7212bbc6ull;
 static const uint64_t ENG_SET_VERTEX_CB_FNV1A = 0x5afaf92d056374f8ull;
@@ -547,6 +583,12 @@ static int g_has_nop_leaf = 0;
 static int g_has_heap_mgr_fast = 0;
 static int g_has_fmt_bytes = 0;
 static int g_has_set_pixel_cb = 0;
+static int g_has_set_pixel_tex = 0;
+static int g_has_set_domain_tex = 0;
+static int g_has_set_domain_cb = 0;
+static int g_has_update_cb = 0;
+static int g_has_wrap_getter_a = 0;
+static int g_has_wrap_getter_b = 0;
 static int g_has_mat_has_x = 0;
 static int g_has_draw_mesh = 0;
 static int g_has_mat_leaf_21c5860 = 0;
@@ -582,6 +624,10 @@ static _Atomic uint64_t g_resname_equals_calls = 0;
 static _Atomic uint64_t g_event_flag_get_calls = 0;
 static _Atomic uint64_t g_hashset13_scan_calls = 0;
 static _Atomic uint64_t g_set_pixel_tex_calls = 0;
+static _Atomic uint64_t g_set_domain_tex_calls = 0;
+static _Atomic uint64_t g_mat_tex_override_calls = 0;
+static _Atomic uint64_t g_mat_tex_bind_calls = 0;
+static _Atomic uint64_t g_scene_node_collect_calls = 0;
 static _Atomic uint64_t g_set_pixel_cb_calls = 0;
 static _Atomic uint64_t g_set_domain_cb_calls = 0;
 static _Atomic uint64_t g_set_vertex_cb_calls = 0;
@@ -2863,8 +2909,9 @@ static void native_hashset13_scan_rc(BbCpu *cpu) {
     regs->rip = engine_pop_ret_rc(regs);
 }
 
-/* Exact equivalent of 0x21692e0 (CG::GraphicsContext::setPixelTextures). */
-static void set_pixel_textures_core(uint8_t *ctx, uint32_t start_slot, uint32_t count) {
+/* Shared exact equivalent of 0x21692e0 (setPixelTextures) and 0x2168f60 (setDomainTextures). */
+static void set_stage_textures_core(uint8_t *ctx, uint32_t start_slot, uint32_t count,
+                                    size_t off_lo, size_t off_hi) {
     const uint64_t s = (uint64_t)start_slot;
     const uint64_t c = (uint64_t)count;
     const uint64_t end = c + s;
@@ -2882,24 +2929,43 @@ static void set_pixel_textures_core(uint8_t *ctx, uint32_t start_slot, uint32_t 
     const uint64_t lo_mask = (((1ull << (lo_len & 63u)) + ~(lo_len >> 6)) << (lo_start & 63u));
     const uint64_t hi_mask = (((1ull << (hi_len & 63u)) + ~(hi_len >> 6)) << (hi_start & 63u));
 
-    engine_store_u64(ctx + 0x1968u, engine_load_u64(ctx + 0x1968u) | lo_mask);
-    engine_store_u64(ctx + 0x1970u, engine_load_u64(ctx + 0x1970u) | hi_mask);
+    engine_store_u64(ctx + off_lo, engine_load_u64(ctx + off_lo) | lo_mask);
+    engine_store_u64(ctx + off_hi, engine_load_u64(ctx + off_hi) | hi_mask);
 }
 
 static ABI void native_set_pixel_textures(void *ctx, uint32_t unused, uint32_t start_slot,
                                           uint32_t count) {
     (void)unused;
     atomic_fetch_add_explicit(&g_set_pixel_tex_calls, 1u, memory_order_relaxed);
-    set_pixel_textures_core((uint8_t *)ctx, start_slot, count);
+    set_stage_textures_core((uint8_t *)ctx, start_slot, count, 0x1968u, 0x1970u);
 }
 
 static void native_set_pixel_textures_rc(BbCpu *cpu) {
     BbGuestRegs *regs = bbcpu_rc_regs(cpu);
     bbcpu_note_native_call_cpu(cpu);
     atomic_fetch_add_explicit(&g_set_pixel_tex_calls, 1u, memory_order_relaxed);
-    set_pixel_textures_core((uint8_t *)(uintptr_t)regs->r[7],
+    set_stage_textures_core((uint8_t *)(uintptr_t)regs->r[7],
                             (uint32_t)regs->r[2],
-                            (uint32_t)regs->r[1]);
+                            (uint32_t)regs->r[1],
+                            0x1968u, 0x1970u);
+    regs->rip = engine_pop_ret_rc(regs);
+}
+
+static ABI void native_set_domain_textures(void *ctx, uint32_t unused, uint32_t start_slot,
+                                           uint32_t count) {
+    (void)unused;
+    atomic_fetch_add_explicit(&g_set_domain_tex_calls, 1u, memory_order_relaxed);
+    set_stage_textures_core((uint8_t *)ctx, start_slot, count, 0x0ce8u, 0x0cf0u);
+}
+
+static void native_set_domain_textures_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_set_domain_tex_calls, 1u, memory_order_relaxed);
+    set_stage_textures_core((uint8_t *)(uintptr_t)regs->r[7],
+                            (uint32_t)regs->r[2],
+                            (uint32_t)regs->r[1],
+                            0x0ce8u, 0x0cf0u);
     regs->rip = engine_pop_ret_rc(regs);
 }
 
@@ -7396,6 +7462,386 @@ static int draw_mesh_allowed(void) {
     return 1;
 }
 
+/* Dispatch vtable[0x18](obj) with optional shortcut through verified wrapper getter 0x1d84520. */
+static inline uint64_t eng_vcall1_18_fast(BbCpu *cpu, uint64_t obj) {
+    const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obj);
+    const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x18u));
+    if (g_has_wrap_getter_a && fn == g_engine_image_base + ENG_WRAP_GETTER_A_OFFSET) {
+        const uint64_t inner = engine_load_u64((const uint8_t *)(uintptr_t)(obj + 0x10u));
+        if (inner == 0u) return 0u;
+        const uint64_t ivt = engine_load_u64((const uint8_t *)(uintptr_t)inner);
+        const uint64_t ifn = engine_load_u64((const uint8_t *)(uintptr_t)(ivt + 0x18u));
+        return eng_call_abi1(cpu, (uintptr_t)ifn, inner);
+    }
+    return eng_call_abi1(cpu, (uintptr_t)fn, obj);
+}
+
+/* Dispatch vtable[0x18](obj, slot) with optional shortcut through verified wrapper getter 0x21cd8e0. */
+static inline uint64_t eng_vcall2_18_fast(BbCpu *cpu, uint64_t obj, uint32_t slot) {
+    const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)obj);
+    const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x18u));
+    if (g_has_wrap_getter_b && fn == g_engine_image_base + ENG_WRAP_GETTER_B_OFFSET) {
+        const uint64_t arr = engine_load_u64((const uint8_t *)(uintptr_t)(obj + 0x18u));
+        if (arr == 0u) return 0u;
+        const uint64_t inner = engine_load_u64((const uint8_t *)(uintptr_t)(arr + (uint64_t)slot * 8u));
+        if (inner == 0u) return 0u;
+        const uint64_t ivt = engine_load_u64((const uint8_t *)(uintptr_t)inner);
+        const uint64_t ifn = engine_load_u64((const uint8_t *)(uintptr_t)(ivt + 0x18u));
+        return eng_call_abi1(cpu, (uintptr_t)ifn, inner);
+    }
+    return eng_call_abi2(cpu, (uintptr_t)fn, obj, (uint64_t)slot);
+}
+
+/* Shared exact equivalent of 0x0e557f0 (override variant) and 0x0e553b0 (plain variant). */
+static uint8_t material_textures_bind_core(BbCpu *cpu, uint8_t *self, uint8_t *param,
+                                           uint8_t *override_obj, int has_override) {
+    const uint64_t base = g_engine_image_base;
+    const uint64_t ctx_holder = engine_load_u64(param + 0x08u);
+    uint8_t *ctx_wrap = (uint8_t *)(uintptr_t)engine_load_u64((const uint8_t *)(uintptr_t)ctx_holder);
+
+    const uint64_t begin = engine_load_u64(self + 0x08u);
+    const uint64_t end = engine_load_u64(self + 0x10u);
+    const int64_t diff_q = (int64_t)(end - begin) >> 3;
+    const int32_t count = (int32_t)((uint64_t)diff_q * 0x6db6db6db6db6db7ull);
+
+    _Alignas(16) float uv_table[25][4];
+    memset(uv_table, 0, sizeof(uv_table));
+    int has_domain = 0;
+
+    if (count > 0) {
+        size_t off = 0u;
+        for (int32_t i = 0; i < count; ++i, off += 0x38u) {
+            const uint8_t *arr = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x08u);
+            const uint8_t *ent = arr + off;
+            const uint32_t slot = engine_load_u32(ent + 0x00u);
+
+            uint64_t tex_obj = 0u;
+            if (has_override) {
+                const uint32_t ov_idx = engine_load_u32(ent + 0x28u);
+                tex_obj = eng_vcall2_18_fast(cpu, (uint64_t)(uintptr_t)override_obj, ov_idx);
+                if (tex_obj == 0u) {
+                    const uint8_t *arr2 = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x08u);
+                    const uint64_t tex_ref = engine_load_u64(arr2 + off + 0x08u);
+                    tex_obj = eng_vcall1_18_fast(cpu, tex_ref);
+                }
+            } else {
+                const uint64_t tex_ref = engine_load_u64(ent + 0x08u);
+                tex_obj = eng_vcall1_18_fast(cpu, tex_ref);
+            }
+
+            const uint8_t *arr_k = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x08u);
+            const uint8_t *ent_k = arr_k + off;
+            const uint32_t kind = engine_load_u32(ent_k + 0x10u);
+            if (kind == 8u && param[0xf4u] != 0u) {
+                continue;
+            }
+
+            const uint64_t tex_handle = eng_vcall1_18_fast(cpu, tex_obj);
+            engine_store_u64(ctx_wrap + 0x788u + (uint64_t)slot * 8u, tex_handle);
+
+            const uint32_t ps_min = engine_load_u32(ctx_wrap + 0x960u);
+            engine_store_u32(ctx_wrap + 0x960u, ps_min >= slot ? slot : ps_min);
+            const uint32_t next_slot = slot + 1u;
+            const uint32_t ps_max = engine_load_u32(ctx_wrap + 0x964u);
+            engine_store_u32(ctx_wrap + 0x964u, ps_max <= next_slot ? next_slot : ps_max);
+
+            uint8_t *gfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
+            if (g_has_set_pixel_tex) {
+                set_stage_textures_core(gfx, slot, 1u, 0x1968u, 0x1970u);
+            } else {
+                uint64_t tmp_handle = tex_handle;
+                eng_call_abi5(cpu, base + ENG_SET_PIXEL_TEX_OFFSET,
+                              (uint64_t)(uintptr_t)gfx,
+                              (uint64_t)(uintptr_t)(gfx + 0xb730u),
+                              (uint64_t)slot, 1u, (uint64_t)(uintptr_t)&tmp_handle);
+            }
+            engine_store_u64(gfx + 0xd128u + (uint64_t)slot * 8u, tex_handle);
+
+            if (kind == 0xbu || (param[0xf5u] != 0u && kind == 5u) || (ent_k[0x34u] & 4u) != 0u) {
+                engine_store_u64(ctx_wrap + 0xd58u + (uint64_t)slot * 8u, tex_handle);
+                const uint32_t ds_min = engine_load_u32(ctx_wrap + 0xf30u);
+                engine_store_u32(ctx_wrap + 0xf30u, ds_min >= slot ? slot : ds_min);
+                const uint32_t ds_max = engine_load_u32(ctx_wrap + 0xf34u);
+                engine_store_u32(ctx_wrap + 0xf34u, ds_max > next_slot ? ds_max : next_slot);
+
+                uint8_t *dgfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
+                if (g_has_set_domain_tex) {
+                    set_stage_textures_core(dgfx, slot, 1u, 0x0ce8u, 0x0cf0u);
+                } else {
+                    uint64_t tmp_handle = tex_handle;
+                    eng_call_abi5(cpu, base + ENG_SET_DOMAIN_TEX_OFFSET,
+                                  (uint64_t)(uintptr_t)dgfx,
+                                  (uint64_t)(uintptr_t)(dgfx + 0xb730u),
+                                  (uint64_t)slot, 1u, (uint64_t)(uintptr_t)&tmp_handle);
+                }
+                engine_store_u64(dgfx + 0xc738u + (uint64_t)slot * 8u, tex_handle);
+                has_domain = 1;
+            }
+
+            const uint8_t *arr_u = (const uint8_t *)(uintptr_t)engine_load_u64(self + 0x08u);
+            const uint8_t *ent_u = arr_u + off;
+            const int32_t cb_slot_chk = (int32_t)engine_load_u32(param + 0x28u);
+            if ((cb_slot_chk >= 0 && slot < 25u) || ent_u[0x2cu] != 0u) {
+                const float u_scale = engine_load_f32(ent_u + 0x14u);
+                const float v_scale = engine_load_f32(ent_u + 0x18u);
+                float t_v = (1.0f - v_scale) * 0.5f;
+                float t_u = (1.0f - u_scale) * 0.5f;
+                const uint32_t uv_mask = engine_load_u32(param + 0x4cu);
+                if (slot < 20u && ((uv_mask >> slot) & 1u)) {
+                    t_v = t_v + engine_load_f32(param + 0x54u + (uint64_t)slot * 8u);
+                    t_u = t_u + engine_load_f32(param + 0x50u + (uint64_t)slot * 8u);
+                }
+                int32_t dst_slot = (int32_t)engine_load_u32(ent_u + 0x30u);
+                if (dst_slot == -1) dst_slot = (int32_t)slot;
+                if (dst_slot >= 0 && dst_slot <= 24) {
+                    uv_table[dst_slot][0] = u_scale;
+                    uv_table[dst_slot][1] = v_scale;
+                    uv_table[dst_slot][2] = t_u;
+                    uv_table[dst_slot][3] = t_v;
+                }
+            }
+        }
+    }
+
+    if ((int32_t)engine_load_u32(param + 0x28u) >= 0) {
+        const uint64_t cb_handle = eng_vcall1_18_fast(cpu, (uint64_t)(uintptr_t)param);
+        uint8_t *gfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
+        if (g_has_update_cb) {
+            update_const_buf_core(cpu, gfx, gfx + 0xb730u, (uint8_t *)(uintptr_t)cb_handle,
+                                  0u, 0ull, uv_table, 0u, 0u, 0u);
+        } else {
+            const uint64_t gpr[6] = {
+                (uint64_t)(uintptr_t)gfx,
+                (uint64_t)(uintptr_t)(gfx + 0xb730u),
+                cb_handle,
+                0u,
+                0u,
+                (uint64_t)(uintptr_t)uv_table,
+            };
+            const uint64_t stack_args[2] = {0u, 0u};
+            bbcpu_call_abi_ext(cpu, base + ENG_UPDATE_CB_OFFSET, 6, gpr, 2, stack_args, NULL);
+        }
+
+        const uint32_t ps_slot = engine_load_u32(param + 0x28u);
+        engine_store_u64(ctx_wrap + 0x968u + (uint64_t)ps_slot * 8u, cb_handle);
+        const uint32_t pcb_min = engine_load_u32(ctx_wrap + 0x9d8u);
+        engine_store_u32(ctx_wrap + 0x9d8u, pcb_min >= ps_slot ? ps_slot : pcb_min);
+        const uint32_t pcb_next = ps_slot + 1u;
+        const uint32_t pcb_max = engine_load_u32(ctx_wrap + 0x9dcu);
+        engine_store_u32(ctx_wrap + 0x9dcu, pcb_max > pcb_next ? pcb_max : pcb_next);
+
+        uint8_t *pgfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
+        uint64_t cb_arr = cb_handle;
+        if (g_has_set_pixel_cb) {
+            set_const_bufs_core(pgfx, ps_slot, 1u, &cb_arr, 0x1978u, 0x100000ull);
+        } else {
+            eng_call_abi5(cpu, base + ENG_SET_PIXEL_CB_OFFSET,
+                          (uint64_t)(uintptr_t)pgfx,
+                          (uint64_t)(uintptr_t)(pgfx + 0xb730u),
+                          (uint64_t)ps_slot, 1u, (uint64_t)(uintptr_t)&cb_arr);
+        }
+        engine_store_u64(pgfx + 0xd528u + (uint64_t)ps_slot * 8u, cb_arr);
+
+        if (has_domain) {
+            const uint32_t ds_slot = engine_load_u32(param + 0x28u);
+            engine_store_u64(ctx_wrap + 0xf38u + (uint64_t)ds_slot * 8u, cb_arr);
+            const uint32_t dcb_min = engine_load_u32(ctx_wrap + 0xfa8u);
+            engine_store_u32(ctx_wrap + 0xfa8u, dcb_min >= ds_slot ? ds_slot : dcb_min);
+            const uint32_t dcb_next = ds_slot + 1u;
+            const uint32_t dcb_max = engine_load_u32(ctx_wrap + 0xfacu);
+            engine_store_u32(ctx_wrap + 0xfacu, dcb_max > dcb_next ? dcb_max : dcb_next);
+
+            uint8_t *dgfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
+            if (g_has_set_domain_cb) {
+                set_const_bufs_core(dgfx, ds_slot, 1u, &cb_arr, 0x0cf8u, 0x40000ull);
+            } else {
+                eng_call_abi5(cpu, base + ENG_SET_DOMAIN_CB_OFFSET,
+                              (uint64_t)(uintptr_t)dgfx,
+                              (uint64_t)(uintptr_t)(dgfx + 0xb730u),
+                              (uint64_t)ds_slot, 1u, (uint64_t)(uintptr_t)&cb_arr);
+            }
+            engine_store_u64(dgfx + 0xcb38u + (uint64_t)ds_slot * 8u, cb_arr);
+        }
+    }
+    return 1u;
+}
+
+static ABI uint8_t native_mat_tex_override(void *self, void *param, void *override_obj) {
+    atomic_fetch_add_explicit(&g_mat_tex_override_calls, 1u, memory_order_relaxed);
+    return material_textures_bind_core(NULL, (uint8_t *)self, (uint8_t *)param,
+                                       (uint8_t *)override_obj, 1);
+}
+
+static void native_mat_tex_override_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_mat_tex_override_calls, 1u, memory_order_relaxed);
+    r->r[0] = (uint64_t)material_textures_bind_core(cpu,
+                                                    (uint8_t *)(uintptr_t)r->r[7],
+                                                    (uint8_t *)(uintptr_t)r->r[6],
+                                                    (uint8_t *)(uintptr_t)r->r[2],
+                                                    1);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+static ABI uint8_t native_mat_tex_bind(void *self, void *param) {
+    atomic_fetch_add_explicit(&g_mat_tex_bind_calls, 1u, memory_order_relaxed);
+    return material_textures_bind_core(NULL, (uint8_t *)self, (uint8_t *)param, NULL, 0);
+}
+
+static void native_mat_tex_bind_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_mat_tex_bind_calls, 1u, memory_order_relaxed);
+    r->r[0] = (uint64_t)material_textures_bind_core(cpu,
+                                                    (uint8_t *)(uintptr_t)r->r[7],
+                                                    (uint8_t *)(uintptr_t)r->r[6],
+                                                    NULL,
+                                                    0);
+    r->rip = engine_pop_ret_rc(r);
+}
+
+/* Exact equivalent of 0x227e230 (FD4::SceneNode::collect). */
+static void scene_node_collect_core(BbCpu *cpu, uint8_t *node, uint8_t *collector) {
+    if (node[0xf4u] == 0u && engine_load_u64(node + 0x30u) == engine_load_u64(node + 0x28u)) {
+        return;
+    }
+    const uint64_t mask = engine_load_u64(collector + 0x08u);
+    const uint32_t lo = (uint32_t)mask;
+    const uint32_t hi = (uint32_t)(mask >> 32);
+    if ((lo & engine_load_u32(node + 0xe8u)) == 0u ||
+        (hi & engine_load_u32(node + 0xecu)) == 0u) {
+        return;
+    }
+
+    const uint64_t cvt0 = engine_load_u64(collector);
+    const uint64_t cfn30 = engine_load_u64((const uint8_t *)(uintptr_t)(cvt0 + 0x30u));
+    if ((uint8_t)eng_call_abi1(cpu, (uintptr_t)cfn30, (uint64_t)(uintptr_t)collector) != 0u) {
+        const uint64_t occ = engine_load_u64(node + 0x18u);
+        if (occ != 0u) {
+            const int32_t occ_frame = (int32_t)engine_load_u32((const uint8_t *)(uintptr_t)(occ + 0x4cu));
+            const uint64_t occ_mgr = engine_load_u64((const uint8_t *)(uintptr_t)(occ + 0x18u));
+            const int32_t cur_frame = (int32_t)engine_load_u32((const uint8_t *)(uintptr_t)(occ_mgr + 0x178u));
+            if (occ_frame <= cur_frame &&
+                (int32_t)engine_load_u32((const uint8_t *)(uintptr_t)(occ + 0x88u)) < 3) {
+                return;
+            }
+        }
+    }
+
+    const uint64_t cvt1 = engine_load_u64(collector);
+    const uint64_t cfn20_a = engine_load_u64((const uint8_t *)(uintptr_t)(cvt1 + 0x20u));
+    if ((uint8_t)eng_call_abi2(cpu, (uintptr_t)cfn20_a, (uint64_t)(uintptr_t)collector,
+                               (uint64_t)(uintptr_t)(node + 0xb0u)) == 0u) {
+        return;
+    }
+
+    const uint64_t base = g_engine_image_base;
+    const uint64_t ch_begin = engine_load_u64(node + 0x50u);
+    const uint64_t ch_end = engine_load_u64(node + 0x58u);
+    const int32_t n_children = (int32_t)((ch_end - ch_begin) >> 3);
+    if (n_children > 0) {
+        const uint8_t g1 = *(const uint8_t *)(uintptr_t)(base + ENG_SCENE_NODE_G1_OFFSET);
+        const uint8_t g2 = *(const uint8_t *)(uintptr_t)(base + ENG_SCENE_NODE_G2_OFFSET);
+        const uint8_t g3 = *(const uint8_t *)(uintptr_t)(base + ENG_SCENE_NODE_G3_OFFSET);
+        const int allow_par = (g1 == 0u || g2 == 0u) && (g3 != 0u) &&
+                              (engine_load_u32(node + 0xf0u) == 0u);
+        int did_par = 0;
+        if (allow_par) {
+            const uint64_t cvt_p = engine_load_u64(collector);
+            const uint64_t cfn40 = engine_load_u64((const uint8_t *)(uintptr_t)(cvt_p + 0x40u));
+            if ((uint8_t)eng_call_abi1(cpu, (uintptr_t)cfn40,
+                                       (uint64_t)(uintptr_t)collector) != 0u) {
+                if (cpu != NULL) {
+                    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+                    const uint64_t saved_rsp = r->r[4];
+                    uint64_t sp = saved_rsp - 48u;
+                    r->r[4] = sp;
+                    uint8_t *job = (uint8_t *)(uintptr_t)sp;
+                    uint8_t *rng = (uint8_t *)(uintptr_t)(sp + 24u);
+                    engine_store_u64(job + 0x00u, base + ENG_SCENE_NODE_JOB_VT_OFFSET);
+                    engine_store_u64(job + 0x08u, (uint64_t)(uintptr_t)node);
+                    engine_store_u64(job + 0x10u, (uint64_t)(uintptr_t)collector);
+                    engine_store_u32(rng + 0x00u, 0u);
+                    engine_store_u32(rng + 0x04u, (uint32_t)n_children);
+                    engine_store_u32(rng + 0x08u, 1u);
+                    eng_call_abi4(cpu, base + ENG_SCENE_NODE_PAR_DISPATCH_OFFSET,
+                                  (uint64_t)(uintptr_t)job, (uint64_t)(uintptr_t)rng, 0u, 1u);
+                    r->r[4] = saved_rsp;
+                } else {
+                    uint64_t job[3] = {
+                        base + ENG_SCENE_NODE_JOB_VT_OFFSET,
+                        (uint64_t)(uintptr_t)node,
+                        (uint64_t)(uintptr_t)collector,
+                    };
+                    uint32_t rng[3] = {0u, (uint32_t)n_children, 1u};
+                    eng_call_abi4(NULL, base + ENG_SCENE_NODE_PAR_DISPATCH_OFFSET,
+                                  (uint64_t)(uintptr_t)job, (uint64_t)(uintptr_t)rng, 0u, 1u);
+                }
+                did_par = 1;
+            }
+        }
+        if (!did_par) {
+            uint64_t p = engine_load_u64(node + 0x50u);
+            while (p != engine_load_u64(node + 0x58u)) {
+                const uint64_t child = engine_load_u64((const uint8_t *)(uintptr_t)p);
+                const uint64_t vt = engine_load_u64((const uint8_t *)(uintptr_t)child);
+                const uint64_t fn = engine_load_u64((const uint8_t *)(uintptr_t)(vt + 0x30u));
+                eng_call_abi2(cpu, (uintptr_t)fn, child, (uint64_t)(uintptr_t)collector);
+                p += 8u;
+            }
+        }
+    }
+
+    const uint64_t it_begin0 = engine_load_u64(node + 0x28u);
+    const uint64_t it_end0 = engine_load_u64(node + 0x30u);
+    if (it_end0 != it_begin0 &&
+        (lo & engine_load_u32(node + 0xe0u)) != 0u &&
+        (hi & engine_load_u32(node + 0xe4u)) != 0u) {
+        const uint64_t cvt2 = engine_load_u64(collector);
+        const uint64_t cfn20_b = engine_load_u64((const uint8_t *)(uintptr_t)(cvt2 + 0x20u));
+        if ((uint8_t)eng_call_abi2(cpu, (uintptr_t)cfn20_b, (uint64_t)(uintptr_t)collector,
+                                   (uint64_t)(uintptr_t)(node + 0x90u)) != 0u) {
+            const uint64_t it_begin = engine_load_u64(node + 0x28u);
+            const uint64_t it_end = engine_load_u64(node + 0x30u);
+            const uint64_t n_items = (uint64_t)((int64_t)(it_end - it_begin) >> 3);
+            for (uint64_t idx = 0u; idx < n_items; ++idx) {
+                const uint64_t arr = engine_load_u64(node + 0x28u);
+                const uint64_t slot_ptr = engine_load_u64((const uint8_t *)(uintptr_t)(arr + idx * 8u));
+                const uint64_t item = engine_load_u64((const uint8_t *)(uintptr_t)slot_ptr);
+                const uint64_t m = engine_load_u64((const uint8_t *)(uintptr_t)(item + 0x20u)) & mask;
+                if ((uint32_t)m != 0u && (uint32_t)(m >> 32) != 0u) {
+                    const uint64_t cvt3 = engine_load_u64(collector);
+                    const uint64_t cfn58 = engine_load_u64((const uint8_t *)(uintptr_t)(cvt3 + 0x58u));
+                    eng_call_abi2(cpu, (uintptr_t)cfn58, (uint64_t)(uintptr_t)collector, item);
+                }
+            }
+            const uint64_t cvt4 = engine_load_u64(collector);
+            const uint64_t cfn28_in = engine_load_u64((const uint8_t *)(uintptr_t)(cvt4 + 0x28u));
+            eng_call_abi1(cpu, (uintptr_t)cfn28_in, (uint64_t)(uintptr_t)collector);
+        }
+    }
+
+    const uint64_t cvt5 = engine_load_u64(collector);
+    const uint64_t cfn28_out = engine_load_u64((const uint8_t *)(uintptr_t)(cvt5 + 0x28u));
+    eng_call_abi1(cpu, (uintptr_t)cfn28_out, (uint64_t)(uintptr_t)collector);
+}
+
+static ABI void native_scene_node_collect(void *node, void *collector) {
+    atomic_fetch_add_explicit(&g_scene_node_collect_calls, 1u, memory_order_relaxed);
+    scene_node_collect_core(NULL, (uint8_t *)node, (uint8_t *)collector);
+}
+
+static void native_scene_node_collect_rc(BbCpu *cpu) {
+    BbGuestRegs *r = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    atomic_fetch_add_explicit(&g_scene_node_collect_calls, 1u, memory_order_relaxed);
+    scene_node_collect_core(cpu,
+                            (uint8_t *)(uintptr_t)r->r[7],
+                            (uint8_t *)(uintptr_t)r->r[6]);
+    r->rip = engine_pop_ret_rc(r);
+}
+
 /* The wide length fingerprint includes its five relative jump targets. */
 static const struct {
     uint32_t offset, size;
@@ -7425,6 +7871,10 @@ static const struct {
     {ENG_DRAW_MODEL_OFFSET, ENG_DRAW_MODEL_SIZE, ENG_DRAW_MODEL_FNV1A, (const void *)native_draw_model, native_draw_model_rc},
     {ENG_MAT_APPLY_OFFSET, ENG_MAT_APPLY_SIZE, ENG_MAT_APPLY_FNV1A, (const void *)native_mat_apply, native_mat_apply_rc},
     {ENG_DRAW_MESH_OFFSET, ENG_DRAW_MESH_SIZE, ENG_DRAW_MESH_FNV1A, (const void *)native_draw_mesh, native_draw_mesh_rc},
+    {ENG_SET_DOMAIN_TEX_OFFSET, ENG_SET_DOMAIN_TEX_SIZE, ENG_SET_DOMAIN_TEX_FNV1A, (const void *)native_set_domain_textures, native_set_domain_textures_rc},
+    {ENG_MAT_TEX_APPLY_OV_OFFSET, ENG_MAT_TEX_APPLY_OV_SIZE, ENG_MAT_TEX_APPLY_OV_FNV1A, (const void *)native_mat_tex_override, native_mat_tex_override_rc},
+    {ENG_MAT_TEX_APPLY_OFFSET, ENG_MAT_TEX_APPLY_SIZE, ENG_MAT_TEX_APPLY_FNV1A, (const void *)native_mat_tex_bind, native_mat_tex_bind_rc},
+    {ENG_SCENE_NODE_COLLECT_OFFSET, ENG_SCENE_NODE_COLLECT_SIZE, ENG_SCENE_NODE_COLLECT_FNV1A, (const void *)native_scene_node_collect, native_scene_node_collect_rc},
 };
 enum { ENG_EXTRA_COUNT = sizeof(engine_extra) / sizeof(engine_extra[0]) };
 
@@ -7479,6 +7929,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                       ENG_UPDATE_CB_FNV1A,
                                       (const void *)native_update_const_buf,
                                       native_update_const_buf_rc);
+    g_has_update_cb = cb;
     const int omi = engine_install_one(image_base, ENG_OCC_MARK_INVIS_OFFSET,
                                        ENG_OCC_MARK_INVIS_SIZE, ENG_OCC_MARK_INVIS_FNV1A,
                                        (const void *)native_occ_mark_invis,
@@ -7585,6 +8036,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                        ENG_SET_PIXEL_TEX_SIZE, ENG_SET_PIXEL_TEX_FNV1A,
                                        (const void *)native_set_pixel_textures,
                                        native_set_pixel_textures_rc);
+    g_has_set_pixel_tex = spt;
     const int spc = engine_install_one(image_base, ENG_SET_PIXEL_CB_OFFSET,
                                        ENG_SET_PIXEL_CB_SIZE, ENG_SET_PIXEL_CB_FNV1A,
                                        (const void *)native_set_pixel_cb,
@@ -7594,6 +8046,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                        ENG_SET_DOMAIN_CB_SIZE, ENG_SET_DOMAIN_CB_FNV1A,
                                        (const void *)native_set_domain_cb,
                                        native_set_domain_cb_rc);
+    g_has_set_domain_cb = sdc;
     const int svc = engine_install_one(image_base, ENG_SET_VERTEX_CB_OFFSET,
                                        ENG_SET_VERTEX_CB_SIZE, ENG_SET_VERTEX_CB_FNV1A,
                                        (const void *)native_set_vertex_cb,
@@ -7731,6 +8184,13 @@ void runtime_engine_native_load(uint64_t image_base) {
     g_has_mat_leaf_edf990 = engine_verify_hash(
         image_base, ENG_MAT_LEAF_EDF990_OFFSET, ENG_MAT_LEAF_EDF990_SIZE,
         ENG_MAT_LEAF_EDF990_FNV1A);
+    g_has_wrap_getter_a = engine_verify_hash(
+        image_base, ENG_WRAP_GETTER_A_OFFSET, ENG_WRAP_GETTER_A_SIZE,
+        ENG_WRAP_GETTER_A_FNV1A);
+    g_has_wrap_getter_b = engine_verify_hash(
+        image_base, ENG_WRAP_GETTER_B_OFFSET, ENG_WRAP_GETTER_B_SIZE,
+        ENG_WRAP_GETTER_B_FNV1A);
+    g_has_set_domain_tex = 0;
     g_has_draw_mesh = 0;
 
     int extra = 0;
@@ -7749,6 +8209,7 @@ void runtime_engine_native_load(uint64_t image_base) {
                                engine_extra[i].hash, engine_extra[i].native_fn, engine_extra[i].rc_fn)) {
             ++extra;
             if (engine_extra[i].offset == ENG_DRAW_MESH_OFFSET) g_has_draw_mesh = 1;
+            if (engine_extra[i].offset == ENG_SET_DOMAIN_TEX_OFFSET) g_has_set_domain_tex = 1;
         } else {
             printf("Engine native: unexpected code at 0x%x, left to the game\n", engine_extra[i].offset);
         }
@@ -7903,18 +8364,22 @@ void runtime_engine_native_report(void) {
     const uint64_t dm = atomic_load_explicit(&g_draw_model_calls, memory_order_relaxed);
     const uint64_t ma = atomic_load_explicit(&g_mat_apply_calls, memory_order_relaxed);
     const uint64_t dmesh = atomic_load_explicit(&g_draw_mesh_calls, memory_order_relaxed);
+    const uint64_t sdt = atomic_load_explicit(&g_set_domain_tex_calls, memory_order_relaxed);
+    const uint64_t mto = atomic_load_explicit(&g_mat_tex_override_calls, memory_order_relaxed);
+    const uint64_t mtb = atomic_load_explicit(&g_mat_tex_bind_calls, memory_order_relaxed);
+    const uint64_t snc = atomic_load_explicit(&g_scene_node_collect_calls, memory_order_relaxed);
     printf("Engine native: uploadConstants=%llu, yebisWrap=%llu, yebisFactor=%llu, "
            "frustumTestPlane=%llu, matApplyTextures=%llu, updateConstBuf=%llu, "
            "occMarkChildrenInvis=%llu, occUpdateQueryState=%llu, gparamBlendWorker=%llu, "
            "allocBucket=%llu, frustumTestAABB=%llu, gparamTableLookup=%llu, "
            "cullVolumeTestSphere=%llu, cullVolumeTestBox=%llu, paramLookupU32=%llu, "
            "paramLookupPtr3=%llu, resNameEq=%llu, resRepoFind=%llu, eventFlag=%llu, "
-           "hashset13=%llu, setTex=%llu, setCB=%llu/%llu/%llu, aabbObb=%llu, "
+           "hashset13=%llu, setTex=%llu/%llu, setCB=%llu/%llu/%llu, aabbObb=%llu, "
            "dlHeap=%llu/%llu/%llu, sort16=%llu, mutexInit=%llu, ret0=%llu, nop=%llu, "
            "commitVB=%llu, lightMutex=%llu/%llu, matHasX=%llu, matEnd=%llu, heapOfPtr=%llu, "
            "resMapFind=%llu, bindStage=%llu, zeroClear=%llu, applyClear=%llu, "
            "listFlag=%llu, vec88Find=%llu, vsnprintfW=%llu, mbWideLen=%llu, "
-           "drawModel=%llu, matApply=%llu, drawMesh=%llu\n",
+           "drawModel=%llu, matApply=%llu, drawMesh=%llu, matTex=%llu/%llu, sceneCollect=%llu\n",
            (unsigned long long)uc, (unsigned long long)yw, (unsigned long long)yf,
            (unsigned long long)ft, (unsigned long long)mt, (unsigned long long)cb,
            (unsigned long long)omi, (unsigned long long)oup, (unsigned long long)gbw,
@@ -7922,6 +8387,7 @@ void runtime_engine_native_report(void) {
            (unsigned long long)cs, (unsigned long long)cbv, (unsigned long long)plu,
            (unsigned long long)plp, (unsigned long long)rne, (unsigned long long)rrf,
            (unsigned long long)efg, (unsigned long long)hs13, (unsigned long long)spt,
+           (unsigned long long)sdt,
            (unsigned long long)spc, (unsigned long long)sdc, (unsigned long long)svc,
            (unsigned long long)ao, (unsigned long long)dha, (unsigned long long)dhf,
            (unsigned long long)dhaa, (unsigned long long)s16, (unsigned long long)mi,
@@ -7931,7 +8397,8 @@ void runtime_engine_native_report(void) {
            (unsigned long long)bgs, (unsigned long long)zcl, (unsigned long long)acc,
            (unsigned long long)lfq, (unsigned long long)v88, (unsigned long long)vsw,
            (unsigned long long)mwl, (unsigned long long)dm, (unsigned long long)ma,
-           (unsigned long long)dmesh);
+           (unsigned long long)dmesh, (unsigned long long)mto, (unsigned long long)mtb,
+           (unsigned long long)snc);
 }
 
 #ifdef BB_ENGINE_NATIVE_TEST_EXPORTS
@@ -7972,6 +8439,17 @@ void runtime_engine_native_set_test_render_flags(int has_set_pixel_cb, int has_m
     g_has_mat_leaf_21c4250 = (leaf_mask >> 2) & 1;
     g_has_mat_leaf_229cab0 = (leaf_mask >> 3) & 1;
     g_has_mat_leaf_edf990 = (leaf_mask >> 4) & 1;
+}
+
+void runtime_engine_native_set_test_mat_tex_flags(int has_set_pixel_tex, int has_set_domain_tex,
+                                                  int has_set_domain_cb, int has_update_cb,
+                                                  int has_wrap_a, int has_wrap_b) {
+    g_has_set_pixel_tex = has_set_pixel_tex;
+    g_has_set_domain_tex = has_set_domain_tex;
+    g_has_set_domain_cb = has_set_domain_cb;
+    g_has_update_cb = has_update_cb;
+    g_has_wrap_getter_a = has_wrap_a;
+    g_has_wrap_getter_b = has_wrap_b;
 }
 
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,

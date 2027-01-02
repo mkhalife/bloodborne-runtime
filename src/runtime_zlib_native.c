@@ -17,6 +17,9 @@
  * zlib's mod-65521 rolling checksum, tailored to match the guest binary's exact ABI, struct layout,
  * and edge cases. */
 #include "runtime.h"
+#ifndef BB_ZLIB_NATIVE_TEST_EXPORTS
+#include "platform.h"
+#endif
 #include "cpu/bbcpu.h"
 
 #include <stdatomic.h>
@@ -1094,7 +1097,14 @@ static int32_t inflate_core(BbCpu *cpu, uint8_t *strm, int32_t flush) {
         INF_SET_MODE(ZLIB_MODE_BAD);                        \
     } while (0)
 
+#ifndef BB_ZLIB_NATIVE_TEST_EXPORTS
+    uint32_t rt_iter = 0u;
+    bb_rt_heartbeat_current();
+#endif
     for (;;) {
+#ifndef BB_ZLIB_NATIVE_TEST_EXPORTS
+        if ((++rt_iter & 0xffu) == 0u) bb_rt_heartbeat_current();
+#endif
         switch (mode) {
         case ZLIB_MODE_HEAD: {
             const int32_t wrap = zlib_load_i32(state + 0x08);

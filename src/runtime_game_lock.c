@@ -7,6 +7,7 @@
  * handed to a woken waiter), waiters above; the semaphore handle at +0x10.
  * BB_GAME_LOCK=0 leaves both functions to the game's code. */
 #include "runtime.h"
+#include "runtime_game_lock_core.h"
 #include "cpu/bbcpu.h"
 
 #include <stdint.h>
@@ -20,8 +21,8 @@ enum {
     UNLOCK = 0x2036a40, UNLOCK_SIZE = 0x94, /* unlock(mutex) -> 0 */
     THREAD_ID = 0x2bbfe78,                  /* the import stub the game's version calls */
 };
-#define OWNER 0xffffffffffull
-#define WAITER (1ull << 40)
+#define OWNER BB_GAME_LOCK_OWNER
+#define WAITER BB_GAME_LOCK_WAITER
 
 static pthread_once_t spins_once = PTHREAD_ONCE_INIT;
 static int lock_spins = 64;
@@ -45,49 +46,27 @@ static uint64_t self_id(void) {
     return id;
 }
 
+static void game_sema_wait(uint32_t sema, void *ctx) {
+    (void)ctx;
+    if (runtime_sema_wait_host(sema, 1, NULL))
+        fprintf(stderr, "Game lock: semaphore wait failed\n");
+}
+
+static void game_sema_signal(uint32_t sema, void *ctx) {
+    (void)ctx;
+    runtime_sema_signal_host(sema, 1);
+}
+
 static ABI int32_t game_lock(uint64_t mutex) {
     uint64_t *word = (uint64_t *)(uintptr_t)(mutex + 0x18);
-    const uint64_t self = self_id();
-    /* Optimistic uncontended fast path: single casal(0 -> self) on entry. */
-    uint64_t w = 0;
-    if (__builtin_expect(__atomic_compare_exchange_n(word, &w, self, 0,
-                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1)) {
-        return 0;
-    }
-    for (int spin = 0;; ++spin) {
-        const uint64_t owner = w & OWNER;
-        if (!owner || owner == self) {
-            if (__atomic_compare_exchange_n(word, &w, (w & ~OWNER) | self, 0,
-                                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-                return 0;
-            continue;
-        }
-        if (spin < lock_spins) {
-#if defined(__APPLE__) && defined(__aarch64__)
-            __asm__ volatile("isb" ::: "memory");
-#else
-            __builtin_arm_yield();
-#endif
-            w = __atomic_load_n(word, __ATOMIC_RELAXED);
-            continue;
-        }
-        if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            /* Woken by unlock, which hands the mutex over (owner all ones). */
-            if (runtime_sema_wait_host((uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10), 1, NULL))
-                fprintf(stderr, "Game lock: semaphore wait failed\n");
-            return 0;
-        }
-    }
+    const uint32_t sema = (uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10);
+    return bb_game_lock_acquire(word, sema, self_id(), lock_spins, game_sema_wait, NULL);
 }
 
 static ABI int32_t game_unlock(uint64_t mutex) {
     uint64_t *word = (uint64_t *)(uintptr_t)(mutex + 0x18);
-    uint64_t w = __atomic_load_n(word, __ATOMIC_RELAXED), next;
-    do next = w >> 40 ? (w - WAITER) | OWNER : w & ~OWNER;
-    while (!__atomic_compare_exchange_n(word, &w, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
-    if (next & OWNER) runtime_sema_signal_host((uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10), 1);
-    return 0;
+    const uint32_t sema = (uint32_t)*(uint64_t *)(uintptr_t)(mutex + 0x10);
+    return bb_game_lock_release(word, sema, self_id(), game_sema_signal, NULL);
 }
 
 static inline uint64_t pop_ret(BbGuestRegs *regs) {

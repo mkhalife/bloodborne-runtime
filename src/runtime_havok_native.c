@@ -35,9 +35,11 @@
  *   0x06c4aa0 (0x1ec B,  492 B): hkaPose::calculateBoneModelSpace (NEON leaf)
  *   0x06c5570 (0x3a7 B,  935 B): hkaPose::accessBoneModelSpace (inlines 0x43c300 & 0x6c4aa0)
  *   0x11c92e0 (0x31b B,  795 B): Havok narrowphase contact loop (NEON + optional listener vcall)
+ *   0x0443080 (0x079 B,  121 B): hkThreadMemory::deallocate (free-list push + fallback)
+ *   0x0442f30 (0x14b B,  331 B): hkThreadMemory::allocate   (free-list pop + batch refill)
  *
- * All thirty-five are self-contained functions (zero game callbacks except optional listeners in
- * 0x11c92e0; TtMesh Mesh Deform inlines its local frame-buffer allocation and triangle-frame
+ * All forty are self-contained functions (zero game callbacks except optional listeners in
+ * 0x11c92e0 and allocator fallback/refill in 0x443080/0x442f30; TtMesh Mesh Deform inlines its local frame-buffer allocation and triangle-frame
  * builders, sampleRotation reuses quat_unpack40_core, axisSweepPrefilter calls axis_sweep_*_core
  * directly, and accessBoneModelSpace inlines 0x43c300 and 0x6c4aa0) dominated by tight SSE vector
  * math across bb:GameMain and HavokWorker threads. Replacing them with native NEON C removes
@@ -3987,6 +3989,127 @@ static void native_intern_rc(BbCpu *cpu) {
     regs->rip = pop_ret_rc(regs);
 }
 
+static int32_t hk_thread_mem_row(const uint8_t *self, int32_t nbytes) {
+    if (nbytes <= 0x280) {
+        const int32_t idx = (nbytes + 31) >> 5;
+        return (int32_t)(int8_t)self[0x158 + idx];
+    }
+    const int32_t idx = (nbytes - 1) >> 10;
+    return load_i32(self + 0x170 + (int64_t)idx * 4);
+}
+
+/* Exact equivalent of 0x0443080 (hkThreadMemory::deallocate). */
+static void hk_deallocate_core(BbCpu *cpu, uint8_t *self, uint8_t *p, int32_t nbytes) {
+    if (!p) return;
+    if (nbytes > 0x2000) {
+        const uint64_t mem = load_u64(self + 0x08);
+        const uint64_t vt = load_u64((const uint8_t *)(uintptr_t)mem);
+        const uint64_t fn = load_u64((const uint8_t *)(uintptr_t)(vt + 0x18));
+        const uint64_t args[3] = {mem, (uint64_t)(uintptr_t)p, (uint64_t)(uint32_t)nbytes};
+        bbcpu_call_abi_cpu(cpu, (uintptr_t)fn, 3, args);
+        return;
+    }
+    const int32_t row = hk_thread_mem_row(self, nbytes);
+    uint8_t *slot = self + 0x18 + (int64_t)row * 16;
+    const int32_t cnt = load_i32(slot + 0x08);
+    if (cnt < load_i32(self + 0x10)) {
+        store_u32(slot + 0x08, (uint32_t)(cnt + 1));
+        store_u64(p, load_u64(slot));
+        store_u64(slot, (uint64_t)(uintptr_t)p);
+        return;
+    }
+    const uint64_t args[3] = {(uint64_t)(uintptr_t)self, (uint64_t)(uint32_t)row,
+                              (uint64_t)(uintptr_t)p};
+    bbcpu_call_abi_cpu(cpu, g_image_base + 0x443cd0u, 3, args);
+}
+
+static ABI void native_hk_deallocate(uint8_t *self, uint8_t *p, int32_t nbytes) {
+    hk_deallocate_core(NULL, self, p, nbytes);
+}
+
+static void native_hk_deallocate_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    hk_deallocate_core(cpu, (uint8_t *)(uintptr_t)regs->r[7],
+                       (uint8_t *)(uintptr_t)regs->r[6], (int32_t)regs->r[2]);
+    regs->rip = pop_ret_rc(regs);
+}
+
+/* Exact equivalent of 0x0442f30 (hkThreadMemory::allocate). */
+static uint64_t hk_allocate_core(BbCpu *cpu, uint8_t *self, int32_t nbytes) {
+    if (nbytes > 0x2000) {
+        const uint64_t mem = load_u64(self + 0x08);
+        const uint64_t vt = load_u64((const uint8_t *)(uintptr_t)mem);
+        const uint64_t fn = load_u64((const uint8_t *)(uintptr_t)(vt + 0x10));
+        const uint64_t args[2] = {mem, (uint64_t)(uint32_t)nbytes};
+        return bbcpu_call_abi_cpu(cpu, (uintptr_t)fn, 2, args);
+    }
+    const int32_t row = hk_thread_mem_row(self, nbytes);
+    uint8_t *slot = self + 0x18 + (int64_t)row * 16;
+    const uint64_t head = load_u64(slot);
+    if (head != 0u) {
+        store_u32(slot + 0x08, (uint32_t)(load_i32(slot + 0x08) - 1));
+        store_u64(slot, load_u64((const uint8_t *)(uintptr_t)head));
+        return head;
+    }
+    const int32_t max_num = load_i32(self + 0x10);
+    if (max_num <= 0) {
+        const uint64_t mem = load_u64(self + 0x08);
+        const uint64_t vt = load_u64((const uint8_t *)(uintptr_t)mem);
+        const uint64_t fn = load_u64((const uint8_t *)(uintptr_t)(vt + 0x10));
+        const uint32_t row_sz = load_u32(self + 0x118 + (int64_t)row * 4);
+        const uint64_t args[2] = {mem, (uint64_t)row_sz};
+        return bbcpu_call_abi_cpu(cpu, (uintptr_t)fn, 2, args);
+    }
+    const int32_t batch = (max_num < 5) ? max_num : 4;
+    const uint64_t mem = load_u64(self + 0x08);
+    const uint64_t vt = load_u64((const uint8_t *)(uintptr_t)mem);
+    const uint64_t fn = load_u64((const uint8_t *)(uintptr_t)(vt + 0x38));
+    const uint32_t row_sz = load_u32(self + 0x118 + (int64_t)row * 4);
+
+    _Alignas(16) uint64_t local_buf[4] = {0, 0, 0, 0};
+    uint64_t *buf = local_buf;
+    uint64_t saved_rsp = 0;
+    if (cpu != NULL) {
+        BbGuestRegs *r = bbcpu_rc_regs(cpu);
+        saved_rsp = r->r[4];
+        r->r[4] = saved_rsp - 32u;
+        buf = (uint64_t *)(uintptr_t)r->r[4];
+        memset(buf, 0, 32u);
+    }
+    const uint64_t args[4] = {mem, (uint64_t)(uintptr_t)buf, (uint64_t)(uint32_t)batch,
+                              (uint64_t)row_sz};
+    bbcpu_call_abi_cpu(cpu, (uintptr_t)fn, 4, args);
+    uint64_t ret = buf[0];
+    uint64_t extra_ptrs[3] = {buf[1], buf[2], buf[3]};
+    if (cpu != NULL) {
+        bbcpu_rc_regs(cpu)->r[4] = saved_rsp;
+    }
+    if (batch >= 2) {
+        uint64_t next = load_u64(slot);
+        for (int32_t k = 1; k < batch; ++k) {
+            const uint64_t p = extra_ptrs[k - 1];
+            if (p == 0u) continue;
+            store_u32(slot + 0x08, (uint32_t)(load_i32(slot + 0x08) + 1));
+            store_u64((uint8_t *)(uintptr_t)p, next);
+            store_u64(slot, p);
+            next = p;
+        }
+    }
+    return ret;
+}
+
+static ABI uint64_t native_hk_allocate(uint8_t *self, int32_t nbytes) {
+    return hk_allocate_core(NULL, self, nbytes);
+}
+
+static void native_hk_allocate_rc(BbCpu *cpu) {
+    BbGuestRegs *regs = bbcpu_rc_regs(cpu);
+    bbcpu_note_native_call_cpu(cpu);
+    regs->r[0] = hk_allocate_core(cpu, (uint8_t *)(uintptr_t)regs->r[7], (int32_t)regs->r[6]);
+    regs->rip = pop_ret_rc(regs);
+}
+
 static int install_one(uint64_t image_base, uint32_t offset, uint32_t size,
                        uint64_t patched_hash, uint64_t raw_hash,
                        const void *native_fn, BbNativeRc rc_fn) {
@@ -4174,6 +4297,14 @@ void runtime_havok_native_load(uint64_t image_base) {
                                 NARROWPHASE_LOOP_FNV1A, NARROWPHASE_LOOP_FNV1A,
                                 (const void *)native_narrowphase_loop,
                                 native_narrowphase_loop_rc);
+    const int hkd = install_one(image_base, 0x443080u, 0x79u,
+                                0x52cecb79fcefa037ull, 0x52cecb79fcefa037ull,
+                                (const void *)native_hk_deallocate,
+                                native_hk_deallocate_rc);
+    const int hka = install_one(image_base, 0x442f30u, 0x14bu,
+                                0xd27a28b23fcca0b1ull, 0xd27a28b23fcca0b1ull,
+                                (const void *)native_hk_allocate,
+                                native_hk_allocate_rc);
     if (!qs) printf("Havok native: unexpected QsTransform::toMatrix (0x43d4d0), left to the game\n");
     if (!qu) printf("Havok native: unexpected Quat::unpack40 (0x6db9e0), left to the game\n");
     if (!bs) printf("Havok native: unexpected solveBendStiffness (0x7384f0), left to the game\n");
@@ -4209,12 +4340,14 @@ void runtime_havok_native_load(uint64_t image_base) {
     if (!pcm) printf("Havok native: unexpected poseCalcModel (0x6c4aa0), left to the game\n");
     if (!pam) printf("Havok native: unexpected poseAccessModel (0x6c5570), left to the game\n");
     if (!npl) printf("Havok native: unexpected narrowphaseLoop (0x11c92e0), left to the game\n");
+    if (!hkd) printf("Havok native: unexpected hkDeallocate (0x443080), left to the game\n");
+    if (!hka) printf("Havok native: unexpected hkAllocate (0x442f30), left to the game\n");
     const int total = qs + qu + bs + sl + sb + md + un + sv + sr + tf0 + tf2 + tf1 + cv + ga +
                       rq + m3 + m4 + oc + ic + ti + ssl + mc + sm +
                       am + amm + ass + ast + pmf + qaa + rtp + asp + vri + pcm + pam + npl +
-                      cap + pose + intern;
+                      cap + pose + intern + hkd + hka;
     if (total > 0) {
-        printf("Havok native: %d of 38 kernels enabled "
+        printf("Havok native: %d of 40 kernels enabled "
                "(qsToMat=%d, quatUnpack40=%d, bendStiff=%d, solveLinks=%d, solveBend=%d, "
                "meshDeform=%d, updateNormals=%d, splineVec=%d, splineRot=%d, "
                "triXform=%d/%d/%d, convexClosestVert=%d, convexGetAabb=%d, "
@@ -4222,10 +4355,10 @@ void runtime_havok_native_load(uint64_t image_base) {
                "stretchLinks=%d, memClear16=%d, strMapGet=%d, aabbMid=%d, aabbMinMax=%d, "
                "sapSelf=%d, sapTwo=%d, ptrMapFind=%d, quatAxisAngle=%d, resetToPose=%d, "
                "sapFilter=%d, rotInvDir=%d, poseCalc=%d, poseAccess=%d, narrow=%d, "
-               "capsule=%d, partition=%d, intern=%d)\n",
+               "capsule=%d, partition=%d, intern=%d, hkDealloc=%d, hkAlloc=%d)\n",
                total, qs, qu, bs, sl, sb, md, un, sv, sr, tf0, tf2, tf1, cv, ga,
                rq, m3, m4, oc, ic, ti, ssl, mc, sm, am, amm, ass, ast, pmf, qaa, rtp,
-               asp, vri, pcm, pam, npl, cap, pose, intern);
+               asp, vri, pcm, pam, npl, cap, pose, intern, hkd, hka);
     }
 }
 
@@ -4308,6 +4441,8 @@ void runtime_havok_native_get_test_hooks(const void **out_native, BbNativeRc *ou
         {0x746d20, 0x67b, (const void *)native_capsule, native_capsule_rc},
         {0x95d800, 0x56f, (const void *)native_partition_pose, native_partition_pose_rc},
         {0xa433a0, 0x193, (const void *)native_intern, native_intern_rc},
+        {0x443080u, 0x79u, (const void *)native_hk_deallocate, native_hk_deallocate_rc},
+        {0x442f30u, 0x14bu, (const void *)native_hk_allocate, native_hk_allocate_rc},
     };
     const int count = (int)(sizeof(entries) / sizeof(entries[0]));
     const int n = max_count < count ? max_count : count;

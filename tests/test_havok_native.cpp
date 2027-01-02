@@ -92,10 +92,42 @@ static BbCpu *bridge_cpu;
 static int listener_calls;
 static uint32_t last_listener_elem_id;
 static uintptr_t mock_listener_fn_addr = 0xdeadf00d12340000ull;
+static uintptr_t mock_hk_alloc_addr = 0xdeadf00d55000010ull;
+static uintptr_t mock_hk_dealloc_addr = 0xdeadf00d55000018ull;
+static uintptr_t mock_hk_batch_addr = 0xdeadf00d55000038ull;
+static int hk_alloc_calls, hk_dealloc_calls, hk_batch_calls, hk_overflow_calls;
+static uint64_t hk_last_size, hk_last_row;
+static uint64_t hk_batch_supply[4];
 
 extern "C" {
 uint64_t bbcpu_call_abi_cpu(BbCpu *cpu, uintptr_t fn, int count, const uint64_t *args) {
     assert(cpu == bridge_cpu);
+    if (fn == mock_hk_alloc_addr) {
+        assert(count == 2);
+        ++hk_alloc_calls;
+        hk_last_size = args[1];
+        return 0xbeef0000ull + args[1];
+    }
+    if (fn == mock_hk_dealloc_addr) {
+        assert(count == 3);
+        ++hk_dealloc_calls;
+        hk_last_size = args[2];
+        return 0;
+    }
+    if (fn == mock_hk_batch_addr) {
+        assert(count == 4);
+        ++hk_batch_calls;
+        hk_last_size = args[3];
+        uint64_t *out = reinterpret_cast<uint64_t *>(args[1]);
+        for (int i = 0; i < static_cast<int>(args[2]); ++i) out[i] = hk_batch_supply[i];
+        return 0;
+    }
+    if (fn == test_base + 0x443cd0u) {
+        assert(count == 3);
+        ++hk_overflow_calls;
+        hk_last_row = args[1];
+        return 0;
+    }
     if (fn == mock_listener_fn_addr) {
         assert(count == 4);
         ++listener_calls;
@@ -738,7 +770,7 @@ void test_eboot_hashes(const char *path) {
         OFF_AXIS_SWEEP_TWO, OFF_POINTER_MAP_FIND, OFF_QUAT_SET_AXIS_ANGLE,
         OFF_POSE_RESET_TO_POSE, OFF_AXIS_SWEEP_PREFILTER, OFF_VEC_ROT_INV_DIR,
         OFF_POSE_CALC_MODEL, OFF_POSE_ACCESS_MODEL, OFF_NARROWPHASE_LOOP,
-        0x746d20, 0x95d800, 0xa433a0,
+        0x746d20, 0x95d800, 0xa433a0, 0x443080, 0x442f30,
     };
     for (uint64_t off : kTested) {
         auto it = g_hooks.find(base + off);
@@ -778,6 +810,8 @@ void test_eboot_hashes(const char *path) {
     assert(g_hooks.at(base + 0x746d20).excl_size == 0x67b);
     assert(g_hooks.at(base + 0x95d800).excl_size == 0x56f);
     assert(g_hooks.at(base + 0xa433a0).excl_size == 0x193);
+    assert(g_hooks.at(base + 0x443080).excl_size == 0x79);
+    assert(g_hooks.at(base + 0x442f30).excl_size == 0x14b);
     img[0x969d80] ^= 1;
     g_hooks.clear();
     runtime_havok_native_load(base);
@@ -811,7 +845,7 @@ void test_eboot_hashes(const char *path) {
         assert(g_hooks.find(base + off) == g_hooks.end());
     }
 
-    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (33/33 tested kernels)\n");
+    std::printf("  PASS eboot.elf opt-out + raw + patch_fs_loads + negative hash tests (35/35 tested kernels)\n");
 }
 
 void test_quat_unpack40() {
@@ -2205,13 +2239,13 @@ int main() {
         g_hooks.swap(by_off);
     } else {
 #ifdef BB_HAVOK_NATIVE_TEST_EXPORTS
-        const void *native_fns[33] = {};
-        BbNativeRc rc_fns[33] = {};
-        uint64_t offsets[33] = {};
-        size_t sizes[33] = {};
+        const void *native_fns[35] = {};
+        BbNativeRc rc_fns[35] = {};
+        uint64_t offsets[35] = {};
+        size_t sizes[35] = {};
         int count = 0;
-        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 33, &count);
-        assert(count == 33);
+        runtime_havok_native_get_test_hooks(native_fns, rc_fns, offsets, sizes, 35, &count);
+        assert(count == 35);
         g_hooks.clear();
         for (int i = 0; i < count; ++i) {
             g_hooks[offsets[i]] = {native_fns[i], rc_fns[i], sizes[i]};
@@ -3399,6 +3433,89 @@ int main() {
         fn(ctx.data(), 0, oz.data(), ia.data(), 0, params.data(), mats.data());
         assert(oz == out_init);
         std::printf("  PASS Havok narrowphase loop (0x11c92e0: NR clamp, bf16, NaN scrub, listener vcall, 0-ULP)\n");
+    }
+
+    // hkThreadMemory::deallocate (0x443080) and hkThreadMemory::allocate (0x442f30)
+    {
+        using HkDeallocFn = void (*)(uint8_t *, uint8_t *, int32_t);
+        using HkAllocFn = uint64_t (*)(uint8_t *, int32_t);
+        const auto &hd = g_hooks.at(0x443080u);
+        const auto &ha = g_hooks.at(0x442f30u);
+        auto dealloc_fn = reinterpret_cast<HkDeallocFn>(const_cast<void *>(hd.native_fn));
+        auto alloc_fn = reinterpret_cast<HkAllocFn>(const_cast<void *>(ha.native_fn));
+
+        std::vector<uint8_t> vt(0x60, 0), mem(0x20, 0), tm(0x200, 0);
+        std::memcpy(vt.data() + 0x10, &mock_hk_alloc_addr, 8);
+        std::memcpy(vt.data() + 0x18, &mock_hk_dealloc_addr, 8);
+        std::memcpy(vt.data() + 0x38, &mock_hk_batch_addr, 8);
+        uint64_t vtp = reinterpret_cast<uint64_t>(vt.data());
+        uint64_t memp = reinterpret_cast<uint64_t>(mem.data());
+        std::memcpy(mem.data(), &vtp, 8);
+        std::memcpy(tm.data() + 0x08, &memp, 8);
+        int32_t max_num = 2;
+        std::memcpy(tm.data() + 0x10, &max_num, 4);
+        // Small row lookup: (64+31)>>5 = 2 -> row 1; row_size[1] = 64
+        tm[0x158 + 2] = 1;
+        uint32_t r1_sz = 64;
+        std::memcpy(tm.data() + 0x118 + 1 * 4, &r1_sz, 4);
+        // Large row lookup: (1024-1)>>10 = 0 -> row 3; row_size[3] = 1024
+        int32_t row3 = 3;
+        std::memcpy(tm.data() + 0x170 + 0, &row3, 4);
+        uint32_t r3_sz = 1024;
+        std::memcpy(tm.data() + 0x118 + 3 * 4, &r3_sz, 4);
+
+        uint64_t blk1[4]{}, blk2[4]{}, blk3[4]{}, blk4[4]{};
+        hk_alloc_calls = hk_dealloc_calls = hk_batch_calls = hk_overflow_calls = 0;
+        bridge_cpu = nullptr;
+
+        // NULL dealloc no-op
+        dealloc_fn(tm.data(), nullptr, 64);
+        assert(hk_dealloc_calls == 0 && hk_overflow_calls == 0);
+
+        // Large (> 0x2000) forwarded to vtable[0x18] / vtable[0x10]
+        dealloc_fn(tm.data(), reinterpret_cast<uint8_t *>(blk1), 0x2001);
+        assert(hk_dealloc_calls == 1 && hk_last_size == 0x2001);
+        assert(alloc_fn(tm.data(), 0x2004) == 0xbeef2004ull);
+        assert(hk_alloc_calls == 1);
+
+        // Free-list push + overflow (max_num=2) + pop
+        dealloc_fn(tm.data(), reinterpret_cast<uint8_t *>(blk1), 64);
+        dealloc_fn(tm.data(), reinterpret_cast<uint8_t *>(blk2), 64);
+        dealloc_fn(tm.data(), reinterpret_cast<uint8_t *>(blk3), 64);
+        assert(hk_overflow_calls == 1 && hk_last_row == 1);
+        assert(alloc_fn(tm.data(), 64) == reinterpret_cast<uint64_t>(blk2));
+        assert(alloc_fn(tm.data(), 64) == reinterpret_cast<uint64_t>(blk1));
+
+        // Large row (> 0x280) batch refill via _rc (max_num=10 -> capped to 4)
+        max_num = 10;
+        std::memcpy(tm.data() + 0x10, &max_num, 4);
+        hk_batch_supply[0] = reinterpret_cast<uint64_t>(blk1);
+        hk_batch_supply[1] = reinterpret_cast<uint64_t>(blk2);
+        hk_batch_supply[2] = reinterpret_cast<uint64_t>(blk3);
+        hk_batch_supply[3] = reinterpret_cast<uint64_t>(blk4);
+        BbCpu cpu{};
+        alignas(16) uint64_t stk[16]{};
+        stk[15] = 0x442f30001234ull;
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[15]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(tm.data());
+        cpu.regs.r[6] = 1024;
+        bridge_cpu = &cpu;
+        ha.rc_fn(&cpu);
+        assert(cpu.regs.rip == 0x442f30001234ull);
+        assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stk[16]));
+        assert(cpu.regs.r[0] == reinterpret_cast<uint64_t>(blk1));
+        assert(hk_batch_calls == 1 && hk_last_size == 1024);
+        // Free-list pushed blk2, blk3, blk4 in order => LIFO pops blk4, blk3, blk2
+        bridge_cpu = nullptr;
+        assert(alloc_fn(tm.data(), 1024) == reinterpret_cast<uint64_t>(blk4));
+        assert(alloc_fn(tm.data(), 1024) == reinterpret_cast<uint64_t>(blk3));
+        assert(alloc_fn(tm.data(), 1024) == reinterpret_cast<uint64_t>(blk2));
+
+        // max_num == 0 falls back directly to vtable[0x10](row_sz)
+        max_num = 0;
+        std::memcpy(tm.data() + 0x10, &max_num, 4);
+        assert(alloc_fn(tm.data(), 1024) == 0xbeef0400ull);
+        std::printf("  PASS hkThreadMemory alloc/dealloc (0x442f30/0x443080: fast/large/overflow/batch)\n");
     }
 
     std::printf("ALL Havok native tests passed! (native_calls=%d)\n", g_mock_native_calls);

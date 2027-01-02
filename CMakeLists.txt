@@ -468,6 +468,12 @@ if (BUILD_TESTING)
     target_include_directories(sema-single-waiter-test PRIVATE src)
     list(APPEND BB_TESTS sema-single-waiter-test)
 
+    add_executable(game-lock-test EXCLUDE_FROM_ALL
+        tests/test_game_lock.c)
+    target_compile_options(game-lock-test PRIVATE -std=c11 -O2 -pthread ${BB_WARNINGS})
+    target_include_directories(game-lock-test PRIVATE src)
+    list(APPEND BB_TESTS game-lock-test)
+
     add_executable(pool-eviction-policy-test EXCLUDE_FROM_ALL
         tests/test_pool_eviction_policy.cpp)
     target_compile_options(pool-eviction-policy-test PRIVATE -std=c++20 -O2 ${BB_WARNINGS})

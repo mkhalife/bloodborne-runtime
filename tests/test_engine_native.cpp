@@ -357,6 +357,9 @@ void runtime_engine_native_set_test_sync_flags(int has_mutex_is_init, int has_re
                                                int has_heap_mgr_fast, int has_fmt_bytes);
 void runtime_engine_native_set_test_render_flags(int has_set_pixel_cb, int has_mat_has_x,
                                                  int has_draw_mesh, int leaf_mask);
+void runtime_engine_native_set_test_mat_tex_flags(int has_set_pixel_tex, int has_set_domain_tex,
+                                                  int has_set_domain_cb, int has_update_cb,
+                                                  int has_wrap_a, int has_wrap_b);
 void runtime_engine_native_get_test_hooks(const void **out_native, BbNativeRc *out_rc,
                                           uint64_t *out_offsets, size_t *out_sizes,
                                           int max_count, int *out_count);
@@ -771,6 +774,10 @@ static constexpr struct { uint64_t offset; size_t size; } extra_hooks[] = {
     {OFF_DRAW_MODEL, SZ_DRAW_MODEL}, // drawModel
     {OFF_MAT_APPLY, SZ_MAT_APPLY}, // matApply
     {OFF_DRAW_MESH, SZ_DRAW_MESH}, // drawMesh
+    {0x2168f60u, 0x8fu}, // setDomainTextures
+    {0x0e557f0u, 0x46eu}, // matTexOverride
+    {0x0e553b0u, 0x43eu}, // matTexBind
+    {0x227e230u, 0x243u}, // sceneNodeCollect
 };
 static constexpr int hook_count = 46 + sizeof(extra_hooks) / sizeof(extra_hooks[0]);
 
@@ -913,6 +920,8 @@ void test_live_eboot_hashes() {
     load_slice(OFF_MAT_LEAF_EDF990, SZ_MAT_LEAF_EDF990);
     load_slice(0xf5b900, 25);
     load_slice(0xf5b920, 41);
+    load_slice(0x1d84520u, 0x12u);
+    load_slice(0x21cd8e0u, 0x10u);
 
     const uint64_t base = reinterpret_cast<uint64_t>(image.data());
 
@@ -5695,7 +5704,328 @@ int main() {
         std::memcpy(&dirty, gctx.data() + 0x1978, 8);
         assert(dirty == 0xffffffffffff0000ull);
     }
-    std::puts("PASS vsnwprintf, GX commitPendingState, Scaleform bitstream/GC, Dinkumware hash2, GX gamma LUT");
+
+    // Verify 0x2168f60 (setDomainTextures) writes 0x0ce8/0x0cf0 identically to 0x21692e0.
+    {
+        auto set_dtex = reinterpret_cast<SetPixelTexFn>(const_cast<void *>(native_fns[46 + 22]));
+        auto set_ptex = reinterpret_cast<SetPixelTexFn>(const_cast<void *>(native_fns[20]));
+        auto set_dtex_rc = rc_fns[46 + 22];
+        const struct { uint32_t s, c; uint64_t lo, hi; } cases[] = {
+            {0, 0, 0ull, 0ull},
+            {0, 1, 1ull, 0ull},
+            {5, 1, 1ull << 5, 0ull},
+            {60, 8, 0xf000000000000000ull, 0xfull},
+            {64, 4, 0ull, 0xfull},
+            {120, 7, 0ull, 0x7f00000000000000ull},
+        };
+        for (auto tc : cases) {
+            std::vector<uint8_t> g_d(0x2000, 0), g_p(0x2000, 0), g_r(0x2000, 0);
+            set_dtex(g_d.data(), 0, tc.s, tc.c);
+            set_ptex(g_p.data(), 0, tc.s, tc.c);
+            assert(get_u64(g_d.data() + 0x0ce8) == tc.lo);
+            assert(get_u64(g_d.data() + 0x0cf0) == tc.hi);
+            assert(std::memcmp(g_d.data() + 0x0ce8, g_p.data() + 0x1968, 16) == 0);
+            BbCpu cpu{};
+            uint64_t stk[1] = {0x99990001ull};
+            cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+            cpu.regs.r[7] = reinterpret_cast<uint64_t>(g_r.data());
+            cpu.regs.r[2] = tc.s;
+            cpu.regs.r[1] = tc.c;
+            set_dtex_rc(&cpu);
+            assert(cpu.regs.rip == 0x99990001ull);
+            assert(std::memcmp(g_r.data() + 0x0ce8, g_d.data() + 0x0ce8, 16) == 0);
+        }
+    }
+
+    // Verify 0x0e557f0 (matTexOverride) & 0x0e553b0 (matTexBind), incl. wrapper getter shortcuts.
+    {
+        using MatTexOvFn = uint8_t (*)(void *, void *, void *);
+        using MatTexBindFn = uint8_t (*)(void *, void *);
+        auto ov_fn = reinterpret_cast<MatTexOvFn>(const_cast<void *>(native_fns[46 + 23]));
+        auto ov_rc = rc_fns[46 + 23];
+        auto bind_fn = reinterpret_cast<MatTexBindFn>(const_cast<void *>(native_fns[46 + 24]));
+        auto bind_rc = rc_fns[46 + 24];
+
+        static constexpr uint64_t kFakeBase = 0x20000000ull;
+        static constexpr uint64_t kFnWrapA = kFakeBase + 0x1d84520ull;
+        static constexpr uint64_t kFnWrapB = kFakeBase + 0x21cd8e0ull;
+        static constexpr uint64_t kFnTexRefGet = 0xdead1001ull;
+        static constexpr uint64_t kFnTexHandleGet = 0xdead1002ull;
+        static constexpr uint64_t kFnOvGet = 0xdead1003ull;
+        static constexpr uint64_t kFnParamCbGet = 0xdead1004ull;
+
+        std::vector<uint8_t> vt_wrap_a(0x40, 0), vt_wrap_b(0x40, 0), vt_inner(0x40, 0),
+                             vt_texobj(0x40, 0), vt_param(0x40, 0);
+        put_u64(vt_wrap_a.data() + 0x18, kFnWrapA);
+        put_u64(vt_wrap_b.data() + 0x18, kFnWrapB);
+        put_u64(vt_inner.data() + 0x18, kFnTexRefGet);
+        put_u64(vt_texobj.data() + 0x18, kFnTexHandleGet);
+        put_u64(vt_param.data() + 0x18, kFnParamCbGet);
+
+        std::vector<uint8_t> texobj_a(0x10, 0), texobj_b(0x10, 0);
+        put_u64(texobj_a.data(), reinterpret_cast<uint64_t>(vt_texobj.data()));
+        put_u64(texobj_b.data(), reinterpret_cast<uint64_t>(vt_texobj.data()));
+        put_u64(texobj_a.data() + 8, 0xaa110001ull);
+        put_u64(texobj_b.data() + 8, 0xbb220002ull);
+
+        std::vector<uint8_t> inner_ref(0x20, 0), texref(0x20, 0);
+        put_u64(inner_ref.data(), reinterpret_cast<uint64_t>(vt_inner.data()));
+        put_u64(inner_ref.data() + 8, reinterpret_cast<uint64_t>(texobj_a.data()));
+        put_u64(texref.data(), reinterpret_cast<uint64_t>(vt_wrap_a.data()));
+        put_u64(texref.data() + 0x10, reinterpret_cast<uint64_t>(inner_ref.data()));
+
+        std::vector<uint8_t> ov_inner(0x20, 0);
+        put_u64(ov_inner.data(), reinterpret_cast<uint64_t>(vt_inner.data()));
+        put_u64(ov_inner.data() + 8, reinterpret_cast<uint64_t>(texobj_b.data()));
+        uint64_t ov_slots[4] = {reinterpret_cast<uint64_t>(ov_inner.data()), 0, 0, 0};
+        std::vector<uint8_t> ov_obj(0x30, 0);
+        put_u64(ov_obj.data(), reinterpret_cast<uint64_t>(vt_wrap_b.data()));
+        put_u64(ov_obj.data() + 0x18, reinterpret_cast<uint64_t>(ov_slots));
+
+        std::vector<uint8_t> cb_obj(0x80, 0);
+        std::vector<uint8_t> gfx(0x10000, 0), ctx_wrap(0x1200, 0);
+        uint64_t ctx_holder = reinterpret_cast<uint64_t>(ctx_wrap.data());
+        put_u64(ctx_wrap.data() + 0x08, reinterpret_cast<uint64_t>(gfx.data()));
+        put_u32(ctx_wrap.data() + 0x960, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xf30, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0x9d8, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xfa8, 0xffffffffu);
+
+        std::vector<uint8_t> param(0x100, 0);
+        put_u64(param.data(), reinterpret_cast<uint64_t>(vt_param.data()));
+        put_u64(param.data() + 0x08, reinterpret_cast<uint64_t>(&ctx_holder));
+        put_u32(param.data() + 0x28, 3u); // cb_slot = 3
+        put_u32(param.data() + 0x4c, 1u << 2); // UV bias active for slot 2
+        float bias_u = 0.25f, bias_v = -0.125f;
+        std::memcpy(param.data() + 0x50 + 2 * 8, &bias_u, 4);
+        std::memcpy(param.data() + 0x54 + 2 * 8, &bias_v, 4);
+        param[0xf4] = 1u; // skip kind==8
+        param[0xf5] = 0u;
+
+        // 2 entries: slot 2 (kind=0xb => PS+DS, UV bias), slot 5 (kind=8 => skipped)
+        std::vector<uint8_t> entries(2 * 0x38, 0);
+        put_u32(entries.data() + 0x00, 2u);
+        put_u64(entries.data() + 0x08, reinterpret_cast<uint64_t>(texref.data()));
+        put_u32(entries.data() + 0x10, 0xbu);
+        float us = 2.0f, vs = 4.0f;
+        std::memcpy(entries.data() + 0x14, &us, 4);
+        std::memcpy(entries.data() + 0x18, &vs, 4);
+        put_u32(entries.data() + 0x28, 0u); // ov_idx = 0
+        put_u32(entries.data() + 0x30, 0xffffffffu); // dst_slot = -1 -> slot 2
+
+        put_u32(entries.data() + 0x38 + 0x00, 5u);
+        put_u64(entries.data() + 0x38 + 0x08, reinterpret_cast<uint64_t>(texref.data()));
+        put_u32(entries.data() + 0x38 + 0x10, 8u);
+        put_u32(entries.data() + 0x38 + 0x28, 0u);
+
+        std::vector<uint8_t> self(0x20, 0);
+        put_u64(self.data() + 0x08, reinterpret_cast<uint64_t>(entries.data()));
+        put_u64(self.data() + 0x10, reinterpret_cast<uint64_t>(entries.data() + entries.size()));
+
+        static float s_captured_uv[25][4];
+        static int s_wrap_hits, s_uv_uploads;
+        static uint64_t s_cb_obj_ptr;
+        std::memset(s_captured_uv, 0, sizeof(s_captured_uv));
+        s_wrap_hits = 0;
+        s_uv_uploads = 0;
+        s_cb_obj_ptr = reinterpret_cast<uint64_t>(cb_obj.data());
+        g_mock_abi_handler = [](uintptr_t fn, int n, const uint64_t *a) -> uint64_t {
+            assert(fn != kFnWrapA && fn != kFnWrapB); // shortcuts must bypass wrappers!
+            if (fn == kFnTexRefGet) { ++s_wrap_hits; assert(n == 1); return get_u64(reinterpret_cast<const uint8_t *>(a[0]) + 8); }
+            if (fn == kFnTexHandleGet) { assert(n == 1); return get_u64(reinterpret_cast<const uint8_t *>(a[0]) + 8); }
+            if (fn == kFnParamCbGet) { assert(n == 1); return s_cb_obj_ptr; }
+            if (fn == kFnOvGet) { return 0u; }
+            std::fprintf(stderr, "Unexpected matTex abi fn=0x%llx\n", (unsigned long long)fn);
+            std::abort();
+        };
+        g_mock_ext_handler = [](uintptr_t fn, int n_gpr, const uint64_t *gpr, int n_stk, const uint64_t *stk, uint64_t *) -> uint64_t {
+            assert(fn == kFakeBase + OFF_UPDATE_CB && n_gpr == 6 && n_stk == 2 && stk[0] == 0 && stk[1] == 0);
+            ++s_uv_uploads;
+            std::memcpy(s_captured_uv, reinterpret_cast<const void *>(gpr[5]), sizeof(s_captured_uv));
+            return 0u;
+        };
+
+        runtime_engine_native_set_test_base(kFakeBase, 0);
+        runtime_engine_native_set_test_mat_tex_flags(1, 1, 1, 0, 1, 1);
+        runtime_engine_native_set_test_render_flags(1, 0, 0, 0);
+
+        // Override hit (texobj_b = 0xbb220002)
+        assert(ov_fn(self.data(), param.data(), ov_obj.data()) == 1u);
+        assert(s_uv_uploads == 1 && s_wrap_hits >= 1);
+        assert(get_u64(ctx_wrap.data() + 0x788 + 2 * 8) == 0xbb220002ull);
+        assert(get_u64(gfx.data() + 0xd128 + 2 * 8) == 0xbb220002ull);
+        assert(get_u64(ctx_wrap.data() + 0xd58 + 2 * 8) == 0xbb220002ull);
+        assert(get_u64(gfx.data() + 0xc738 + 2 * 8) == 0xbb220002ull);
+        assert(get_u64(ctx_wrap.data() + 0x788 + 5 * 8) == 0ull); // kind==8 skipped
+        assert(get_u32(ctx_wrap.data() + 0x960) == 2u && get_u32(ctx_wrap.data() + 0x964) == 3u);
+        assert(get_u32(ctx_wrap.data() + 0xf30) == 2u && get_u32(ctx_wrap.data() + 0xf34) == 3u);
+        assert(get_u64(gfx.data() + 0x1968) == (1ull << 2));
+        assert(get_u64(gfx.data() + 0x0ce8) == (1ull << 2));
+        assert(get_u32(ctx_wrap.data() + 0x9d8) == 3u && get_u32(ctx_wrap.data() + 0x9dc) == 4u);
+        assert(get_u32(ctx_wrap.data() + 0xfa8) == 3u && get_u32(ctx_wrap.data() + 0xfac) == 4u);
+        assert(s_captured_uv[2][0] == 2.0f && s_captured_uv[2][1] == 4.0f);
+        assert(s_captured_uv[2][2] == (1.0f - 2.0f) * 0.5f + bias_u);
+        assert(s_captured_uv[2][3] == (1.0f - 4.0f) * 0.5f + bias_v);
+
+        // Plain bind variant via ABI (texobj_a = 0xaa110001)
+        std::fill(ctx_wrap.begin(), ctx_wrap.end(), 0);
+        std::fill(gfx.begin(), gfx.end(), 0);
+        put_u64(ctx_wrap.data() + 0x08, reinterpret_cast<uint64_t>(gfx.data()));
+        put_u32(ctx_wrap.data() + 0x960, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xf30, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0x9d8, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xfa8, 0xffffffffu);
+        assert(bind_fn(self.data(), param.data()) == 1u);
+        assert(get_u64(ctx_wrap.data() + 0x788 + 2 * 8) == 0xaa110001ull);
+
+        // Plain bind variant via _rc (texobj_a = 0xaa110001)
+        std::fill(ctx_wrap.begin(), ctx_wrap.end(), 0);
+        std::fill(gfx.begin(), gfx.end(), 0);
+        put_u64(ctx_wrap.data() + 0x08, reinterpret_cast<uint64_t>(gfx.data()));
+        put_u32(ctx_wrap.data() + 0x960, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xf30, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0x9d8, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xfa8, 0xffffffffu);
+        BbCpu cpu{};
+        uint64_t stk[1] = {0x99990002ull};
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(self.data());
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(param.data());
+        bind_rc(&cpu);
+        assert(cpu.regs.rip == 0x99990002ull && (cpu.regs.r[0] & 0xffu) == 1u);
+        assert(get_u64(ctx_wrap.data() + 0x788 + 2 * 8) == 0xaa110001ull);
+
+        // Override returning NULL falls back to tex_ref (via _rc).
+        put_u64(vt_wrap_b.data() + 0x18, kFnOvGet);
+        std::fill(ctx_wrap.begin(), ctx_wrap.end(), 0);
+        put_u64(ctx_wrap.data() + 0x08, reinterpret_cast<uint64_t>(gfx.data()));
+        put_u32(ctx_wrap.data() + 0x960, 0xffffffffu);
+        put_u32(ctx_wrap.data() + 0xf30, 0xffffffffu);
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[0]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(self.data());
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(param.data());
+        cpu.regs.r[2] = reinterpret_cast<uint64_t>(ov_obj.data());
+        ov_rc(&cpu);
+        assert(get_u64(ctx_wrap.data() + 0x788 + 2 * 8) == 0xaa110001ull);
+
+        g_mock_abi_handler = nullptr;
+        g_mock_ext_handler = nullptr;
+        runtime_engine_native_set_test_mat_tex_flags(0, 0, 0, 0, 0, 0);
+        runtime_engine_native_set_test_base(g_mock_base, 0);
+    }
+
+    // Verify 0x227e230 (FD4::SceneNode::collect).
+    {
+        using SceneCollectFn = void (*)(void *, void *);
+        auto col_fn = reinterpret_cast<SceneCollectFn>(const_cast<void *>(native_fns[46 + 25]));
+        auto col_rc = rc_fns[46 + 25];
+
+        std::vector<uint8_t> fake_img(0x5600000, 0);
+        const uint64_t base = reinterpret_cast<uint64_t>(fake_img.data());
+        runtime_engine_native_set_test_base(base, 0);
+
+        static constexpr uint64_t kColOcc = 0xdead2001ull;
+        static constexpr uint64_t kColFrust = 0xdead2002ull;
+        static constexpr uint64_t kColPop = 0xdead2003ull;
+        static constexpr uint64_t kColCanPar = 0xdead2004ull;
+        static constexpr uint64_t kColAdd = 0xdead2005ull;
+        static constexpr uint64_t kChildVisit = 0xdead2006ull;
+
+        std::vector<uint8_t> cvt(0x80, 0), chvt(0x40, 0);
+        put_u64(cvt.data() + 0x20, kColFrust);
+        put_u64(cvt.data() + 0x28, kColPop);
+        put_u64(cvt.data() + 0x30, kColOcc);
+        put_u64(cvt.data() + 0x40, kColCanPar);
+        put_u64(cvt.data() + 0x58, kColAdd);
+        put_u64(chvt.data() + 0x30, kChildVisit);
+
+        std::vector<uint8_t> collector(0x20, 0), child(0x10, 0);
+        put_u64(collector.data(), reinterpret_cast<uint64_t>(cvt.data()));
+        put_u64(collector.data() + 0x08, 0x0000000300000005ull);
+        put_u64(child.data(), reinterpret_cast<uint64_t>(chvt.data()));
+        uint64_t ch_arr[1] = {reinterpret_cast<uint64_t>(child.data())};
+
+        std::vector<uint8_t> item_hit(0x30, 0), item_miss(0x30, 0);
+        put_u64(item_hit.data() + 0x20, 0x0000000100000001ull);
+        put_u64(item_miss.data() + 0x20, 0x0000000000000001ull);
+        uint64_t slot_hit = reinterpret_cast<uint64_t>(item_hit.data());
+        uint64_t slot_miss = reinterpret_cast<uint64_t>(item_miss.data());
+        uint64_t it_arr[2] = {reinterpret_cast<uint64_t>(&slot_hit), reinterpret_cast<uint64_t>(&slot_miss)};
+
+        std::vector<uint8_t> node(0x100, 0);
+        put_u32(node.data() + 0xe0, 1u);
+        put_u32(node.data() + 0xe4, 1u);
+        put_u32(node.data() + 0xe8, 1u);
+        put_u32(node.data() + 0xec, 1u);
+        put_u64(node.data() + 0x28, reinterpret_cast<uint64_t>(it_arr));
+        put_u64(node.data() + 0x30, reinterpret_cast<uint64_t>(it_arr + 2));
+        put_u64(node.data() + 0x50, reinterpret_cast<uint64_t>(ch_arr));
+        put_u64(node.data() + 0x58, reinterpret_cast<uint64_t>(ch_arr + 1));
+
+        static int s_occ_calls, s_frust_calls, s_pop_calls, s_child_calls, s_par_calls, s_add_calls;
+        static uint64_t s_occ_ret, s_can_par_ret, s_base, s_node_ptr, s_col_ptr, s_item_hit_ptr;
+        s_occ_calls = s_frust_calls = s_pop_calls = s_child_calls = s_par_calls = s_add_calls = 0;
+        s_occ_ret = s_can_par_ret = 0;
+        s_base = base;
+        s_node_ptr = reinterpret_cast<uint64_t>(node.data());
+        s_col_ptr = reinterpret_cast<uint64_t>(collector.data());
+        s_item_hit_ptr = reinterpret_cast<uint64_t>(item_hit.data());
+        g_mock_abi_handler = [](uintptr_t fn, int, const uint64_t *a) -> uint64_t {
+            if (fn == kColOcc) { ++s_occ_calls; return s_occ_ret; }
+            if (fn == kColFrust) { ++s_frust_calls; return 1u; }
+            if (fn == kColPop) { ++s_pop_calls; return 0u; }
+            if (fn == kColCanPar) { ++s_par_calls; return s_can_par_ret; }
+            if (fn == kChildVisit) { ++s_child_calls; return 0u; }
+            if (fn == kColAdd) { ++s_add_calls; assert(a[1] == s_item_hit_ptr); return 0u; }
+            if (fn == s_base + 0x21b6f10u) {
+                ++s_par_calls;
+                const auto *job = reinterpret_cast<const uint8_t *>(a[0]);
+                const auto *rng = reinterpret_cast<const uint8_t *>(a[1]);
+                assert(get_u64(job) == s_base + 0x5360ea0u);
+                assert(get_u64(job + 8) == s_node_ptr);
+                assert(get_u64(job + 16) == s_col_ptr);
+                assert(get_u32(rng) == 0u && get_u32(rng + 4) == 1u && get_u32(rng + 8) == 1u);
+                return 0u;
+            }
+            std::fprintf(stderr, "Unexpected sceneCollect abi fn=0x%llx\n", (unsigned long long)fn);
+            std::abort();
+        };
+
+        // Serial child + 1 matching item + 2 pops (inner + outer).
+        col_fn(node.data(), collector.data());
+        assert(s_occ_calls == 1 && s_frust_calls == 2 && s_child_calls == 1 && s_add_calls == 1 && s_pop_calls == 2);
+
+        // Parallel dispatch via _rc (checks guest stack frame allocation & restoration).
+        fake_img[0x5540dd3u] = 1u;
+        s_can_par_ret = 1u;
+        s_child_calls = s_par_calls = s_add_calls = s_pop_calls = 0;
+        BbCpu cpu{};
+        alignas(16) uint64_t stk[16]{};
+        stk[15] = 0x99990003ull;
+        cpu.regs.r[4] = reinterpret_cast<uint64_t>(&stk[15]);
+        cpu.regs.r[7] = reinterpret_cast<uint64_t>(node.data());
+        cpu.regs.r[6] = reinterpret_cast<uint64_t>(collector.data());
+        col_rc(&cpu);
+        assert(cpu.regs.rip == 0x99990003ull);
+        assert(cpu.regs.r[4] == reinterpret_cast<uint64_t>(&stk[16]));
+        assert(s_par_calls == 2 && s_child_calls == 0 && s_add_calls == 1 && s_pop_calls == 2);
+
+        // Occlusion cull rejects node cleanly.
+        std::vector<uint8_t> occ(0x100, 0), occ_mgr(0x200, 0);
+        put_u64(occ.data() + 0x18, reinterpret_cast<uint64_t>(occ_mgr.data()));
+        put_u32(occ.data() + 0x4c, 10u);
+        put_u32(occ_mgr.data() + 0x178, 12u);
+        put_u32(occ.data() + 0x88, 2u); // < 3 -> occluded
+        put_u64(node.data() + 0x18, reinterpret_cast<uint64_t>(occ.data()));
+        s_occ_ret = 1u;
+        s_frust_calls = s_pop_calls = 0;
+        col_fn(node.data(), collector.data());
+        assert(s_frust_calls == 0 && s_pop_calls == 0);
+
+        g_mock_abi_handler = nullptr;
+        runtime_engine_native_set_test_base(g_mock_base, 0);
+    }
+    std::puts("PASS vsnwprintf, GX commitPendingState, Scaleform bitstream/GC, Dinkumware hash2, GX gamma LUT, matTex & sceneCollect");
     runtime_engine_native_report();
     return 0;
 }
