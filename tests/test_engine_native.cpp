@@ -5833,7 +5833,7 @@ int main() {
             assert(fn != kFnWrapA && fn != kFnWrapB); // shortcuts must bypass wrappers!
             if (fn == kFnTexRefGet) { ++s_wrap_hits; assert(n == 1); return get_u64(reinterpret_cast<const uint8_t *>(a[0]) + 8); }
             if (fn == kFnTexHandleGet) { assert(n == 1); return get_u64(reinterpret_cast<const uint8_t *>(a[0]) + 8); }
-            if (fn == kFnParamCbGet) { assert(n == 1); return s_cb_obj_ptr; }
+            if (fn == kFnParamCbGet) { assert(n == 2 && a[1] == 3u); return s_cb_obj_ptr; }
             if (fn == kFnOvGet) { return 0u; }
             std::fprintf(stderr, "Unexpected matTex abi fn=0x%llx\n", (unsigned long long)fn);
             std::abort();

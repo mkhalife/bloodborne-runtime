@@ -7603,8 +7603,10 @@ static uint8_t material_textures_bind_core(BbCpu *cpu, uint8_t *self, uint8_t *p
         }
     }
 
-    if ((int32_t)engine_load_u32(param + 0x28u) >= 0) {
-        const uint64_t cb_handle = eng_vcall1_18_fast(cpu, (uint64_t)(uintptr_t)param);
+    const int32_t cb_slot_post = (int32_t)engine_load_u32(param + 0x28u);
+    if (cb_slot_post >= 0) {
+        const uint64_t cb_handle = eng_vcall2_18_fast(cpu, (uint64_t)(uintptr_t)param,
+                                                      (uint32_t)cb_slot_post);
         uint8_t *gfx = (uint8_t *)(uintptr_t)engine_load_u64(ctx_wrap + 0x08u);
         if (g_has_update_cb) {
             update_const_buf_core(cpu, gfx, gfx + 0xb730u, (uint8_t *)(uintptr_t)cb_handle,
